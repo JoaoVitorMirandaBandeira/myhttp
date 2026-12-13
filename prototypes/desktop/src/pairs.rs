@@ -299,20 +299,6 @@ impl PairEditor {
             .join("\n")
     }
 
-    pub fn send_values(&self, cx: &App) -> String {
-        if self.bulk {
-            self.raw
-                .read(cx)
-                .value()
-                .lines()
-                .filter(|line| !line.starts_with("# "))
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            self.serialize_rows(false, cx)
-        }
-    }
-
     fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Workbench>) {
         if self.bulk {
             let raw = self.raw.read(cx).value();

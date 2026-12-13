@@ -64,167 +64,234 @@ pub struct Exchange {
     pub status: u16,
     pub status_text: &'static str,
     pub duration_ms: u16,
-    pub body: String,
-    headers: &'static [(&'static str, &'static str)],
+    pub original: String,
+    pub formatted: String,
+    pub headers: Vec<(&'static str, String)>,
 }
 
-const JSON_HEADERS: &[(&str, &str)] = &[("Content-Type", "application/json; charset=utf-8")];
-const AUTH_HEADERS: &[(&str, &str)] = &[
-    ("Content-Type", "application/json; charset=utf-8"),
-    ("WWW-Authenticate", "Bearer realm=\"demo\""),
-];
+pub struct SendError {
+    pub title: &'static str,
+    pub detail: String,
+}
+
+pub enum Payload {
+    Object(Result<Value, String>),
+    Binary,
+    GraphQl(Result<Value, String>),
+}
+
+pub struct SimulatedRequest<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub missing_url_variable: Option<&'a str>,
+    pub environment: &'a str,
+    pub headers: &'a [(String, String)],
+    pub payload: Payload,
+}
+
+pub fn simulate(request: SimulatedRequest<'_>) -> Result<Exchange, SendError> {
+    if let Some(variable) = request.missing_url_variable {
+        return Err(SendError {
+            title: "Variável não definida",
+            detail: format!(
+                "{variable} não existe em \"{}\". Defina a variável no ambiente ou troque de ambiente.",
+                request.environment
+            ),
+        });
+    }
+    let url = url::Url::parse(request.url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+        .filter(|_| request.url.starts_with("http://") || request.url.starts_with("https://"))
+        .ok_or_else(|| SendError {
+            title: "URL inválida",
+            detail: "Use uma URL completa, começando com http:// ou https://.".to_owned(),
+        })?;
+    let path = url.path();
+    let authorized = request.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("Authorization") && value == "Bearer demo-token"
+    });
+    let (status, body) = if path.starts_with("/contas") && !authorized {
+        (401, Some(json!({ "erro": "Token ausente ou inválido" })))
+    } else if request.method == "GET" && has_id(path, "/contas/") {
+        (
+            200,
+            Some(json!({
+                "id": 42, "titular": "Ana Souza", "status": "ativa",
+                "limites": { "diario": 5000, "mensal": 40000 }, "criadaEm": "2026-03-14T10:22:00Z"
+            })),
+        )
+    } else if (request.method, path) == ("POST", "/contas") {
+        match request.payload {
+            Payload::Object(Ok(body)) => {
+                let mut data = json!({ "id": 43, "status": "ativa" });
+                if let Value::Object(body) = body {
+                    data.as_object_mut().unwrap().extend(body);
+                }
+                (201, Some(data))
+            }
+            Payload::Object(Err(error)) => (400, Some(json!({ "erro": error }))),
+            Payload::Binary => (
+                400,
+                Some(json!({ "erro": "Tipo de corpo não aceito por esta rota: binary" })),
+            ),
+            Payload::GraphQl(body) => {
+                let error = body.err().unwrap_or_else(|| {
+                    "Tipo de corpo não aceito por esta rota: graphql".to_owned()
+                });
+                (400, Some(json!({ "erro": error })))
+            }
+        }
+    } else if (request.method, path) == ("GET", "/usuarios") {
+        (
+            200,
+            Some(json!({ "pagina": 1, "itens": [
+            { "id": 7, "nome": "Bruno Lima" }, { "id": 8, "nome": "Carla Dias" }
+        ], "total": 2 })),
+        )
+    } else if has_id(path, "/usuarios/") && matches!(request.method, "PUT" | "PATCH") {
+        (200, Some(json!({ "id": 7, "atualizado": true })))
+    } else if request.method == "DELETE" && has_id(path, "/usuarios/") {
+        (204, None)
+    } else {
+        (
+            404,
+            Some(json!({ "erro": "Rota não encontrada", "caminho": path })),
+        )
+    };
+    Ok(Exchange::new(status, body))
+}
+
+fn has_id(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
 
 impl Exchange {
-    pub fn prepare(
-        method: &str,
-        url: &str,
-        params: &str,
-        headers: &str,
-        body: &str,
-    ) -> Result<Self, &'static str> {
-        let example = EXAMPLES
-            .iter()
-            .find(|example| example.url == url.trim() && example.method == method)
-            .ok_or("Selecione uma requisição de demonstração para usar um método e uma URL disponíveis.")?;
-
-        if !params.lines().all(|line| valid_pair(line, '=')) {
-            return Err("Use nome=valor em cada linha da aba Parâmetros.");
+    fn new(status: u16, body: Option<Value>) -> Self {
+        let status_text = match status {
+            200 => "200 OK",
+            201 => "201 Created",
+            204 => "204 No Content",
+            400 => "400 Bad Request",
+            401 => "401 Unauthorized",
+            403 => "403 Forbidden",
+            _ => "404 Not Found",
+        };
+        let now = chrono::Utc::now();
+        let mut headers = Vec::new();
+        if body.is_some() {
+            headers.push(("Content-Type", "application/json; charset=utf-8".into()));
         }
-        if !headers.lines().all(|line| valid_pair(line, ':')) {
-            return Err("Use Nome: valor em cada linha da aba Cabeçalhos.");
+        let original = body.as_ref().map(Value::to_string).unwrap_or_default();
+        let formatted = body
+            .as_ref()
+            .map(|body| serde_json::to_string_pretty(body).unwrap())
+            .unwrap_or_default();
+        headers.extend([
+            ("Content-Length", original.len().to_string()),
+            ("Date", now.format("%a, %d %b %Y %T GMT").to_string()),
+            ("Server", "demo/1.0".into()),
+            ("Cache-Control", "no-store".into()),
+            (
+                "X-Request-Id",
+                format!("{:08x}", now.timestamp_subsec_nanos()),
+            ),
+        ]);
+        if status == 401 {
+            headers.push(("WWW-Authenticate", "Bearer realm=\"demo\"".into()));
         }
-        if !body.trim().is_empty() && serde_json::from_str::<Value>(body).is_err() {
-            return Err("O corpo contém JSON inválido.");
-        }
-        if example.url.ends_with("/conta")
-            && headers.lines().any(|line| {
-                line.split_once(':').is_some_and(|(name, value)| {
-                    name.trim().eq_ignore_ascii_case("Authorization")
-                        && value.trim() == "Bearer demo-token"
-                })
-            })
-        {
-            return Ok(Self::make(
-                (200, "200 OK", 31),
-                JSON_HEADERS,
-                json!({ "id": "conta_demo", "nome": "Conta de demonstração" }),
-            ));
-        }
-        if method == "POST" || method == "PATCH" {
-            let body = serde_json::from_str::<Value>(body).map_err(|_| "Informe um corpo JSON.")?;
-            return Ok(Self::make(
-                if method == "POST" {
-                    (201, "201 Criado", 74)
-                } else {
-                    (200, "200 OK", 38)
-                },
-                JSON_HEADERS,
-                if method == "POST" {
-                    json!({ "id": "prd_103", "produto": body })
-                } else {
-                    body
-                },
-            ));
-        }
-        Ok(Self::for_example(example, params))
-    }
-
-    pub fn for_example(example: &Example, params: &str) -> Self {
-        if example.url.ends_with("/conta") {
-            return Self::make(
-                (401, "401 Não autorizado", 31),
-                AUTH_HEADERS,
-                json!({ "erro": "autenticacao_necessaria", "mensagem": "Esta rota exige um token Bearer." }),
-            );
-        }
-        let limit = params
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .find(|(name, _)| name.trim() == "limite")
-            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-            .unwrap_or(20);
-        let products = [
-            json!({ "id": "prd_101", "nome": "Teclado mecânico", "status": "ativo" }),
-            json!({ "id": "prd_102", "nome": "Mouse ergonômico", "status": "ativo" }),
-        ]
-        .into_iter()
-        .take(limit)
-        .collect::<Vec<_>>();
-        Self::make(
-            (200, "200 OK", 42),
-            JSON_HEADERS,
-            json!({ "produtos": products, "total": products.len(), "limite": limit }),
-        )
-    }
-
-    pub fn headers_text(&self) -> String {
-        self.headers
-            .iter()
-            .map(|(name, value)| format!("{name}: {value}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn make(
-        (status, status_text, duration_ms): (u16, &'static str, u16),
-        headers: &'static [(&'static str, &'static str)],
-        value: Value,
-    ) -> Self {
         Self {
             status,
             status_text,
-            duration_ms,
-            body: serde_json::to_string_pretty(&value)
-                .expect("a resposta usa um valor JSON válido"),
+            duration_ms: 80 + (now.timestamp_subsec_micros() % 180) as u16,
+            original,
+            formatted,
             headers,
         }
     }
-}
-
-fn valid_pair(line: &str, separator: char) -> bool {
-    line.trim().is_empty()
-        || line
-            .split_once(separator)
-            .is_some_and(|(name, _)| !name.trim().is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn edited_parameters_and_body_reach_the_demo_response() {
-        let products = &EXAMPLES[0];
-        let listed = Exchange::prepare(products.method, products.url, "limite=1", "", "").unwrap();
-        assert_eq!(listed.status, 200);
-        let body: Value = serde_json::from_str(&listed.body).unwrap();
-        assert_eq!(body["produtos"].as_array().unwrap().len(), 1);
-
-        let create = &EXAMPLES[1];
-        let created =
-            Exchange::prepare(create.method, create.url, "", "", r#"{"nome":"Teste"}"#).unwrap();
-        assert_eq!(created.status, 201);
-        let body: Value = serde_json::from_str(&created.body).unwrap();
-        assert_eq!(body["produto"]["nome"], "Teste");
+    fn send(method: &str, path: &str, token: &str, payload: Payload) -> Exchange {
+        simulate(SimulatedRequest {
+            method,
+            url: &format!("http://localhost:8080{path}"),
+            missing_url_variable: None,
+            environment: "Local",
+            headers: &[("Authorization".into(), format!("Bearer {token}"))],
+            payload,
+        })
+        .ok()
+        .unwrap()
     }
 
     #[test]
-    fn unauthorized_response_exposes_the_challenge_and_invalid_input_fails() {
-        let account = &EXAMPLES[2];
-        let denied = Exchange::prepare(account.method, account.url, "", "", "").unwrap();
+    fn account_routes_require_the_demo_token_and_echo_the_payload() {
+        let denied = send(
+            "GET",
+            "/contas/42",
+            "{{token}}",
+            Payload::Object(Ok(json!({}))),
+        );
         assert_eq!(denied.status, 401);
-        assert!(denied.headers_text().contains("WWW-Authenticate: Bearer"));
-        let authorized = Exchange::prepare(
-            account.method,
-            account.url,
-            "",
-            "Authorization: Bearer demo-token",
-            "",
-        )
+        assert!(
+            denied
+                .headers
+                .iter()
+                .any(|(key, _)| *key == "WWW-Authenticate")
+        );
+
+        let ok = send(
+            "GET",
+            "/contas/42?expand=limites",
+            "demo-token",
+            Payload::Object(Ok(json!({}))),
+        );
+        assert_eq!(ok.status, 200);
+        let created = send(
+            "POST",
+            "/contas",
+            "demo-token",
+            Payload::Object(Ok(json!({"titular": "Ana"}))),
+        );
+        assert_eq!(created.status, 201);
+        assert!(created.original.contains("\"titular\":\"Ana\""));
+        assert_eq!(
+            send("POST", "/contas", "demo-token", Payload::Binary).status,
+            400
+        );
+        assert_eq!(
+            send(
+                "POST",
+                "/contas",
+                "demo-token",
+                Payload::GraphQl(Ok(json!({})))
+            )
+            .status,
+            400
+        );
+    }
+
+    #[test]
+    fn deletion_has_no_body_and_missing_url_variables_have_no_http_status() {
+        let deleted = send("DELETE", "/usuarios/7", "", Payload::Object(Ok(json!({}))));
+        assert_eq!(deleted.status, 204);
+        assert!(deleted.original.is_empty());
+        let error = simulate(SimulatedRequest {
+            method: "GET",
+            url: "{{baseUrl}}/contas/42",
+            missing_url_variable: Some("{{baseUrl}}"),
+            environment: "Sem ambiente",
+            headers: &[],
+            payload: Payload::Object(Ok(json!({}))),
+        })
+        .err()
         .unwrap();
-        assert_eq!(authorized.status, 200);
-        assert!(!authorized.body.contains("demo-token"));
-        assert!(Exchange::prepare(account.method, account.url, "", "Accept", "").is_err());
-        assert!(Exchange::prepare("GET", "https://example.org", "", "", "").is_err());
+        assert_eq!(error.title, "Variável não definida");
+        assert!(error.detail.contains("\"Sem ambiente\""));
     }
 }

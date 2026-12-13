@@ -2,12 +2,13 @@ mod body;
 mod demo;
 mod environments;
 mod pairs;
+mod response;
 mod theme;
 
-use std::{borrow::Cow, time::Duration};
+use std::{borrow::Cow, collections::VecDeque};
 
 use body::BodyDraft;
-use demo::{EXAMPLES, Exchange};
+use demo::EXAMPLES;
 use environments::{Environment, EnvironmentPopup, mask_token, resolve};
 use gpui_kit::{
     assets::IconName,
@@ -26,6 +27,7 @@ use gpui_kit::{
     *,
 };
 use pairs::{PairEditor, PairKind};
+use response::{HistoryEntry, ResponseState, ResponseTab, ResponseView};
 
 use theme::*;
 
@@ -70,31 +72,6 @@ impl RequestTab {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ResponseTab {
-    Body,
-    Headers,
-}
-
-impl ResponseTab {
-    const ALL: [Self; 2] = [Self::Body, Self::Headers];
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Body => "Corpo",
-            Self::Headers => "Cabeçalhos",
-        }
-    }
-}
-
-enum ResponseState {
-    Idle,
-    Sending(Task<()>),
-    Complete(Exchange),
-    Error(&'static str),
-    Cancelled,
-}
-
 type Choice = Vec<&'static str>;
 type ChoiceState = Entity<SelectState<Choice>>;
 
@@ -133,6 +110,7 @@ struct Draft {
     body: BodyDraft,
     request_tab: RequestTab,
     response_tab: ResponseTab,
+    response_view: ResponseView,
     response: ResponseState,
     _url_subscription: Subscription,
 }
@@ -245,6 +223,7 @@ impl Draft {
             body,
             request_tab: RequestTab::Params,
             response_tab: ResponseTab::Body,
+            response_view: ResponseView::Pretty,
             response: ResponseState::Idle,
             _url_subscription: url_subscription,
         }
@@ -286,8 +265,7 @@ struct Workbench {
     collection_open: bool,
     folders_open: [bool; 3],
     side_by_side: bool,
-    history: Vec<(usize, u16)>,
-    copied: bool,
+    history: VecDeque<HistoryEntry>,
     _filter_subscription: Subscription,
 }
 
@@ -314,8 +292,7 @@ impl Workbench {
             collection_open: true,
             folders_open: [true; 3],
             side_by_side: false,
-            history: Vec::new(),
-            copied: false,
+            history: VecDeque::new(),
             _filter_subscription: filter_subscription,
         }
     }
@@ -346,7 +323,6 @@ impl Workbench {
         }
         self.active = Some(key);
         self.environment_popup = None;
-        self.copied = false;
         cx.notify();
     }
 
@@ -363,72 +339,8 @@ impl Workbench {
                 .get(position)
                 .or_else(|| self.open_tabs.last())
                 .copied();
-            self.copied = false;
         }
         cx.notify();
-    }
-
-    fn send(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self.current_request() else {
-            return;
-        };
-        if matches!(self.draft().response, ResponseState::Sending(_)) {
-            return;
-        }
-        self.copied = false;
-        let draft = self.draft();
-        let url = draft.url.read(cx).value();
-        let parameters = draft.parameters.send_values(cx);
-        let body = draft.body.raw.read(cx).value();
-        let mut headers = draft.headers.send_values(cx);
-        let token = draft.token.read(cx).value();
-        if draft.bearer && !token.trim().is_empty() {
-            headers.push_str(&format!("\nAuthorization: Bearer {}", token.trim()));
-        }
-        if let Some(content_type) = draft.body.content_type(&draft.headers, cx) {
-            headers.push_str(&format!("\nContent-Type: {content_type}"));
-        }
-        let outcome = Exchange::prepare(draft.method, &url, &parameters, &headers, &body);
-        let task = cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(400))
-                .await;
-            let _ = view.update(cx, |this, cx| {
-                this.drafts[index].response = match outcome {
-                    Ok(exchange) => {
-                        this.history.insert(0, (index, exchange.status));
-                        this.history.truncate(20);
-                        ResponseState::Complete(exchange)
-                    }
-                    Err(message) => ResponseState::Error(message),
-                };
-                cx.notify();
-            });
-        });
-        self.draft_mut().response = ResponseState::Sending(task);
-        cx.notify();
-    }
-
-    fn cancel(&mut self, cx: &mut Context<Self>) {
-        if let ResponseState::Sending(task) =
-            std::mem::replace(&mut self.draft_mut().response, ResponseState::Cancelled)
-        {
-            drop(task);
-            cx.notify();
-        }
-    }
-
-    fn copy_response(&mut self, cx: &mut Context<Self>) {
-        let draft = self.draft();
-        if let ResponseState::Complete(exchange) = &draft.response {
-            let text = match draft.response_tab {
-                ResponseTab::Body => exchange.body.to_string(),
-                ResponseTab::Headers => exchange.headers_text(),
-            };
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.copied = true;
-            cx.notify();
-        }
     }
 
     fn new_request(&mut self, in_collection: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -749,54 +661,6 @@ impl Workbench {
                         .child("Nenhuma requisição encontrada."),
                 )
             })
-    }
-
-    fn history_list(&self, cx: &Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .when(self.history.is_empty(), |list| {
-                list.child(
-                    div()
-                        .p_2()
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("Nenhum envio ainda. Clique em Enviar em uma requisição."),
-                )
-            })
-            .children(
-                self.history
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .map(|(row, (id, status))| {
-                        let draft = &self.drafts[id];
-                        action(("history-item", row))
-                            .justify_start()
-                            .gap_2()
-                            .px(px(10.))
-                            .py_2()
-                            .child(method_label(draft.method))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(draft.name.read(cx).value()),
-                            )
-                            .child(
-                                div()
-                                    .font_family(MONO)
-                                    .text_size(px(11.))
-                                    .text_color(rgb(if (200..300).contains(&status) {
-                                        SUCCESS
-                                    } else {
-                                        DANGER
-                                    }))
-                                    .child(status.to_string()),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx)))
-                    }),
-            )
     }
 
     fn open_requests(&self, cx: &Context<Self>) -> Div {
@@ -1264,136 +1128,6 @@ impl Workbench {
                 .child(content),
         )
     }
-
-    fn response_panel(&self, cx: &mut Context<Self>) -> Div {
-        let mut heading = panel_heading("Resposta").child(div().flex_1());
-        if let ResponseState::Complete(exchange) = &self.draft().response {
-            let success = exchange.status < 400;
-            heading = heading
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .bg(rgb(if success { SUCCESS_BG } else { DANGER_BG }))
-                        .text_color(rgb(if success { SUCCESS } else { DANGER }))
-                        .child(exchange.status_text),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(format!("{} ms", exchange.duration_ms)),
-                );
-        }
-        if matches!(self.draft().response, ResponseState::Complete(_)) {
-            heading = heading.child(
-                control(
-                    "copy",
-                    if self.copied { "Copiado" } else { "Copiar" },
-                    false,
-                )
-                .h(px(29.))
-                .px_2()
-                .text_xs()
-                .on_click(cx.listener(|this, _, _, cx| this.copy_response(cx))),
-            );
-        }
-
-        panel()
-            .child(heading)
-            .child(
-                tabs().children(ResponseTab::ALL.into_iter().enumerate().map(|(i, tab)| {
-                    tab_button(
-                        ("response-tab", i),
-                        tab.title(),
-                        self.draft().response_tab == tab,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.draft_mut().response_tab = tab;
-                        this.copied = false;
-                        cx.notify();
-                    }))
-                })),
-            )
-            .child(match &self.draft().response {
-                ResponseState::Complete(exchange)
-                    if self.draft().response_tab == ResponseTab::Headers =>
-                {
-                    div()
-                        .id("response-headers")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p_3()
-                        .child(pair_table(&exchange.headers_text(), ':'))
-                        .into_any_element()
-                }
-                ResponseState::Complete(exchange) => {
-                    let text = &exchange.body;
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .p_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .pb_2()
-                                .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
-                                .child("JSON")
-                                .child(format!("{} bytes", text.len())),
-                        )
-                        .child(
-                            field()
-                                .id("response-code")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .p_3()
-                                .font_family(MONO)
-                                .text_sm()
-                                .line_height(px(22.))
-                                .children(text.lines().enumerate().map(|(index, line)| {
-                                    div()
-                                        .flex()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .w(px(21.))
-                                                .flex_none()
-                                                .text_color(rgb(TEXT_SUBTLE))
-                                                .child((index + 1).to_string()),
-                                        )
-                                        .child(code_line(line))
-                                })),
-                        )
-                        .into_any_element()
-                }
-                ResponseState::Idle => {
-                    empty_response("Aguardando envio", "Clique em Enviar para ver o resultado.")
-                        .into_any_element()
-                }
-                ResponseState::Sending(_) => {
-                    empty_response("Enviando…", "Você pode cancelar pelo botão ao lado da URL.")
-                        .into_any_element()
-                }
-                ResponseState::Cancelled => empty_response(
-                    "Envio cancelado",
-                    "A requisição pode ser enviada novamente.",
-                )
-                .into_any_element(),
-                ResponseState::Error(message) => {
-                    empty_response("Falha no envio", message).into_any_element()
-                }
-            })
-    }
 }
 
 impl Render for Workbench {
@@ -1571,66 +1305,6 @@ fn method_label(method: &'static str) -> Div {
         .child(if method == "DELETE" { "DEL" } else { method })
 }
 
-fn pair_table(text: &str, separator: char) -> Div {
-    let rows = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect::<Vec<_>>();
-    let row = |key: SharedString, value: SharedString, heading: bool| {
-        div()
-            .flex()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .text_sm()
-            .when(heading, |row| {
-                row.bg(rgb(BG_SIDEBAR))
-                    .text_color(rgb(TEXT_MUTED))
-                    .font_weight(FontWeight::SEMIBOLD)
-            })
-            .child(
-                div()
-                    .w_1_2()
-                    .min_w_0()
-                    .border_r_1()
-                    .border_color(rgb(BORDER))
-                    .px_3()
-                    .py_2()
-                    .truncate()
-                    .child(key),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .truncate()
-                    .child(value),
-            )
-    };
-    field()
-        .overflow_hidden()
-        .child(row("Chave".into(), "Valor".into(), true))
-        .when(rows.is_empty(), |table| {
-            table.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Sem entradas"),
-            )
-        })
-        .children(rows.into_iter().map(|line| {
-            let (key, value) = line.split_once(separator).unwrap_or((line, ""));
-            row(
-                key.trim().to_string().into(),
-                value.trim().to_string().into(),
-                false,
-            )
-        }))
-}
-
 fn control(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Button {
     let label = label.into();
     Button::new(id)
@@ -1666,18 +1340,6 @@ fn panel() -> Div {
         .bg(rgb(BG_APP))
 }
 
-fn panel_heading(label: &'static str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .h(px(36.))
-        .px_3()
-        .flex_none()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(label)
-}
-
 fn tabs() -> Div {
     div()
         .flex()
@@ -1703,49 +1365,6 @@ fn tab_button(id: impl Into<ElementId>, title: &'static str, selected: bool) -> 
         .cursor_pointer()
         .text_sm()
         .child(title)
-}
-
-fn empty_response(title: &'static str, detail: &'static str) -> Div {
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .p_4()
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(TEXT_MUTED))
-                .text_center()
-                .child(detail),
-        )
-}
-
-fn code_line(line: &str) -> Div {
-    let preserve_space = |text: &str| text.replace(' ', "\u{00a0}");
-    let row = div().flex().text_color(rgb(TEXT_MUTED));
-    if let Some((key, value)) = line.split_once(':') {
-        let value_color = if value.trim_start().starts_with('"') {
-            SUCCESS
-        } else {
-            ACCENT
-        };
-        row.child(
-            div()
-                .text_color(rgb(TEXT))
-                .child(format!("{}:", preserve_space(key))),
-        )
-        .child(
-            div()
-                .text_color(rgb(value_color))
-                .child(preserve_space(value)),
-        )
-    } else {
-        row.child(preserve_space(line))
-    }
 }
 
 fn main() {

@@ -167,13 +167,15 @@ impl BodyDraft {
         }
     }
 
-    pub fn content_type(&self, headers: &PairEditor, cx: &App) -> Option<&'static str> {
-        (!headers
-            .values(cx)
+    pub fn content_type(&self, headers: &[(String, String)]) -> Option<&'static str> {
+        if headers
             .iter()
-            .any(|(key, _)| key.eq_ignore_ascii_case("Content-Type")))
-        .then(|| self.automatic_content_type())
-        .flatten()
+            .any(|(key, _)| key.eq_ignore_ascii_case("Content-Type"))
+        {
+            None
+        } else {
+            self.automatic_content_type()
+        }
     }
 
     pub fn payload(
