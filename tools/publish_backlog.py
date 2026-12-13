@@ -50,8 +50,6 @@ def open_repository(repository):
     elif metadata.returncode:
         raise RuntimeError(metadata.stderr.strip())
     repo = json.loads(metadata.stdout)
-    if not repo["private"]:
-        raise RuntimeError("A publicação requer um repositório privado.")
     if repo["size"] == 0:
         command("git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
                 "push", f"https://github.com/{repository}.git", "main:main")
@@ -98,7 +96,7 @@ def publish(repository, backlog):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", help="Repositório GitHub privado, no formato dono/nome")
+    parser.add_argument("--repo", help="Repositório GitHub, no formato dono/nome")
     parser.add_argument("--dry-run", action="store_true", help="Valida e exibe as issues em JSON")
     args = parser.parse_args()
     if not args.dry_run and not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", args.repo or ""):

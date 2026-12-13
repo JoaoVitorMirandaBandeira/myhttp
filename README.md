@@ -59,4 +59,4 @@ O diagnóstico não altera o workspace nem envia tráfego. A janela em `./run` a
 
 O teste HTTP usa um servidor efêmero em loopback. O teste da janela requer uma sessão gráfica. O workflow do GitHub Actions usa Xvfb e exige os dois testes de integração.
 
-Para revisar as issues antes de publicar, use `/usr/bin/python3 tools/publish_backlog.py --dry-run`. O modo `--repo dono/nome` usa uma sessão autenticada do GitHub CLI para publicar no repositório privado.
+Para revisar as issues antes de publicar, use `/usr/bin/python3 tools/publish_backlog.py --dry-run`. O modo `--repo dono/nome` usa uma sessão autenticada do GitHub CLI para publicar no repositório indicado.
