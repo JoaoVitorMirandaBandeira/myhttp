@@ -124,23 +124,36 @@ class Window(Gtk.ApplicationWindow):
         heading = Gtk.Box(spacing=8)
         self.name = entry("Nome da requisição")
         heading.append(self.name)
-        heading.append(button("Nova", self.new_request, "flat"))
+        new_button = button("Nova", self.new_request, "flat")
+        new_button.set_tooltip_text("Nova requisição (Ctrl+N)")
+        heading.append(new_button)
         self.delete_button = button("Excluir", self.delete_request, "flat")
         heading.append(self.delete_button)
-        heading.append(button("Salvar", self.save_request))
+        save_button = button("Salvar", self.save_request)
+        save_button.set_tooltip_text("Salvar requisição (Ctrl+S)")
+        heading.append(save_button)
         content.append(heading)
 
         address = Gtk.Box(spacing=8)
+        address.add_css_class("address")
         self.method = entry("GET", "GET")
         self.method.set_hexpand(False)
         self.method.set_width_chars(8)
         self.method.set_max_width_chars(9)
         self.method.set_completion(self.method_completion())
+        self.method.add_css_class("http-method")
+        self.method.set_tooltip_text("Digite um método HTTP ou escolha na lista")
         self.url = entry("https://api.exemplo.com/v1/recursos")
+        self.url.add_css_class("request-url")
         self.url.connect("activate", lambda _: self.start_request())
-        address.append(self.method)
+        methods = Gtk.Box()
+        methods.add_css_class("linked")
+        methods.append(self.method)
+        methods.append(self.method_menu())
+        address.append(methods)
         address.append(self.url)
         self.send_button = button("Enviar", self.start_request, "suggested-action")
+        self.send_button.set_tooltip_text("Enviar requisição (Ctrl+Enter)")
         address.append(self.send_button)
         self.cancel_button = button("Cancelar", self.cancel_request)
         self.cancel_button.set_visible(False)
@@ -165,6 +178,7 @@ class Window(Gtk.ApplicationWindow):
         request_tabs.append_page(body_box, Gtk.Label(label="Corpo"))
 
         response_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        response_box.add_css_class("response-panel")
         summary = Gtk.Box(spacing=8)
         self.status = label("Resposta", "section")
         self.status.set_hexpand(True)
@@ -174,6 +188,10 @@ class Window(Gtk.ApplicationWindow):
         summary.append(self.copy_button)
         summary.append(self.export_button)
         response_box.append(summary)
+        self.auth_summary = label("", "auth-summary")
+        self.auth_summary.set_wrap(True)
+        self.auth_summary.set_visible(False)
+        response_box.append(self.auth_summary)
         response_tabs = Gtk.Notebook(vexpand=True)
         self.pretty, self.raw, self.response_headers = (editor(False) for _ in range(3))
         for view, title in ((self.pretty, "Formatado"), (self.raw, "Original"),
@@ -186,13 +204,17 @@ class Window(Gtk.ApplicationWindow):
         self.notice.set_selectable(True)
         response_box.append(self.notice)
 
-        split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, vexpand=True, position=246,
-                          wide_handle=True)
-        split.set_start_child(request_tabs)
-        split.set_end_child(response_box)
-        split.set_shrink_start_child(False)
-        split.set_shrink_end_child(False)
-        content.append(split)
+        self.split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, vexpand=True, position=246,
+                               wide_handle=True)
+        self.split.set_start_child(request_tabs)
+        self.split.set_end_child(response_box)
+        self.split.set_shrink_start_child(False)
+        self.split.set_shrink_end_child(False)
+        content.append(self.split)
+        layout_toggle = Gtk.ToggleButton(icon_name="view-dual-symbolic")
+        layout_toggle.set_tooltip_text("Alternar disposição lado a lado")
+        layout_toggle.connect("toggled", self.toggle_layout)
+        titlebar.pack_end(layout_toggle)
 
         layout = Gtk.Box()
         layout.append(sidebar)
@@ -222,6 +244,32 @@ class Window(Gtk.ApplicationWindow):
             model.append([method])
         completion = Gtk.EntryCompletion(model=model, text_column=0)
         return completion
+
+    def method_menu(self):
+        menu = Gtk.MenuButton(icon_name="pan-down-symbolic")
+        menu.set_tooltip_text("Selecionar método HTTP")
+        menu.update_property([Gtk.AccessibleProperty.LABEL], ["Selecionar método HTTP"])
+        popup = Gtk.Popover()
+        choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        choices.add_css_class("method-menu")
+
+        def choose(method):
+            self.method.set_text(method)
+            popup.popdown()
+            self.url.grab_focus()
+
+        for method in METHODS:
+            choices.append(button(method, lambda value=method: choose(value), "flat"))
+        popup.set_child(choices)
+        menu.set_popover(popup)
+        return menu
+
+    def toggle_layout(self, button):
+        side_by_side = button.get_active()
+        self.split.set_orientation(Gtk.Orientation.HORIZONTAL if side_by_side
+                                   else Gtk.Orientation.VERTICAL)
+        size = self.split.get_width() if side_by_side else self.split.get_height()
+        self.split.set_position(size // 2 if size > 0 else 246)
 
     def auth_panel(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -321,6 +369,7 @@ class Window(Gtk.ApplicationWindow):
             row.collection_id = collection.id
             line = Gtk.Box(spacing=9)
             method = label(request.method, "method")
+            method.add_css_class(request.method.lower() if request.method in METHODS else "custom")
             line.append(method)
             description = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
             if request.folder:
@@ -633,6 +682,8 @@ class Window(Gtk.ApplicationWindow):
         self.status.set_label("Resposta")
         self.status.remove_css_class("success")
         self.status.remove_css_class("failure")
+        self.status.remove_css_class("status-badge")
+        self.auth_summary.set_visible(False)
         for view in (self.pretty, self.raw, self.response_headers):
             set_text(view, "")
         self.copy_button.set_sensitive(False)
@@ -646,15 +697,23 @@ class Window(Gtk.ApplicationWindow):
             return
         collection = self.collection(self.request_collection or self.collection_id)
         variables = dict(collection.variables) if collection else {}
+        environment = "Sem ambiente ativo"
         for env in self.workspace.environments:
             if env.id == self.workspace.active_environment:
                 variables.update(env.variables)
+                environment = f"Ambiente: {env.name}"
                 break
         try:
-            request = prepare(self.draft(), variables)
+            draft = self.draft()
+            request = prepare(draft, variables)
         except (ValueError, UnicodeError) as error:
             self.feedback(str(error), True)
             return
+        auth = f"Autenticação configurada: {draft.auth_type}"
+        if draft.auth_type == "Nenhuma":
+            manual = any(name.lower() == "authorization" for name, _ in request.headers)
+            auth = "Authorization definido em Cabeçalhos" if manual else "Sem esquema na aba Autenticação"
+        context = f"{environment}   ·   {auth}"
         self.reset_response()
         self.status.set_label("Enviando…")
         self.send_button.set_visible(False)
@@ -666,7 +725,7 @@ class Window(Gtk.ApplicationWindow):
             try:
                 response = send(request, cancelled)
                 preview = response.preview()
-                GLib.idle_add(self.finish_request, cancelled, response, preview, None)
+                GLib.idle_add(self.finish_request, cancelled, response, preview, None, context)
             except Cancelled:
                 GLib.idle_add(self.finish_request, cancelled, None, None, None)
             except (OSError, ValueError, RuntimeError) as error:
@@ -678,7 +737,7 @@ class Window(Gtk.ApplicationWindow):
             self.in_flight.set()
             self.cancel_button.set_sensitive(False)
 
-    def finish_request(self, cancelled, response, preview, error):
+    def finish_request(self, cancelled, response, preview, error, context=""):
         if cancelled is not self.in_flight:
             return
         self.in_flight = None
@@ -695,12 +754,21 @@ class Window(Gtk.ApplicationWindow):
             )
             self.status.add_css_class("success" if 200 <= response.status < 300 else
                                       "failure" if response.status >= 400 else "section")
+            self.status.add_css_class("status-badge")
             raw, pretty, clipped = preview
             set_text(self.pretty, pretty if pretty is not None else raw or "")
             set_text(self.raw, raw or "")
             set_text(self.response_headers, response.headers.replace("\x00", "�"))
             self.copy_button.set_sensitive(True)
             self.export_button.set_sensitive(True)
+            if response.status in (401, 403):
+                state = "Não autorizado" if response.status == 401 else "Acesso negado"
+                challenge = "   ·   Consulte WWW-Authenticate em Cabeçalhos" if (
+                    response.has_header("WWW-Authenticate")
+                ) else ""
+                self.auth_summary.set_label(f"{state}   ·   {context}{challenge}")
+                self.auth_summary.set_visible(True)
+                self.response_tabs.set_current_page(0 if raw else 2)
             if raw is None:
                 self.feedback("Resposta binária ou codificação desconhecida. Use Salvar corpo para abrir o arquivo.")
             elif clipped:

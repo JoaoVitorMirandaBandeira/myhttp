@@ -15,6 +15,13 @@ from myhttp.transport import MAX_BODY, PREVIEW, Cancelled, Response, send
 
 
 class PreviewTests(unittest.TestCase):
+    def test_challenge_is_reported_only_for_final_response(self):
+        response = Response(401, 0, "HTTP/1.1 200 Connection established\r\n"
+                            "Proxy-Authenticate: Basic\r\n\r\n"
+                            "HTTP/2 401\r\nwww-authenticate: Bearer\r\n\r\n", b"", "")
+        self.assertTrue(response.has_header("WWW-Authenticate"))
+        self.assertFalse(response.has_header("Proxy-Authenticate"))
+
     def test_previews_json_binary_and_truncated_utf8(self):
         raw, pretty, clipped = Response(200, 0.1, "", b'{"a":1}', "application/json").preview()
         self.assertEqual(raw, '{"a":1}')

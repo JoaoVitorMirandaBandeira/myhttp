@@ -1,0 +1,8 @@
+[package]
+name = "myhttp-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+myhttp-core = { path = "../myhttp-core" }
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context"] }

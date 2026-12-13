@@ -20,6 +20,12 @@ class Response:
     body: bytes
     content_type: str
 
+    def has_header(self, name):
+        """Look at the final header block, excluding proxy and interim responses."""
+        headers = re.split(r"(?m)^HTTP/[^\n]*\n", self.headers)[-1]
+        return any(line.partition(":")[0].casefold() == name.casefold()
+                   for line in headers.splitlines() if ":" in line)
+
     def preview(self):
         data = self.body[:PREVIEW]
         clipped = len(self.body) > PREVIEW

@@ -1,12 +1,23 @@
 .brand { font-size: 21px; font-weight: 800; letter-spacing: -0.8px; }
 .section { font-size: 13px; font-weight: 750; }
-.sidebar { padding: 16px; background: alpha(currentColor, .035); }
+.sidebar { padding: 16px; background: alpha(currentColor, .055); }
 .content { padding: 18px 22px 14px; }
+.address { padding: 6px; border-radius: 9px; background: alpha(currentColor, .045); }
+.address entry, .address button { min-height: 34px; }
+.request-url, .http-method { font-family: monospace; font-size: 13px; }
+.http-method { font-weight: 700; }
+.method-menu { padding: 4px; }
 .dialog-form { padding: 16px; }
 .request-list { background: transparent; }
-.request-list row { padding: 9px 7px; border-radius: 6px; }
-.request-list .current { background: alpha(@theme_selected_bg_color, .17); }
-.method { color: @theme_selected_bg_color; font: 700 11px monospace; }
+.request-list row { padding: 8px 7px; border-radius: 6px; }
+.request-list .current { background: alpha(@theme_selected_bg_color, .22); }
+.method { font: 700 11px monospace; padding: 1px 5px; border-radius: 4px; background: alpha(currentColor, .09); }
+.method.get, .method.head { background: alpha(@success_color, .18); }
+.method.post { background: alpha(@theme_selected_bg_color, .30); }
+.method.delete { background: alpha(@error_color, .18); }
+.response-panel { padding: 8px 0 0; }
+.auth-summary { padding: 8px 10px; border-radius: 6px; background: alpha(@error_color, .14); }
+.status-badge { padding: 4px 6px; font: 700 12px monospace; }
 .failure { color: @error_color; }
 .success { color: @success_color; }
 notebook > header { background: transparent; }

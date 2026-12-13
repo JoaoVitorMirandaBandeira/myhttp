@@ -20,3 +20,18 @@ jobs:
         run: xvfb-run -a dbus-run-session -- /usr/bin/python3 -m unittest discover -s tests -v
       - name: Conferir a versão do launcher
         run: ./run --version
+      - name: Validar o backlog
+        run: /usr/bin/python3 tools/publish_backlog.py --dry-run > /dev/null
+
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Usar Rust estável
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Formatação
+        run: cargo +stable fmt --all --check
+      - name: Clippy
+        run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - name: Testes Rust
+        run: cargo +stable test --locked --workspace

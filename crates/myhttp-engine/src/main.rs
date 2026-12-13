@@ -1,0 +1,64 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Arg, Command, value_parser};
+use myhttp_core::Workspace;
+
+fn command() -> Command {
+    Command::new("myhttp-engine")
+        .version(env!("CARGO_PKG_VERSION"))
+        .about("Diagnóstico do workspace e da preparação HTTP")
+        .subcommand_required(true)
+        .arg(
+            Arg::new("workspace")
+                .long("workspace")
+                .value_name("ARQUIVO")
+                .value_parser(value_parser!(PathBuf))
+                .required(true),
+        )
+        .subcommand(Command::new("inspect").about("Valida o formato sem gravar ou enviar tráfego."))
+        .subcommand(
+            Command::new("check")
+                .about("Prepara a requisição e mostra apenas metadados.")
+                .arg(Arg::new("request-id").required(true)),
+        )
+}
+
+fn run(args: clap::ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
+    let path = args
+        .get_one::<PathBuf>("workspace")
+        .expect("arquivo é obrigatório");
+    let workspace = Workspace::load(path)?;
+    if let Some(("check", options)) = args.subcommand() {
+        let id = options
+            .get_one::<String>("request-id")
+            .expect("ID é obrigatório");
+        let request = workspace.prepare(id)?;
+        let body_size = request.body.as_ref().map_or(0, Vec::len);
+        println!(
+            "{} · {} cabeçalho(s) · {body_size} bytes no corpo · pronta.",
+            request.method,
+            request.headers.len()
+        );
+    } else {
+        let requests: usize = workspace
+            .collections
+            .iter()
+            .map(|group| group.requests.len())
+            .sum();
+        println!(
+            "{} coleção(ões), {requests} requisição(ões), {} ambiente(s).",
+            workspace.collections.len(),
+            workspace.environments.len()
+        );
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    if let Err(error) = run(command().get_matches()) {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

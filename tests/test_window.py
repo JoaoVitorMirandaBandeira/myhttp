@@ -54,3 +54,20 @@ class WindowTests(unittest.TestCase):
             self.assertIn("35 ms", window.status.get_label())
             self.assertEqual(get_text(window.pretty), '{\n  "ok": true\n}')
             self.assertTrue(window.copy_button.get_sensitive())
+
+            window.response_tabs.set_current_page(2)
+            window.auth_type.set_selected(1)
+            window.auth_value.set_text("simulated-token")
+            denied = Response(401, 0.05, "HTTP/1.1 401 Unauthorized\nWWW-Authenticate: Bearer\n",
+                              b'{"message":"token expired"}', "application/json")
+            with patch("myhttp.window.send", return_value=denied):
+                window.start_request()
+                limit = time.monotonic() + 3
+                while window.in_flight and time.monotonic() < limit:
+                    self.GLib.MainContext.default().iteration(False)
+                    time.sleep(0.01)
+            self.assertIn("HTTP 401", window.status.get_label())
+            self.assertIn("Bearer", window.auth_summary.get_label())
+            self.assertIn("WWW-Authenticate", window.auth_summary.get_label())
+            self.assertNotIn("simulated-token", window.auth_summary.get_label())
+            self.assertEqual(window.response_tabs.get_current_page(), 0)

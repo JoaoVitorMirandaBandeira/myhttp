@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "collections": [
+    {
+      "name": "Catálogo",
+      "id": "collection",
+      "variables": { "baseUrl": "https://example.invalid", "name": "Coleção" },
+      "requests": [
+        {
+          "name": "Editar registro",
+          "method": "patch",
+          "url": "{{baseUrl}}/items?existing=%2B#local",
+          "headers": "Accept: application/json\nAuthorization: antigo",
+          "params": "tag=um dois\ntag=três",
+          "body_type": "JSON",
+          "body": "{\"name\":\"{{name}}\"}",
+          "auth_type": "Bearer",
+          "auth_name": "",
+          "auth_value": "{{token}}",
+          "folder": "Catálogo / Itens",
+          "id": "request"
+        }
+      ]
+    }
+  ],
+  "environments": [
+    {
+      "name": "Local",
+      "id": "local",
+      "variables": {
+        "baseUrl": "{{scheme}}://localhost:8080",
+        "scheme": "http",
+        "token": "segredo-de-teste",
+        "name": "João"
+      }
+    }
+  ],
+  "active_environment": "local"
+}

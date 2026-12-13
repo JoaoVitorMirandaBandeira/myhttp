@@ -27,6 +27,7 @@ Abra o myhttp, deixe o método como `GET` e envie para `http://127.0.0.1:8080/`.
 - Use **Importar Postman** para abrir um JSON de coleção v2.1 ou um ambiente exportado. A coleção aparece na barra lateral, com os caminhos das pastas acima dos nomes das requisições. A importação informa quando encontra scripts, tipos de autenticação ou corpos que ainda estão fora do escopo.
 - Em **Ambientes** e **Editar coleção**, informe variáveis como um objeto JSON com valores de texto. Use-as na URL, no corpo, nos cabeçalhos e na autenticação com `{{nome}}`. O ambiente ativo prevalece quando a coleção define a mesma variável.
 - A resposta tem abas de corpo formatado, corpo original e cabeçalhos. É possível copiar a aba e salvar o corpo completo de uma resposta aceita.
+- O botão de painel dividido alterna entre os layouts empilhado e lado a lado. Respostas HTTP 401 e 403 destacam o ambiente e o esquema usados no envio, com acesso direto ao corpo retornado.
 
 ## Dados e compatibilidade
 
@@ -35,6 +36,18 @@ O workspace usa um JSON versionado em `${XDG_DATA_HOME:-$HOME/.local/share}/myht
 A primeira versão cobre HTTP e HTTPS, cabeçalhos, parâmetros, corpo JSON/texto/formulário, Bearer, Basic e API key. Scripts de coleção, multipart, OAuth, cookies persistentes, sincronização, histórico e empacotamento para distribuição ficam para versões futuras.
 
 ## Desenvolvimento
+
+O [estudo de mercado](docs/pesquisa-de-mercado.md) reúne as referências de Postman, Insomnia, Bruno e OpenAPI. O [backlog](docs/backlog.md) detalha prioridades, dependências e critérios de aceite. A [arquitetura](docs/arquitetura-rust.md) descreve a migração.
+
+O workspace Cargo inclui o núcleo de preparação de requisições em Rust e um executável de diagnóstico. Para provar a leitura do formato v1 com uma fixture sintética:
+
+```sh
+cargo test --workspace --locked
+cargo run --locked -p myhttp-engine -- \
+  --workspace crates/myhttp-core/tests/fixtures/workspace-v1.json check request
+```
+
+O diagnóstico não altera o workspace nem envia tráfego. A janela em `./run` ainda usa o protótipo GTK em Python.
 
 - `myhttp/core.py` modela requisições, variáveis, importação e persistência sem depender do GTK.
 - `myhttp/transport.py` chama o curl e prepara a prévia da resposta.
@@ -45,3 +58,5 @@ A primeira versão cobre HTTP e HTTPS, cabeçalhos, parâmetros, corpo JSON/text
 ```
 
 O teste HTTP usa um servidor efêmero em loopback. O teste da janela requer uma sessão gráfica. O workflow do GitHub Actions usa Xvfb e exige os dois testes de integração.
+
+Para revisar as issues antes de publicar, use `/usr/bin/python3 tools/publish_backlog.py --dry-run`. O modo `--repo dono/nome` usa uma sessão autenticada do GitHub CLI para publicar no repositório privado.
