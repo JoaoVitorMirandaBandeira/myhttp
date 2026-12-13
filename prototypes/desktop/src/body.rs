@@ -156,6 +156,16 @@ impl BodyDraft {
         }
     }
 
+    pub fn preferred_height(&self) -> f32 {
+        match self.kind {
+            BodyKind::None => 130.,
+            BodyKind::FormData => self.form.preferred_height(),
+            BodyKind::UrlEncoded => self.urlencoded.preferred_height(),
+            BodyKind::Raw | BodyKind::GraphQl => 250.,
+            BodyKind::Binary => 184.,
+        }
+    }
+
     fn automatic_content_type(&self) -> Option<&'static str> {
         match self.kind {
             BodyKind::None => None,
@@ -228,18 +238,12 @@ fn parse_json(value: &str) -> Result<Value, serde_json::Error> {
 }
 
 impl Workbench {
-    pub fn body_editor(&self, cx: &Context<Self>) -> Div {
+    pub fn body_editor(&self, window: &Window, cx: &Context<Self>) -> Div {
         let request = self.current_request().expect("aba de requisição");
         let draft = &self.drafts[request];
         let body = &draft.body;
         let variables = self.variables(cx);
-        let content_type = draft
-            .headers
-            .values(cx)
-            .into_iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("Content-Type"))
-            .map(|(_, value)| resolve(&value, &variables).text)
-            .or_else(|| body.automatic_content_type().map(str::to_owned));
+        let content_type = body.automatic_content_type();
         let controls = div()
             .flex()
             .flex_wrap()
@@ -261,17 +265,21 @@ impl Workbench {
             }))
             .when(body.kind == BodyKind::Raw, |row| {
                 row.child(
-                    Select::new(&body.raw_select)
-                        .w(px(114.))
-                        .h(px(26.))
-                        .text_color(rgb(ACCENT_TEXT))
-                        .accessibility_label("Formato do raw"),
+                    div().w(px(114.)).flex_none().child(
+                        Select::new(&body.raw_select)
+                            .w_full()
+                            .h(px(26.))
+                            .text_color(rgb(ACCENT_TEXT))
+                            .accessibility_label("Formato do raw"),
+                    ),
                 )
             })
             .when_some(content_type, |row, mime| {
                 row.child(
                     div()
                         .ml_auto()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .font_family(MONO)
                         .text_size(px(11.))
                         .text_color(rgb(TEXT_MUTED))
@@ -289,8 +297,8 @@ impl Workbench {
                 .py_2()
                 .text_color(rgb(TEXT_MUTED))
                 .child("Esta requisição não envia corpo."),
-            BodyKind::FormData => body.form.render(cx),
-            BodyKind::UrlEncoded => body.urlencoded.render(cx),
+            BodyKind::FormData => body.form.render(window, cx),
+            BodyKind::UrlEncoded => body.urlencoded.render(window, cx),
             BodyKind::Raw => div()
                 .child(textarea(
                     request,

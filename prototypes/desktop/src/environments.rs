@@ -45,7 +45,10 @@ fn input(
 
 fn watch(state: &Entity<InputState>, cx: &mut Context<Workbench>) -> Subscription {
     cx.subscribe(state, |_, _, event: &InputEvent, cx| {
-        if matches!(event, InputEvent::Change) {
+        if matches!(
+            event,
+            InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+        ) {
             cx.notify();
         }
     })
@@ -413,14 +416,19 @@ impl Workbench {
         cx.notify();
     }
 
-    pub fn environment_editor(&self, id: usize, cx: &Context<Self>) -> impl IntoElement {
+    pub fn environment_editor(
+        &self,
+        id: usize,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let env = &self.environments[id];
         let active = self.active_environment == Some(id);
         div().id("environment-editor").flex_1().min_h_0().overflow_y_scroll().px_6().py_5()
             .child(div().flex().flex_col().gap_4()
                 .child(div().flex().items_center().gap_3()
                     .child(div().w(px(320.)).min_w_0().child(Input::new(&env.name).appearance(false)
-                        .text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).accessibility_id("Nome do ambiente")))
+                        .text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).aria_label("Nome do ambiente")))
                     .when(active, |line| line.child(div().rounded_full().px(px(10.)).py(px(3.))
                         .text_size(px(12.)).font_weight(FontWeight::MEDIUM).bg(rgb(SUCCESS_BG))
                         .text_color(rgb(SUCCESS)).child("Ambiente ativo")))
@@ -442,8 +450,8 @@ impl Workbench {
                                     this.environments[id].variables[i].enabled = *checked;
                                     cx.notify();
                                 }))))
-                            .child(input_cell(&v.key, 1., true, cx))
-                            .child(input_cell(&v.value, 1.4, true, cx))
+                            .child(input_cell(&v.key, 1., true, window, cx))
+                            .child(input_cell(&v.value, 1.4, true, window, cx))
                             .child(fixed_cell(90., true).child(Checkbox::new("secret").accessibility_label("Valor secreto")
                                 .checked(v.secret).on_change(cx.listener(move |this, checked, window, cx| {
                                     let variable = &mut this.environments[id].variables[i];

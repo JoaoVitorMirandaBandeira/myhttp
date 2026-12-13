@@ -109,10 +109,10 @@ impl PairEditor {
             cx.subscribe_in(
                 state,
                 window,
-                move |this, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.pairs_changed(request, kind, window, cx);
-                    }
+                move |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => this.pairs_changed(request, kind, window, cx),
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                    _ => {}
                 },
             )
         });
@@ -175,6 +175,12 @@ impl PairEditor {
     }
 
     pub fn read_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Workbench>) {
+        if self.bulk {
+            let raw = self.raw.read(cx).value();
+            if let Some(rows) = parse(&raw, self.separator) {
+                self.replace(rows, window, cx);
+            }
+        }
         let descriptions: Vec<_> = self
             .rows
             .iter()
@@ -316,7 +322,15 @@ impl PairEditor {
         self.bulk = !self.bulk;
     }
 
-    pub fn render(&self, cx: &Context<Workbench>) -> Div {
+    pub fn preferred_height(&self) -> f32 {
+        if self.bulk {
+            220.
+        } else {
+            154. + 34. * self.rows.len() as f32
+        }
+    }
+
+    pub fn render(&self, window: &Window, cx: &Context<Workbench>) -> Div {
         let (request, kind) = (self.request, self.kind);
         let (title, hint, add) = match kind {
             PairKind::Params => (
@@ -331,7 +345,7 @@ impl PairEditor {
             ),
             _ => ("", "", "+ Adicionar campo"),
         };
-        let mut content = div().when(!title.is_empty(), |content| {
+        let mut content = div().flex().flex_col().when(!title.is_empty(), |content| {
             content.child(
                 div()
                     .flex()
@@ -404,7 +418,7 @@ impl PairEditor {
                                     })),
                             ),
                         )
-                        .child(input_cell(&row.key, 1., true, cx))
+                        .child(input_cell(&row.key, 1., true, window, cx))
                         .when_some(row.form.as_ref(), |line, form| {
                             line.child(
                                 fixed_cell(110., true).child(
@@ -454,10 +468,10 @@ impl PairEditor {
                                         })),
                                 )
                             } else {
-                                input_cell(&row.value, 1., true, cx)
+                                input_cell(&row.value, 1., true, window, cx)
                             },
                         )
-                        .child(input_cell(&row.description, 1.2, false, cx))
+                        .child(input_cell(&row.description, 1.2, false, window, cx))
                         .child(
                             fixed_cell(40., true).child(
                                 action("remove")
@@ -474,6 +488,7 @@ impl PairEditor {
         );
         content.child(
             action("add-pair")
+                .self_start()
                 .mt(px(10.))
                 .text_color(rgb(ACCENT_TEXT))
                 .child(add)
@@ -541,13 +556,24 @@ pub fn header_cell(label: &'static str, weight: f32) -> Div {
     flexible_cell(weight).child(label)
 }
 
-pub fn input_cell(state: &Entity<InputState>, weight: f32, mono: bool, _cx: &App) -> Div {
-    flexible_cell(weight).child(
-        Input::new(state)
-            .appearance(false)
-            .w_full()
-            .when(mono, |input| input.font_family(MONO)),
-    )
+pub fn input_cell(
+    state: &Entity<InputState>,
+    weight: f32,
+    mono: bool,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    flexible_cell(weight)
+        .when(state.read(cx).focus_handle(cx).is_focused(window), |cell| {
+            cell.bg(rgb(BG_RAISED))
+        })
+        .child(
+            Input::new(state)
+                .appearance(false)
+                .text_size(px(BASE_SIZE))
+                .w_full()
+                .when(mono, |input| input.font_family(MONO)),
+        )
 }
 
 pub fn parse(text: &str, separator: char) -> Option<Vec<(&str, &str, bool)>> {

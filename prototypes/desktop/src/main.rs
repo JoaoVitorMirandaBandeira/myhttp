@@ -19,7 +19,7 @@ use gpui_kit::{
     component::{
         IndexPath,
         input::{Input, InputEvent, InputState},
-        resizable::{h_resizable, resizable_panel, v_resizable},
+        resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         select::{Select, SelectEvent, SelectState},
         tooltip::Tooltip,
     },
@@ -30,6 +30,13 @@ use pairs::{PairEditor, PairKind};
 use response::{HistoryEntry, ResponseState, ResponseTab, ResponseView};
 
 use theme::*;
+
+actions!(
+    workspace,
+    [DismissPopup, FocusNextControl, FocusPreviousControl]
+);
+
+const NARROW_WIDTH: f32 = 1180.;
 
 struct Assets;
 
@@ -142,9 +149,9 @@ impl Draft {
                     this.drafts[index].dirty = true;
                     cx.notify();
                 }
-                InputEvent::PressEnter {
-                    secondary: false, ..
-                } if this.active == Some(TabKey::Request(index)) => this.send(cx),
+                InputEvent::PressEnter { .. } if this.active == Some(TabKey::Request(index)) => {
+                    this.send(cx)
+                }
                 InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
             },
@@ -253,6 +260,12 @@ enum TabKey {
     Environment(usize),
 }
 
+struct StackedPanel {
+    state: Entity<ResizableState>,
+    preferred: Option<Pixels>,
+    resized: bool,
+}
+
 struct Workbench {
     filter: Entity<InputState>,
     drafts: Vec<Draft>,
@@ -262,20 +275,49 @@ struct Workbench {
     active_environment: Option<usize>,
     environment_popup: Option<EnvironmentPopup>,
     section: Section,
+    focus: FocusHandle,
+    narrow_sidebar: bool,
     collection_open: bool,
     folders_open: [bool; 3],
     side_by_side: bool,
+    stacked_panels: [StackedPanel; 4],
     history: VecDeque<HistoryEntry>,
     _filter_subscription: Subscription,
+    _shortcut_subscription: Subscription,
 }
 
 impl Workbench {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar requisições"));
-        let filter_subscription = cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.section = Section::Collections;
-                cx.notify();
+        let filter_subscription = cx.subscribe_in(
+            &filter,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.section = Section::Collections;
+                    this.narrow_sidebar = window.viewport_size().width < px(NARROW_WIDTH);
+                    cx.notify();
+                }
+            },
+        );
+
+        // Keep workspace shortcuts ahead of the editor's and buttons' local bindings.
+        let window_id = window.window_handle().window_id();
+        let workbench = cx.weak_entity();
+        let shortcuts = cx.intercept_keystrokes(move |event, window, cx| {
+            let key = &event.keystroke;
+            if window.window_handle().window_id() != window_id
+                || key.modifiers
+                    != (Modifiers {
+                        control: true,
+                        ..Modifiers::default()
+                    })
+            {
+                return;
+            }
+            if matches!(key.key.as_str(), "k" | "enter" | "s" | "n" | "w") {
+                let _ = workbench.update(cx, |this, cx| this.shortcut(&key.key, window, cx));
+                cx.stop_propagation();
             }
         });
         Self {
@@ -289,11 +331,38 @@ impl Workbench {
             active_environment: Some(0),
             environment_popup: None,
             section: Section::Collections,
+            focus: cx.focus_handle(),
+            narrow_sidebar: false,
             collection_open: true,
             folders_open: [true; 3],
             side_by_side: false,
+            stacked_panels: std::array::from_fn(|_| StackedPanel {
+                state: cx.new(|_| ResizableState::default()),
+                preferred: None,
+                resized: false,
+            }),
             history: VecDeque::new(),
             _filter_subscription: filter_subscription,
+            _shortcut_subscription: shortcuts,
+        }
+    }
+
+    fn shortcut(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match key {
+            "k" => self.filter.read(cx).focus_handle(cx).focus(window, cx),
+            "enter" => self.send(cx),
+            "s" => self.save_request(cx),
+            "n" => self.new_request(false, window, cx),
+            "w" => {
+                if let Some(index) = self
+                    .open_tabs
+                    .iter()
+                    .position(|key| Some(*key) == self.active)
+                {
+                    self.close_tab(index, cx);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -322,6 +391,7 @@ impl Workbench {
             self.open_tabs.push(key);
         }
         self.active = Some(key);
+        self.narrow_sidebar = false;
         self.environment_popup = None;
         cx.notify();
     }
@@ -407,7 +477,7 @@ impl Workbench {
                         div().flex_1().min_w_0().child(
                             Input::new(&self.filter)
                                 .appearance(false)
-                                .accessibility_id("Filtrar requisições"),
+                                .aria_label("Filtrar requisições"),
                         ),
                     )
                     .child(
@@ -421,7 +491,7 @@ impl Workbench {
                             .child("Ctrl K"),
                     ),
             )
-            .child(div().w(px(300.)).min_w_0())
+            .child(div().w(px(300.)).min_w(px(175.)))
     }
 
     fn footer(&self, side_by_side: bool, cx: &Context<Self>) -> impl IntoElement {
@@ -464,7 +534,7 @@ impl Workbench {
             )
     }
 
-    fn rail(&self, cx: &Context<Self>) -> Div {
+    fn rail(&self, narrow: bool, cx: &Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
@@ -502,6 +572,10 @@ impl Workbench {
                         .child(Icon::new(icon).size(px(18.)))
                         .child(section.title())
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if narrow {
+                                this.narrow_sidebar =
+                                    this.section != section || !this.narrow_sidebar;
+                            }
                             this.section = section;
                             cx.notify();
                         }))
@@ -678,6 +752,7 @@ impl Workbench {
                     .flex()
                     .min_w_0()
                     .overflow_x_scroll()
+                    .tab_group()
                     .children(self.open_tabs.iter().enumerate().map(|(position, &key)| {
                         let (name, method, dirty) = match key {
                             TabKey::Request(id) => {
@@ -745,17 +820,17 @@ impl Workbench {
                                         this.close_tab(position, cx)
                                     })),
                             )
-                    })),
-            )
-            .child(
-                action("add-draft")
-                    .w(px(40.))
-                    .flex_none()
-                    .text_size(px(18.))
-                    .child("+")
-                    .accessibility_label("Nova requisição")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.new_request(false, window, cx)),
+                    }))
+                    .child(
+                        action("add-draft")
+                            .w(px(40.))
+                            .flex_none()
+                            .text_size(px(18.))
+                            .child("+")
+                            .accessibility_label("Nova requisição")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_request(false, window, cx)
+                            })),
                     ),
             )
             .child(div().flex_1())
@@ -826,7 +901,7 @@ impl Workbench {
                         div().w(px(280.)).min_w_0().child(
                             Input::new(&draft.name)
                                 .appearance(false)
-                                .accessibility_id("Nome da requisição")
+                                .aria_label("Nome da requisição")
                                 .text_size(px(14.))
                                 .font_weight(FontWeight::SEMIBOLD),
                         ),
@@ -912,7 +987,7 @@ impl Workbench {
                                         Input::new(&draft.url)
                                             .appearance(false)
                                             .font_family(MONO)
-                                            .accessibility_id("URL")
+                                            .aria_label("URL")
                                             .when(styled_url, |input| {
                                                 input.text_color(transparent_black())
                                             })
@@ -933,8 +1008,8 @@ impl Workbench {
                             })
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if sending { "Cancelar" } else { "Enviar" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if sending {
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if matches!(this.draft().response, ResponseState::Sending(_)) {
                                     this.cancel(cx);
                                 } else {
                                     this.send(cx);
@@ -1055,7 +1130,7 @@ impl Workbench {
                                 Input::new(&draft.token)
                                     .appearance(false)
                                     .font_family(MONO)
-                                    .accessibility_id("Token"),
+                                    .aria_label("Token"),
                             ),
                         )
                         .child(
@@ -1080,7 +1155,7 @@ impl Workbench {
             })
     }
 
-    fn request_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn request_panel(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let draft = self.draft();
         let strip = tabs()
             .border_t_1()
@@ -1111,10 +1186,10 @@ impl Workbench {
                 }))
             }));
         let content = match draft.request_tab {
-            RequestTab::Params => draft.parameters.render(cx),
-            RequestTab::Headers => draft.headers.render(cx),
+            RequestTab::Params => draft.parameters.render(window, cx),
+            RequestTab::Headers => draft.headers.render(window, cx),
             RequestTab::Auth => self.authorization(cx),
-            RequestTab::Body => self.body_editor(cx),
+            RequestTab::Body => self.body_editor(window, cx),
         };
         panel().child(strip).child(
             div()
@@ -1133,37 +1208,67 @@ impl Workbench {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = window.viewport_size().width;
-        let side_by_side = self.side_by_side && width >= px(1180.);
-        let panels = self.current_request().map(|_| {
+        let narrow = width < px(NARROW_WIDTH);
+        let side_by_side = self.side_by_side && !narrow;
+        let missing_url = self.current_request().is_some_and(|id| {
+            !resolve(&self.drafts[id].url.read(cx).value(), &self.variables(cx))
+                .missing
+                .is_empty()
+        });
+        let extra = if missing_url { px(24.) } else { px(0.) };
+        let height = (window.viewport_size().height - px(216.) - extra).max(px(230.));
+        let max_request = (height * 0.46).max(px(110.));
+        let panels = self.current_request().map(|id| {
             if side_by_side {
                 h_resizable("horizontal")
                     .child(
                         resizable_panel()
                             .size_range(px(330.)..px(2400.))
-                            .pr_2()
-                            .child(self.request_panel(cx)),
+                            .child(self.request_panel(window, cx)),
                     )
                     .child(
                         resizable_panel()
                             .size_range(px(348.)..px(2400.))
-                            .pl_2()
                             .child(self.response_panel(cx)),
                     )
                     .into_any_element()
             } else {
-                v_resizable("vertical")
+                let tab = self.drafts[id].request_tab;
+                let desired = match tab {
+                    RequestTab::Params => self.drafts[id].parameters.preferred_height(),
+                    RequestTab::Headers => self.drafts[id].headers.preferred_height(),
+                    RequestTab::Auth => 154.,
+                    RequestTab::Body => self.drafts[id].body.preferred_height(),
+                };
+                let initial = px(desired).min(max_request);
+                let panel = &mut self.stacked_panels[tab as usize];
+                let state = panel.state.clone();
+                if !panel.resized && panel.preferred != Some(initial) {
+                    let measured = panel.preferred.replace(initial).is_some();
+                    if measured {
+                        let state = state.clone();
+                        window.defer(cx, move |window, cx| {
+                            state
+                                .update(cx, |state, cx| state.resize_panel(0, initial, window, cx));
+                        });
+                    }
+                }
+                v_resizable(("vertical", tab as usize))
+                    .with_state(&state)
+                    .on_resize(cx.listener(move |this, _, _, _| {
+                        this.stacked_panels[tab as usize].resized = true;
+                    }))
                     .child(
                         resizable_panel()
-                            .size(px(258.))
-                            .size_range(px(135.)..px(1600.))
-                            .pb_1()
-                            .child(self.request_panel(cx)),
+                            .size(initial)
+                            .fixed()
+                            .size_range(px(80.)..max_request)
+                            .child(self.request_panel(window, cx)),
                     )
                     .child(
                         resizable_panel()
-                            .size((window.viewport_size().height - px(438.)).max(px(225.)))
-                            .size_range(px(180.)..px(1600.))
-                            .pt_1()
+                            .size(height - initial)
+                            .size_range(px(110.)..Pixels::MAX)
                             .child(self.response_panel(cx)),
                     )
                     .into_any_element()
@@ -1171,6 +1276,16 @@ impl Render for Workbench {
         });
 
         div()
+            .id("myhttp-workspace")
+            .key_context("MyhttpWorkspace")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &DismissPopup, _, cx| {
+                this.environment_popup = None;
+                this.narrow_sidebar = false;
+                cx.notify();
+            }))
+            .on_action(|_: &FocusNextControl, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPreviousControl, window, cx| window.focus_prev(cx))
             .size_full()
             .flex()
             .flex_col()
@@ -1184,8 +1299,11 @@ impl Render for Workbench {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.rail(cx))
-                    .child(self.sidebar(cx))
+                    .relative()
+                    .child(self.rail(narrow, cx))
+                    .when(!narrow || self.narrow_sidebar, |row| {
+                        row.child(self.sidebar(cx))
+                    })
                     .child(
                         div()
                             .flex()
@@ -1215,7 +1333,7 @@ impl Render for Workbench {
                                     ))
                                     .into_any_element(),
                                 Some(TabKey::Environment(id)) => {
-                                    self.environment_editor(id, cx).into_any_element()
+                                    self.environment_editor(id, window, cx).into_any_element()
                                 }
                                 Some(TabKey::Request(_)) => div()
                                     .id("workbench")
@@ -1225,13 +1343,11 @@ impl Render for Workbench {
                                     .min_w_0()
                                     .min_h_0()
                                     .overflow_y_scroll()
-                                    .gap_3()
-                                    .p_3()
                                     .child(self.request_bar(window, cx))
                                     .child(
                                         div()
                                             .flex_1()
-                                            .min_h(px(if side_by_side { 288. } else { 325. }))
+                                            .min_h(px(220.))
                                             .flex()
                                             .flex_col()
                                             .children(panels),
@@ -1253,6 +1369,7 @@ fn action(id: impl Into<ElementId>) -> Button {
         .cursor_pointer()
         .text_color(rgb(TEXT_MUTED))
         .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
+        .focus_visible(|style| style.bg(rgb(BG_RAIL_SELECTED)))
 }
 
 fn dot(size: f32, color: u32) -> Div {
@@ -1282,7 +1399,7 @@ fn tree_button(id: impl Into<ElementId>, expanded: bool, label: &'static str) ->
         .h(px(30.))
         .px_1()
         .rounded_md()
-        .text_sm()
+        .text_size(px(BASE_SIZE))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
         .child(
@@ -1335,8 +1452,6 @@ fn panel() -> Div {
         .flex()
         .flex_col()
         .overflow_hidden()
-        .border_t_1()
-        .border_color(rgb(BORDER))
         .bg(rgb(BG_APP))
 }
 
@@ -1356,14 +1471,17 @@ fn tab_button(id: impl Into<ElementId>, title: &'static str, selected: bool) -> 
         .accessibility_label(title)
         .flex()
         .items_center()
-        .h(px(36.))
-        .px_2()
+        .h(px(39.))
         .border_b_2()
-        .border_color(rgb(if selected { ACCENT } else { BG_APP }))
+        .border_color(if selected {
+            rgb(ACCENT).into()
+        } else {
+            transparent_black()
+        })
         .text_color(rgb(if selected { TEXT } else { TEXT_MUTED }))
         .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
         .cursor_pointer()
-        .text_sm()
+        .text_size(px(BASE_SIZE))
         .child(title)
 }
 
@@ -1371,7 +1489,24 @@ fn main() {
     application().with_assets(Assets).run(|cx| {
         gpui_kit::init(cx);
         theme::apply(cx);
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        cx.bind_keys([
+            KeyBinding::new("escape", DismissPopup, Some("MyhttpWorkspace")),
+            KeyBinding::new("tab", FocusNextControl, Some("MyhttpWorkspace > Input")),
+            KeyBinding::new(
+                "shift-tab",
+                FocusPreviousControl,
+                Some("MyhttpWorkspace > Input"),
+            ),
+        ]);
+        let reference = size(px(1440.), px(900.));
+        let window_size = cx.primary_display().map_or(reference, |display| {
+            let screen = display.bounds().size;
+            size(
+                reference.width.min(screen.width - px(24.)),
+                reference.height.min(screen.height - px(48.)),
+            )
+        });
+        let bounds = Bounds::centered(None, window_size, cx);
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1384,7 +1519,13 @@ fn main() {
                 ..Default::default()
             },
             cx,
-            |window, cx| cx.new(|cx| Workbench::new(window, cx)),
+            |window, cx| {
+                cx.new(|cx| {
+                    let view = Workbench::new(window, cx);
+                    view.focus.focus(window, cx);
+                    view
+                })
+            },
         )
         .expect("Não foi possível abrir a janela do myhttp.");
         cx.activate(true);

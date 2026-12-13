@@ -38,7 +38,7 @@ pub const PATCH: u32 = 0xd0a8ff;
 pub const BORDER_RESPONSE: u32 = 0x1f2230;
 pub const POPOVER_SHADOW: u32 = 0x000000;
 
-pub const MONO: &str = "monospace";
+pub const MONO: &str = "DejaVu Sans Mono";
 pub const BASE_SIZE: f32 = 13.;
 pub const CODE_SIZE: f32 = 12.5;
 pub const CODE_LINE: f32 = 20.;
@@ -58,6 +58,9 @@ pub fn apply(cx: &mut App) {
     theme.colors.popover_foreground = rgb(TEXT).into();
     theme.colors.list_hover = rgb(BG_ROW_HOVER).into();
     theme.colors.list_active = rgb(BG_SELECTED).into();
+    theme.mono_font_family = MONO.into();
+    theme.mono_font_size = px(CODE_SIZE);
+    theme.tokens = (&theme.colors).into();
 }
 
 pub fn method_color(method: &str) -> u32 {
