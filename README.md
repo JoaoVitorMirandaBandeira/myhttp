@@ -1,8 +1,8 @@
 # myhttp
 
-Cliente HTTP de desktop para Linux, focado em criar, repetir e inspecionar requisições. A primeira versão usa Python 3, GTK 4 para a janela e o curl do sistema para HTTP e HTTPS. As coleções ficam na máquina e o aplicativo abre sem login.
+Cliente HTTP de desktop para Linux, focado em criar, repetir e inspecionar requisições. O desenvolvimento segue em Rust. O protótipo em Python, GTK 4 e curl serve como referência durante a migração. As coleções ficam na máquina e o aplicativo abre sem login.
 
-## Abrir no Ubuntu
+## Abrir o protótipo no Ubuntu
 
 Requer Ubuntu 24.04 ou posterior, Python 3 com PyGObject, GTK 4 e curl 8.4 ou posterior. Execute no terminal da sessão gráfica.
 
@@ -37,9 +37,21 @@ A primeira versão cobre HTTP e HTTPS, cabeçalhos, parâmetros, corpo JSON/text
 
 ## Desenvolvimento
 
-O [estudo de mercado](docs/pesquisa-de-mercado.md) reúne as referências de Postman, Insomnia, Bruno e OpenAPI. O [backlog](docs/backlog.md) detalha prioridades, dependências e critérios de aceite. A [arquitetura](docs/arquitetura-rust.md) descreve a migração.
+O [estudo de mercado](docs/pesquisa-de-mercado.md) reúne as referências de Postman, Insomnia, Bruno e OpenAPI. O [backlog](docs/backlog.md) detalha prioridades, dependências e critérios de aceite. A [arquitetura](docs/arquitetura-rust.md) descreve a migração. A [especificação de design](docs/design/workspace.md) define a nova área de trabalho.
 
-O workspace Cargo inclui o núcleo de preparação de requisições em Rust e um executável de diagnóstico. Para provar a leitura do formato v1 com uma fixture sintética:
+### Protótipo de layout em Rust
+
+Abra a janela GPUI em uma sessão gráfica Linux:
+
+```sh
+CARGO_TARGET_DIR=target/desktop-prototype cargo run --locked --manifest-path prototypes/desktop/Cargo.toml
+```
+
+Abra requisições pela árvore de coleções e alterne entre elas pelas abas. Edite parâmetros e cabeçalhos diretamente na tabela ou use **Edição em lote**. Clique em **Enviar** para simular uma resposta e revisite a requisição no **Histórico**. Em uma janela larga, use **Lado a lado** no rodapé para mudar a disposição ou **Inspetor** para alternar o painel de contexto. Em **Consultar conta**, envie primeiro sem token para ver um 401. Em seguida, informe `demo-token` na aba **Autorização** e envie novamente para ver um 200. O protótipo usa dados de demonstração em memória e mantém seu workspace fora do teste.
+
+### Núcleo e ferramentas Rust
+
+O workspace Cargo inclui o núcleo de preparação de requisições e o executável `myhttp-engine`. Os comandos `inspect` e `check` leem os formatos v1 e v2 sem gravar nem enviar tráfego. Para testar com uma fixture sintética:
 
 ```sh
 cargo test --workspace --locked
@@ -47,7 +59,19 @@ cargo run --locked -p myhttp-engine -- \
   --workspace crates/myhttp-core/tests/fixtures/workspace-v1.json check request
 ```
 
-O diagnóstico não altera o workspace nem envia tráfego. A janela em `./run` ainda usa o protótipo GTK em Python.
+### Migrar um workspace para v2
+
+Feche o protótipo antes de migrar. Faça o primeiro ensaio com uma cópia local do workspace:
+
+```sh
+cargo run --locked -p myhttp-engine -- --workspace /caminho/da/copia.json migrate
+```
+
+O comando grava o backup `copia.json.v1.bak` com os bytes originais e substitui a cópia atomicamente pela versão 2. Repetir o comando sobre o mesmo arquivo v2 mantém os arquivos existentes. Para recuperar a versão anterior, use o backup como arquivo v1 ou copie-o para o caminho do workspace com o aplicativo fechado.
+
+O protótipo aberto por `./run` exige um arquivo v1. O workspace e seus backups podem conter credenciais e ficam com permissão `0600` quando gravados pelo migrador.
+
+### Referência do protótipo
 
 - `myhttp/core.py` modela requisições, variáveis, importação e persistência sem depender do GTK.
 - `myhttp/transport.py` chama o curl e prepara a prévia da resposta.
