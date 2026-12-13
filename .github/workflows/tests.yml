@@ -1,0 +1,22 @@
+name: Testes
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    env:
+      GTK_A11Y: none
+      MYHTTP_REQUIRE_NETWORK: "1"
+      MYHTTP_REQUIRE_DISPLAY: "1"
+      NO_PROXY: 127.0.0.1,localhost
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar dependências do sistema
+        run: sudo apt-get update && sudo apt-get install -y curl python3-gi gir1.2-gtk-4.0 xvfb xauth dbus-daemon
+      - name: Rodar testes
+        run: xvfb-run -a dbus-run-session -- /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Conferir a versão do launcher
+        run: ./run --version

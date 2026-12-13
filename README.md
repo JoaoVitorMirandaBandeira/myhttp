@@ -1,0 +1,47 @@
+# myhttp
+
+Cliente HTTP de desktop para Linux, focado em criar, repetir e inspecionar requisições. A primeira versão usa Python 3, GTK 4 para a janela e o curl do sistema para HTTP e HTTPS. As coleções ficam na máquina e o aplicativo abre sem login.
+
+## Abrir no Ubuntu
+
+Requer Ubuntu 24.04 ou posterior, Python 3 com PyGObject, GTK 4 e curl 8.4 ou posterior. Execute no terminal da sessão gráfica.
+
+```sh
+./run
+```
+
+Se alguma dependência estiver faltando, instale-a com `sudo apt install python3-gi gir1.2-gtk-4.0 curl`.
+
+## Testar uma requisição
+
+Suba um servidor local em outro terminal a partir da pasta do projeto.
+
+```sh
+/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory tests
+```
+
+Abra o myhttp, deixe o método como `GET` e envie para `http://127.0.0.1:8080/`. A resposta deve mostrar HTTP 200, o tempo, o tamanho do corpo e a listagem dos arquivos de teste.
+
+- **Ctrl+Enter** envia a requisição. **Ctrl+S** salva na coleção. **Ctrl+N** abre um rascunho.
+- A aba **Cabeçalhos** usa uma linha `Nome: valor` para cada cabeçalho. **Parâmetros** e o corpo de tipo **Formulário** usam uma linha `nome=valor` por campo. Para JSON e texto, cole o conteúdo diretamente em **Corpo**.
+- Use **Importar Postman** para abrir um JSON de coleção v2.1 ou um ambiente exportado. A coleção aparece na barra lateral, com os caminhos das pastas acima dos nomes das requisições. A importação informa quando encontra scripts, tipos de autenticação ou corpos que ainda estão fora do escopo.
+- Em **Ambientes** e **Editar coleção**, informe variáveis como um objeto JSON com valores de texto. Use-as na URL, no corpo, nos cabeçalhos e na autenticação com `{{nome}}`. O ambiente ativo prevalece quando a coleção define a mesma variável.
+- A resposta tem abas de corpo formatado, corpo original e cabeçalhos. É possível copiar a aba e salvar o corpo completo de uma resposta aceita.
+
+## Dados e compatibilidade
+
+O workspace usa um JSON versionado em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/workspace.json`, com gravação por substituição atômica e permissão de arquivo `0600`. Tokens, senhas e valores de ambientes salvos ficam nesse arquivo em texto claro. O curl recebe URL e cabeçalhos por stdin e usa a validação TLS padrão do sistema. Cada envio tem timeout de 30 segundos. Redirecionamentos aparecem como respostas 3xx. A prévia tem limite de 512 KiB e a resposta completa aceita até 16 MiB.
+
+A primeira versão cobre HTTP e HTTPS, cabeçalhos, parâmetros, corpo JSON/texto/formulário, Bearer, Basic e API key. Scripts de coleção, multipart, OAuth, cookies persistentes, sincronização, histórico e empacotamento para distribuição ficam para versões futuras.
+
+## Desenvolvimento
+
+- `myhttp/core.py` modela requisições, variáveis, importação e persistência sem depender do GTK.
+- `myhttp/transport.py` chama o curl e prepara a prévia da resposta.
+- `myhttp/window.py` coordena o editor e a resposta. O envio e a formatação rodam fora da thread da interface.
+
+```sh
+/usr/bin/python3 -m unittest discover -s tests -v
+```
+
+O teste HTTP usa um servidor efêmero em loopback. O teste da janela requer uma sessão gráfica. O workflow do GitHub Actions usa Xvfb e exige os dois testes de integração.

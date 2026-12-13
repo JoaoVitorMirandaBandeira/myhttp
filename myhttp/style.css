@@ -1,0 +1,14 @@
+.brand { font-size: 21px; font-weight: 800; letter-spacing: -0.8px; }
+.section { font-size: 13px; font-weight: 750; }
+.sidebar { padding: 16px; background: alpha(currentColor, .035); }
+.content { padding: 18px 22px 14px; }
+.dialog-form { padding: 16px; }
+.request-list { background: transparent; }
+.request-list row { padding: 9px 7px; border-radius: 6px; }
+.request-list .current { background: alpha(@theme_selected_bg_color, .17); }
+.method { color: @theme_selected_bg_color; font: 700 11px monospace; }
+.failure { color: @error_color; }
+.success { color: @success_color; }
+notebook > header { background: transparent; }
+notebook > stack { padding: 10px; }
+textview { font-size: 13px; }
