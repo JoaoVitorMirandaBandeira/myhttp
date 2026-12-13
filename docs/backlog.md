@@ -102,7 +102,7 @@ Depende de P0-02, P0-07 e P0-08.
 
 Cobrir núcleo, transporte, migração e fluxos de desktop com ambientes reproduzíveis.
 
-- [ ] CI executa formatação, Clippy, testes Rust, regressão do protótipo e testes de rede em loopback.
+- [ ] CI executa formatação, Clippy e testes de regressão do aplicativo Rust, incluindo migração e rede em loopback. O protótipo Python serve como referência de compatibilidade durante a migração.
 - [ ] Smoke tests guardam evidência de importação, salvamento, abertura, 401 e cancelamento.
 - [ ] Benchmark registra hardware, distro, pacote, p50/p95 e RSS em três tamanhos de coleção.
 
