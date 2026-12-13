@@ -4156,6 +4156,7 @@ name = "myhttp-desktop-prototype"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "regex",
  "serde_json",
 ]
 

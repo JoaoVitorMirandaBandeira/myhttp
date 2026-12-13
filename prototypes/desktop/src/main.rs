@@ -1,10 +1,12 @@
 mod demo;
+mod environments;
 mod pairs;
 mod theme;
 
 use std::{borrow::Cow, time::Duration};
 
 use demo::{EXAMPLES, Exchange};
+use environments::{Environment, EnvironmentPopup, mask_token, resolve};
 use gpui_kit::{
     assets::IconName,
     component::{Icon, status_bar::StatusBar},
@@ -170,7 +172,8 @@ impl Draft {
                 }
                 InputEvent::PressEnter {
                     secondary: false, ..
-                } if this.active == index && !this.open_tabs.is_empty() => this.send(cx),
+                } if this.active == Some(TabKey::Request(index)) => this.send(cx),
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
             },
         );
@@ -277,11 +280,20 @@ impl Section {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabKey {
+    Request(usize),
+    Environment(usize),
+}
+
 struct Workbench {
     filter: Entity<InputState>,
     drafts: Vec<Draft>,
-    open_tabs: Vec<usize>,
-    active: usize,
+    open_tabs: Vec<TabKey>,
+    active: Option<TabKey>,
+    environments: Vec<Environment>,
+    active_environment: Option<usize>,
+    environment_popup: Option<EnvironmentPopup>,
     section: Section,
     collection_open: bool,
     folders_open: [bool; 3],
@@ -305,8 +317,11 @@ impl Workbench {
             drafts: (0..EXAMPLES.len())
                 .map(|index| Draft::new(index, window, cx))
                 .collect(),
-            open_tabs: vec![0, 1],
-            active: 0,
+            open_tabs: vec![TabKey::Request(0), TabKey::Request(1)],
+            active: Some(TabKey::Request(0)),
+            environments: Environment::examples(window, cx),
+            active_environment: Some(0),
+            environment_popup: None,
             section: Section::Collections,
             collection_open: true,
             folders_open: [true; 3],
@@ -317,48 +332,62 @@ impl Workbench {
         }
     }
 
+    fn current_request(&self) -> Option<usize> {
+        match self.active {
+            Some(TabKey::Request(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     fn draft(&self) -> &Draft {
-        &self.drafts[self.active]
+        &self.drafts[self.current_request().expect("aba de requisição")]
     }
 
     fn draft_mut(&mut self) -> &mut Draft {
-        &mut self.drafts[self.active]
+        let id = self.current_request().expect("aba de requisição");
+        &mut self.drafts[id]
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.open_tabs.contains(&index) {
-            self.open_tabs.push(index);
+        self.open_tab(TabKey::Request(index), cx);
+    }
+
+    fn open_tab(&mut self, key: TabKey, cx: &mut Context<Self>) {
+        if !self.open_tabs.contains(&key) {
+            self.open_tabs.push(key);
         }
-        self.active = index;
+        self.active = Some(key);
+        self.environment_popup = None;
         self.copied = false;
         cx.notify();
     }
 
     fn close_tab(&mut self, position: usize, cx: &mut Context<Self>) {
         let closed = self.open_tabs.remove(position);
-        if matches!(self.drafts[closed].response, ResponseState::Sending(_)) {
-            self.drafts[closed].response = ResponseState::Cancelled;
+        if let TabKey::Request(id) = closed
+            && matches!(self.drafts[id].response, ResponseState::Sending(_))
+        {
+            self.drafts[id].response = ResponseState::Cancelled;
         }
-        if closed == self.active {
-            if let Some(&next) = self
+        if self.active == Some(closed) {
+            self.active = self
                 .open_tabs
                 .get(position)
                 .or_else(|| self.open_tabs.last())
-            {
-                self.select(next, cx);
-            } else {
-                self.section = Section::Collections;
-            }
+                .copied();
+            self.copied = false;
         }
         cx.notify();
     }
 
     fn send(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.current_request() else {
+            return;
+        };
         if matches!(self.draft().response, ResponseState::Sending(_)) {
             return;
         }
         self.copied = false;
-        let index = self.active;
         let draft = self.draft();
         let url = draft.url.read(cx).value();
         let parameters = draft.parameters.send_values(cx);
@@ -580,7 +609,7 @@ impl Workbench {
     fn sidebar(&self, cx: &Context<Self>) -> Div {
         let content = match self.section {
             Section::Collections => self.collection_tree(cx),
-            Section::Environments => div(),
+            Section::Environments => self.environment_list(cx),
             Section::History => self.history_list(cx),
         };
         div()
@@ -606,15 +635,24 @@ impl Workbench {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.section.title()),
                     )
-                    .when(self.section == Section::Collections, |heading| {
+                    .when(self.section != Section::History, |heading| {
+                        let collections = self.section == Section::Collections;
                         heading.child(
-                            action("add-collection")
+                            action("add-sidebar")
                                 .size(px(28.))
                                 .text_size(px(18.))
                                 .child("+")
-                                .accessibility_label("Nova requisição na coleção")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.new_request(true, window, cx)
+                                .accessibility_label(if collections {
+                                    "Nova requisição na coleção"
+                                } else {
+                                    "Novo ambiente"
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if collections {
+                                        this.new_request(true, window, cx);
+                                    } else {
+                                        this.new_environment(window, cx);
+                                    }
                                 })),
                         )
                     }),
@@ -681,8 +719,7 @@ impl Workbench {
                                     )
                                     .when(open, |list| {
                                         list.children(items.into_iter().map(|(id, draft)| {
-                                            let selected =
-                                                !self.open_tabs.is_empty() && id == self.active;
+                                            let selected = self.active == Some(TabKey::Request(id));
                                             action(("request", id))
                                                 .justify_start()
                                                 .h(px(30.))
@@ -786,9 +823,27 @@ impl Workbench {
                     .flex()
                     .min_w_0()
                     .overflow_x_scroll()
-                    .children(self.open_tabs.iter().enumerate().map(|(position, &id)| {
-                        let draft = &self.drafts[id];
-                        let active = self.active == id;
+                    .children(self.open_tabs.iter().enumerate().map(|(position, &key)| {
+                        let (name, method, dirty) = match key {
+                            TabKey::Request(id) => {
+                                let draft = &self.drafts[id];
+                                (
+                                    draft.name.read(cx).value(),
+                                    method_label(draft.method).w_auto(),
+                                    draft.dirty,
+                                )
+                            }
+                            TabKey::Environment(id) => (
+                                self.environments[id].label(cx),
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(10.))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("ENV"),
+                                false,
+                            ),
+                        };
+                        let active = self.active == Some(key);
                         div()
                             .flex()
                             .items_center()
@@ -799,6 +854,8 @@ impl Workbench {
                             .pr(px(6.))
                             .border_r_1()
                             .border_color(rgb(BORDER))
+                            .relative()
+                            .when(active, |tab| tab.bg(rgb(BG_APP)))
                             .child(
                                 div()
                                     .absolute()
@@ -808,25 +865,23 @@ impl Workbench {
                                     .h(px(2.))
                                     .when(active, |line| line.bg(rgb(ACCENT))),
                             )
-                            .relative()
-                            .when(active, |tab| tab.bg(rgb(BG_APP)))
                             .child(
-                                action(("open-request", id))
+                                action(("open-tab", position))
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
                                     .justify_start()
                                     .gap_2()
                                     .text_color(rgb(if active { TEXT } else { TEXT_MUTED }))
-                                    .child(method_label(draft.method).w_auto())
-                                    .child(div().truncate().child(draft.name.read(cx).value()))
+                                    .child(method)
+                                    .child(div().truncate().child(name))
                                     .on_click(
-                                        cx.listener(move |this, _, _, cx| this.select(id, cx)),
+                                        cx.listener(move |this, _, _, cx| this.open_tab(key, cx)),
                                     ),
                             )
-                            .when(draft.dirty, |tab| tab.child(dot(6., ACCENT)))
+                            .when(dirty, |tab| tab.child(dot(6., ACCENT)))
                             .child(
-                                action(("close-tab", id))
+                                action(("close-tab", position))
                                     .size(px(22.))
                                     .flex_none()
                                     .child("×")
@@ -849,33 +904,11 @@ impl Workbench {
                     ),
             )
             .child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .border_l_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .h(px(28.))
-                            .min_w(px(150.))
-                            .px(px(10.))
-                            .rounded(px(6.))
-                            .bg(rgb(BG_INPUT))
-                            .border_1()
-                            .border_color(rgb(BORDER_INPUT))
-                            .child(dot(8., TEXT_SUBTLE))
-                            .child("Sem ambiente"),
-                    ),
-            )
+            .child(self.environment_controls(cx))
     }
 
     fn save_request(&mut self, cx: &mut Context<Self>) {
-        if self.open_tabs.is_empty() {
+        if self.current_request().is_none() {
             return;
         }
         let draft = self.draft_mut();
@@ -888,11 +921,34 @@ impl Workbench {
         cx.notify();
     }
 
-    fn request_bar(&self, cx: &mut Context<Self>) -> Div {
+    fn request_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let draft = self.draft();
         let sending = matches!(draft.response, ResponseState::Sending(_));
         let url = draft.url.read(cx).value();
-        let (url_tip, missing) = (url.to_string(), Vec::<String>::new());
+        let resolved = resolve(&url, &self.variables(cx));
+        let url_tip = resolved.text;
+        let missing = resolved.missing;
+        let styled_url = !resolved.references.is_empty()
+            && !draft.url.read(cx).focus_handle(cx).is_focused(window);
+        let mut end = 0;
+        let mut segments = Vec::new();
+        for (range, exists) in resolved.references {
+            if range.start > end {
+                segments.push(div().flex_none().child(url[end..range.start].to_owned()));
+            }
+            segments.push(
+                div()
+                    .flex_none()
+                    .rounded(px(3.))
+                    .bg(rgb(if exists { BG_SELECTED } else { DANGER_BG }))
+                    .text_color(rgb(if exists { ACCENT_TEXT } else { DANGER }))
+                    .child(url[range.clone()].to_owned()),
+            );
+            end = range.end;
+        }
+        if end < url.len() {
+            segments.push(div().flex_none().child(url[end..].to_owned()));
+        }
         div()
             .flex()
             .flex_col()
@@ -979,6 +1035,21 @@ impl Workbench {
                                     .min_w_0()
                                     .flex_1()
                                     .px_3()
+                                    .relative()
+                                    .overflow_hidden()
+                                    .font_family(MONO)
+                                    .when(styled_url, |url| {
+                                        url.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left_3()
+                                                .flex()
+                                                .items_center()
+                                                .children(segments),
+                                        )
+                                    })
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(url_tip.clone()).build(window, cx)
                                     })
@@ -987,6 +1058,9 @@ impl Workbench {
                                             .appearance(false)
                                             .font_family(MONO)
                                             .accessibility_id("URL")
+                                            .when(styled_url, |input| {
+                                                input.text_color(transparent_black())
+                                            })
                                             .w_full(),
                                     ),
                             ),
@@ -1020,7 +1094,11 @@ impl Workbench {
                         .mb(px(10.))
                         .text_size(px(12.))
                         .text_color(rgb(DANGER))
-                        .child(missing.join(", ")),
+                        .child(format!(
+                            "Não definida em \"{}\": {}",
+                            self.environment_name(cx),
+                            missing.join(", ")
+                        )),
                 )
             })
     }
@@ -1072,6 +1150,18 @@ impl Workbench {
     fn authorization(&self, cx: &Context<Self>) -> Div {
         let draft = self.draft();
         let token = draft.token.read(cx).value();
+        let resolved = resolve(&token, &self.variables(cx));
+        let preview = if token.is_empty() {
+            "Informe um token".to_owned()
+        } else if !resolved.missing.is_empty() {
+            format!(
+                "Não resolvido: {} não existe no ambiente ativo",
+                resolved.missing.join(", ")
+            )
+        } else {
+            format!("Resolve para: Bearer {}", mask_token(&resolved.text))
+        };
+
         div()
             .flex()
             .gap_6()
@@ -1111,11 +1201,16 @@ impl Workbench {
                                     .accessibility_id("Token"),
                             ),
                         )
-                        .child(div().text_size(px(12.)).child(if token.is_empty() {
-                            "Informe um token"
-                        } else {
-                            "Resolve para: Bearer ••••"
-                        })),
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(if resolved.missing.is_empty() {
+                                    TEXT_MUTED
+                                } else {
+                                    DANGER
+                                }))
+                                .child(preview),
+                        ),
                 )
             })
             .when(!draft.bearer, |row| {
@@ -1318,39 +1413,41 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = window.viewport_size().width;
         let side_by_side = self.side_by_side && width >= px(1180.);
-        let panels = if side_by_side {
-            h_resizable("horizontal")
-                .child(
-                    resizable_panel()
-                        .size_range(px(330.)..px(2400.))
-                        .pr_2()
-                        .child(self.request_panel(cx)),
-                )
-                .child(
-                    resizable_panel()
-                        .size_range(px(348.)..px(2400.))
-                        .pl_2()
-                        .child(self.response_panel(cx)),
-                )
-                .into_any_element()
-        } else {
-            v_resizable("vertical")
-                .child(
-                    resizable_panel()
-                        .size(px(258.))
-                        .size_range(px(135.)..px(1600.))
-                        .pb_1()
-                        .child(self.request_panel(cx)),
-                )
-                .child(
-                    resizable_panel()
-                        .size((window.viewport_size().height - px(438.)).max(px(225.)))
-                        .size_range(px(180.)..px(1600.))
-                        .pt_1()
-                        .child(self.response_panel(cx)),
-                )
-                .into_any_element()
-        };
+        let panels = self.current_request().map(|_| {
+            if side_by_side {
+                h_resizable("horizontal")
+                    .child(
+                        resizable_panel()
+                            .size_range(px(330.)..px(2400.))
+                            .pr_2()
+                            .child(self.request_panel(cx)),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size_range(px(348.)..px(2400.))
+                            .pl_2()
+                            .child(self.response_panel(cx)),
+                    )
+                    .into_any_element()
+            } else {
+                v_resizable("vertical")
+                    .child(
+                        resizable_panel()
+                            .size(px(258.))
+                            .size_range(px(135.)..px(1600.))
+                            .pb_1()
+                            .child(self.request_panel(cx)),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size((window.viewport_size().height - px(438.)).max(px(225.)))
+                            .size_range(px(180.)..px(1600.))
+                            .pt_1()
+                            .child(self.response_panel(cx)),
+                    )
+                    .into_any_element()
+            }
+        });
 
         div()
             .size_full()
@@ -1376,8 +1473,8 @@ impl Render for Workbench {
                             .min_w_0()
                             .min_h_0()
                             .child(self.open_requests(cx))
-                            .child(if self.open_tabs.is_empty() {
-                                div()
+                            .child(match self.active {
+                                None => div()
                                     .flex_1()
                                     .flex()
                                     .flex_col()
@@ -1395,9 +1492,11 @@ impl Render for Workbench {
                                             this.new_request(false, window, cx)
                                         }),
                                     ))
-                                    .into_any_element()
-                            } else {
-                                div()
+                                    .into_any_element(),
+                                Some(TabKey::Environment(id)) => {
+                                    self.environment_editor(id, cx).into_any_element()
+                                }
+                                Some(TabKey::Request(_)) => div()
                                     .id("workbench")
                                     .flex()
                                     .flex_col()
@@ -1407,16 +1506,16 @@ impl Render for Workbench {
                                     .overflow_y_scroll()
                                     .gap_3()
                                     .p_3()
-                                    .child(self.request_bar(cx))
+                                    .child(self.request_bar(window, cx))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_h(px(if side_by_side { 288. } else { 325. }))
                                             .flex()
                                             .flex_col()
-                                            .child(panels),
+                                            .children(panels),
                                     )
-                                    .into_any_element()
+                                    .into_any_element(),
                             }),
                     ),
             )
