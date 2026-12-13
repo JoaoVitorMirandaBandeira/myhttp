@@ -1,13 +1,34 @@
+use std::path::PathBuf;
+
 use gpui_kit::{
     component::{
         checkbox::Checkbox,
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        select::{Select, SelectEvent},
     },
     prelude::*,
     *,
 };
 
-use crate::{RequestTab, Workbench, action, field, theme::*};
+use crate::body::{file_name, pick_file};
+use crate::{Choice, ChoiceState, Icon, IconName, Workbench, action, choice, field, theme::*};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PairKind {
+    Params,
+    Headers,
+    FormData,
+    UrlEncoded,
+}
+
+const FIELD_TYPES: [&str; 2] = ["Texto", "Arquivo"];
+
+struct FormKind {
+    select: ChoiceState,
+    file_mode: bool,
+    path: Option<PathBuf>,
+    _subscription: Subscription,
+}
 
 pub struct PairEditor {
     raw: Entity<TextareaState>,
@@ -16,7 +37,7 @@ pub struct PairEditor {
     bulk: bool,
     invalid_bulk: bool,
     request: usize,
-    tab: RequestTab,
+    kind: PairKind,
     _raw_subscription: Subscription,
 }
 
@@ -26,24 +47,25 @@ pub struct PairRow {
     description: Entity<InputState>,
     pub enabled: bool,
     _subscriptions: [Subscription; 3],
+    form: Option<FormKind>,
 }
 
 impl PairEditor {
     pub fn new(
         request: usize,
-        tab: RequestTab,
+        kind: PairKind,
         data: &str,
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) -> Self {
-        let separator = if tab == RequestTab::Headers { ':' } else { '=' };
+        let separator = if kind == PairKind::Headers { ':' } else { '=' };
         let raw = cx.new(|cx| TextareaState::new(window, cx).rows(4));
         let raw_subscription = cx.subscribe_in(
             &raw,
             window,
             move |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) && this.pair_editor(request, tab).bulk {
-                    this.pairs_changed(request, tab, window, cx);
+                if matches!(event, InputEvent::Change) && this.pair_editor(request, kind).bulk {
+                    this.pairs_changed(request, kind, window, cx);
                 }
             },
         );
@@ -54,7 +76,7 @@ impl PairEditor {
             bulk: false,
             invalid_bulk: false,
             request,
-            tab,
+            kind,
             _raw_subscription: raw_subscription,
         };
         editor.replace(
@@ -82,17 +104,37 @@ impl PairEditor {
                         .default_value(value.to_owned())
                 })
             });
-        let (request, tab) = (self.request, self.tab);
+        let (request, kind) = (self.request, self.kind);
         let subscriptions = [&key, &value, &description].map(|state| {
             cx.subscribe_in(
                 state,
                 window,
                 move |this, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::Change) {
-                        this.pairs_changed(request, tab, window, cx);
+                        this.pairs_changed(request, kind, window, cx);
                     }
                 },
             )
+        });
+        let form = (kind == PairKind::FormData).then(|| {
+            let select = choice(&FIELD_TYPES, 0, window, cx);
+            let row = key.entity_id();
+            let subscription =
+                cx.subscribe(&select, move |this, _, event: &SelectEvent<Choice>, cx| {
+                    if let SelectEvent::Confirm(Some(label)) = event
+                        && let Some(form) = this.pair_editor_mut(request, kind).form_row(row)
+                    {
+                        form.file_mode = *label == "Arquivo";
+                        this.drafts[request].dirty = true;
+                        cx.notify();
+                    }
+                });
+            FormKind {
+                select,
+                file_mode: false,
+                path: None,
+                _subscription: subscription,
+            }
         });
         PairRow {
             key,
@@ -100,6 +142,7 @@ impl PairEditor {
             description,
             enabled,
             _subscriptions: subscriptions,
+            form,
         }
     }
 
@@ -190,6 +233,41 @@ impl PairEditor {
         )
     }
 
+    fn form_row(&mut self, row: EntityId) -> Option<&mut FormKind> {
+        self.rows
+            .iter_mut()
+            .find(|p| p.key.entity_id() == row)?
+            .form
+            .as_mut()
+    }
+
+    pub fn values(&self, cx: &App) -> Vec<(String, String)> {
+        if self.bulk {
+            return parse(&self.raw.read(cx).value(), self.separator)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, _, enabled)| *enabled)
+                .map(|(key, value, _)| (key.to_owned(), value.to_owned()))
+                .collect();
+        }
+        self.rows
+            .iter()
+            .filter(|p| p.enabled)
+            .filter_map(|p| {
+                let key = p.key.read(cx).value();
+                if key.is_empty() {
+                    return None;
+                }
+                let value = if let Some(form) = p.form.as_ref().filter(|form| form.file_mode) {
+                    form.path.as_deref().map(file_name).unwrap_or_default()
+                } else {
+                    p.value.read(cx).value().to_string()
+                };
+                Some((key.to_string(), value))
+            })
+            .collect()
+    }
+
     pub fn count(&self, cx: &App) -> usize {
         if self.bulk {
             return parse(&self.raw.read(cx).value(), self.separator)
@@ -253,46 +331,49 @@ impl PairEditor {
     }
 
     pub fn render(&self, cx: &Context<Workbench>) -> Div {
-        let (request, tab) = (self.request, self.tab);
-        let (title, hint, add) = match tab {
-            RequestTab::Params => (
+        let (request, kind) = (self.request, self.kind);
+        let (title, hint, add) = match kind {
+            PairKind::Params => (
                 "Query params",
                 "Sincronizado com a URL",
                 "+ Adicionar parâmetro",
             ),
-            _ => (
+            PairKind::Headers => (
                 "Cabeçalhos",
                 "Aceita {{variáveis}}",
                 "+ Adicionar cabeçalho",
             ),
+            _ => ("", "", "+ Adicionar campo"),
         };
-        let mut content = div().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .pb_2()
-                .child(div().flex_1().text_color(rgb(TEXT_MUTED)).child(title))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(TEXT_SUBTLE))
-                        .child(hint),
-                )
-                .child(
-                    action("bulk-edit")
-                        .text_color(rgb(ACCENT_TEXT))
-                        .child(if self.bulk {
-                            "Ver tabela"
-                        } else {
-                            "Edição em lote"
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.pair_editor_mut(request, tab).toggle_mode(window, cx);
-                            cx.notify();
-                        })),
-                ),
-        );
+        let mut content = div().when(!title.is_empty(), |content| {
+            content.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .pb_2()
+                    .child(div().flex_1().text_color(rgb(TEXT_MUTED)).child(title))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(TEXT_SUBTLE))
+                            .child(hint),
+                    )
+                    .child(
+                        action("bulk-edit")
+                            .text_color(rgb(ACCENT_TEXT))
+                            .child(if self.bulk {
+                                "Ver tabela"
+                            } else {
+                                "Edição em lote"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.pair_editor_mut(request, kind).toggle_mode(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+        });
         if self.bulk {
             return content
                 .child(field().child(Textarea::new(&self.raw).appearance(false).font_family(MONO)))
@@ -316,6 +397,9 @@ impl PairEditor {
                     table_header()
                         .child(fixed_cell(40., false))
                         .child(header_cell("Chave", 1.))
+                        .when(kind == PairKind::FormData, |head| {
+                            head.child(fixed_cell(110., true).child("Tipo"))
+                        })
                         .child(header_cell("Valor", 1.))
                         .child(header_cell("Descrição", 1.2))
                         .child(fixed_cell(40., true)),
@@ -328,14 +412,65 @@ impl PairEditor {
                                     .accessibility_label("Ativar")
                                     .checked(row.enabled)
                                     .on_change(cx.listener(move |this, enabled, window, cx| {
-                                        this.pair_editor_mut(request, tab).rows[i].enabled =
+                                        this.pair_editor_mut(request, kind).rows[i].enabled =
                                             *enabled;
-                                        this.pairs_changed(request, tab, window, cx);
+                                        this.pairs_changed(request, kind, window, cx);
                                     })),
                             ),
                         )
                         .child(input_cell(&row.key, 1., true, cx))
-                        .child(input_cell(&row.value, 1., true, cx))
+                        .when_some(row.form.as_ref(), |line, form| {
+                            line.child(
+                                fixed_cell(110., true).child(
+                                    Select::new(&form.select)
+                                        .appearance(false)
+                                        .w_full()
+                                        .accessibility_label("Tipo do campo"),
+                                ),
+                            )
+                        })
+                        .child(
+                            if let Some(form) = row.form.as_ref().filter(|form| form.file_mode) {
+                                let row_id = row.key.entity_id();
+                                flexible_cell(1.).child(
+                                    action("pick-file")
+                                        .min_w_0()
+                                        .gap_2()
+                                        .text_color(rgb(if form.path.is_some() {
+                                            TEXT
+                                        } else {
+                                            ACCENT_TEXT
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Paperclip)
+                                                .size(px(14.))
+                                                .flex_none(),
+                                        )
+                                        .child(
+                                            div().min_w_0().truncate().child(
+                                                form.path
+                                                    .as_deref()
+                                                    .map(file_name)
+                                                    .unwrap_or_else(|| "Selecionar arquivo".into()),
+                                            ),
+                                        )
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            pick_file(cx, move |this, path, cx| {
+                                                if let Some(form) = this
+                                                    .pair_editor_mut(request, kind)
+                                                    .form_row(row_id)
+                                                {
+                                                    form.path = Some(path);
+                                                    this.drafts[request].dirty = true;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })),
+                                )
+                            } else {
+                                input_cell(&row.value, 1., true, cx)
+                            },
+                        )
                         .child(input_cell(&row.description, 1.2, false, cx))
                         .child(
                             fixed_cell(40., true).child(
@@ -344,8 +479,8 @@ impl PairEditor {
                                     .child("×")
                                     .accessibility_label("Remover")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.pair_editor_mut(request, tab).rows.remove(i);
-                                        this.pairs_changed(request, tab, window, cx);
+                                        this.pair_editor_mut(request, kind).rows.remove(i);
+                                        this.pairs_changed(request, kind, window, cx);
                                     })),
                             ),
                         )
@@ -357,10 +492,10 @@ impl PairEditor {
                 .text_color(rgb(ACCENT_TEXT))
                 .child(add)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    let editor = this.pair_editor_mut(request, tab);
+                    let editor = this.pair_editor_mut(request, kind);
                     let row = editor.row("", "", "", true, window, cx);
                     editor.rows.push(row);
-                    this.pairs_changed(request, tab, window, cx);
+                    this.pairs_changed(request, kind, window, cx);
                 })),
         )
     }

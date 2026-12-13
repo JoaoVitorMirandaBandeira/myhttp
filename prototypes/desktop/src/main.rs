@@ -1,3 +1,4 @@
+mod body;
 mod demo;
 mod environments;
 mod pairs;
@@ -5,6 +6,7 @@ mod theme;
 
 use std::{borrow::Cow, time::Duration};
 
+use body::BodyDraft;
 use demo::{EXAMPLES, Exchange};
 use environments::{Environment, EnvironmentPopup, mask_token, resolve};
 use gpui_kit::{
@@ -15,7 +17,7 @@ use gpui_kit::{
     base::Button,
     component::{
         IndexPath,
-        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        input::{Input, InputEvent, InputState},
         resizable::{h_resizable, resizable_panel, v_resizable},
         select::{Select, SelectEvent, SelectState},
         tooltip::Tooltip,
@@ -23,7 +25,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use pairs::PairEditor;
+use pairs::{PairEditor, PairKind};
 
 use theme::*;
 
@@ -128,7 +130,7 @@ struct Draft {
     parameters: PairEditor,
     token: Entity<InputState>,
     headers: PairEditor,
-    body: Entity<TextareaState>,
+    body: BodyDraft,
     request_tab: RequestTab,
     response_tab: ResponseTab,
     response: ResponseState,
@@ -152,14 +154,6 @@ impl Draft {
                 .placeholder("Digite a URL")
                 .default_value(example.map_or("{{baseUrl}}/", |e| e.url))
         });
-        let textarea = |window: &mut Window, cx: &mut Context<Workbench>, hint, text| {
-            cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(5)
-                    .placeholder(hint)
-                    .default_value(text)
-            })
-        };
         let url_subscription = cx.subscribe_in(
             &url,
             window,
@@ -193,13 +187,13 @@ impl Draft {
         };
         let parameters = PairEditor::new(
             index,
-            RequestTab::Params,
+            PairKind::Params,
             example.map_or("", |e| e.params),
             window,
             cx,
         );
         parameters.set_first_description(description, window, cx);
-        let body = textarea(window, cx, "{ }", example.map_or("", |e| e.body));
+        let body = BodyDraft::new(index, example.map(|e| e.body), window, cx);
         let edit_subscriptions = vec![
             cx.subscribe(
                 &method_select,
@@ -227,12 +221,6 @@ impl Draft {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&body, move |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.drafts[index].dirty = true;
-                    cx.notify();
-                }
-            }),
         ];
         Self {
             name,
@@ -249,7 +237,7 @@ impl Draft {
             token,
             headers: PairEditor::new(
                 index,
-                RequestTab::Headers,
+                PairKind::Headers,
                 example.map_or("", |e| e.headers),
                 window,
                 cx,
@@ -391,11 +379,14 @@ impl Workbench {
         let draft = self.draft();
         let url = draft.url.read(cx).value();
         let parameters = draft.parameters.send_values(cx);
-        let body = draft.body.read(cx).value();
+        let body = draft.body.raw.read(cx).value();
         let mut headers = draft.headers.send_values(cx);
         let token = draft.token.read(cx).value();
         if draft.bearer && !token.trim().is_empty() {
             headers.push_str(&format!("\nAuthorization: Bearer {}", token.trim()));
+        }
+        if let Some(content_type) = draft.body.content_type(&draft.headers, cx) {
+            headers.push_str(&format!("\nContent-Type: {content_type}"));
         }
         let outcome = Exchange::prepare(draft.method, &url, &parameters, &headers, &body);
         let task = cx.spawn(async move |view, cx| {
@@ -1103,34 +1094,36 @@ impl Workbench {
             })
     }
 
-    fn pair_editor(&self, id: usize, tab: RequestTab) -> &PairEditor {
+    fn pair_editor(&self, id: usize, kind: PairKind) -> &PairEditor {
         let draft = &self.drafts[id];
-        match tab {
-            RequestTab::Params => &draft.parameters,
-            RequestTab::Headers => &draft.headers,
-            _ => unreachable!(),
+        match kind {
+            PairKind::Params => &draft.parameters,
+            PairKind::Headers => &draft.headers,
+            PairKind::FormData => &draft.body.form,
+            PairKind::UrlEncoded => &draft.body.urlencoded,
         }
     }
 
-    fn pair_editor_mut(&mut self, id: usize, tab: RequestTab) -> &mut PairEditor {
+    fn pair_editor_mut(&mut self, id: usize, kind: PairKind) -> &mut PairEditor {
         let draft = &mut self.drafts[id];
-        match tab {
-            RequestTab::Params => &mut draft.parameters,
-            RequestTab::Headers => &mut draft.headers,
-            _ => unreachable!(),
+        match kind {
+            PairKind::Params => &mut draft.parameters,
+            PairKind::Headers => &mut draft.headers,
+            PairKind::FormData => &mut draft.body.form,
+            PairKind::UrlEncoded => &mut draft.body.urlencoded,
         }
     }
 
     fn pairs_changed(
         &mut self,
         id: usize,
-        tab: RequestTab,
+        kind: PairKind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.drafts[id].dirty = true;
-        if tab == RequestTab::Params
-            && let Some(query) = self.pair_editor(id, tab).url_query(cx)
+        if kind == PairKind::Params
+            && let Some(query) = self.pair_editor(id, kind).url_query(cx)
         {
             let url = &self.drafts[id].url;
             let current = url.read(cx).value();
@@ -1257,13 +1250,7 @@ impl Workbench {
             RequestTab::Params => draft.parameters.render(cx),
             RequestTab::Headers => draft.headers.render(cx),
             RequestTab::Auth => self.authorization(cx),
-            RequestTab::Body => div().child(
-                field().child(
-                    Textarea::new(&draft.body)
-                        .appearance(false)
-                        .font_family(MONO),
-                ),
-            ),
+            RequestTab::Body => self.body_editor(cx),
         };
         panel().child(strip).child(
             div()
