@@ -1,4 +1,7 @@
-use gpui_kit::{component::theme::{Theme, ThemeMode}, *};
+use gpui_kit::{
+    component::theme::{Theme, ThemeMode},
+    *,
+};
 
 pub const BG_APP: u32 = 0x12141c;
 pub const BG_CHROME: u32 = 0x0d0f15;

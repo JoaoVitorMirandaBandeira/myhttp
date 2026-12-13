@@ -3,7 +3,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::{BORDER, BG_FIELD, BG_ROW_HOVER, TEXT_MUTED, TEXT, Workbench, control, field};
+use crate::{BG_FIELD, BG_ROW_HOVER, BORDER, TEXT, TEXT_MUTED, Workbench, control, field};
 
 pub struct PairEditor {
     raw: Entity<TextareaState>,
