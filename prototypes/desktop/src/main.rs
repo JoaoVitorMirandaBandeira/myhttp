@@ -1,5 +1,6 @@
 mod demo;
 mod pairs;
+mod theme;
 
 use std::{borrow::Cow, time::Duration};
 
@@ -9,25 +10,13 @@ use gpui_kit::{
     component::{
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         resizable::{h_resizable, resizable_panel, v_resizable},
-        theme::{Theme, ThemeMode},
     },
     prelude::*,
     *,
 };
 use pairs::PairEditor;
 
-const BACKGROUND: u32 = 0xfdfcfe;
-const SIDEBAR: u32 = 0xf1eff7;
-const PANEL: u32 = 0xfdfcfe;
-const FIELD: u32 = 0xf7f5fa;
-const HOVER: u32 = 0xe9e4f3;
-const BORDER: u32 = 0xded9e8;
-const TEXT: u32 = 0x211b2d;
-const MUTED: u32 = 0x615970;
-const ACCENT: u32 = 0x653bb2;
-const ACCENT_BG: u32 = 0xe8ddf9;
-const MINT: u32 = 0x176c52;
-const RED: u32 = 0xa73153;
+use theme::*;
 
 struct Assets;
 
@@ -300,7 +289,7 @@ impl Workbench {
             .flex_none()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .bg(rgb(SIDEBAR))
+            .bg(rgb(BG_SIDEBAR))
             .child(
                 div()
                     .flex()
@@ -328,7 +317,7 @@ impl Workbench {
                 field()
                     .min_w_0()
                     .w(px(350.))
-                    .bg(rgb(BACKGROUND))
+                    .bg(rgb(BG_APP))
                     .child(Input::new(&self.filter).appearance(false)),
             )
             .child(
@@ -360,7 +349,7 @@ impl Workbench {
                 .border_b_1()
                 .border_color(rgb(BORDER))
                 .text_sm()
-                .child(div().text_color(rgb(MUTED)).child(key))
+                .child(div().text_color(rgb(TEXT_MUTED)).child(key))
                 .child(value)
         };
         div()
@@ -368,7 +357,7 @@ impl Workbench {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(rgb(FIELD))
+            .bg(rgb(BG_FIELD))
             .border_l_1()
             .border_color(rgb(BORDER))
             .child(
@@ -400,7 +389,7 @@ impl Workbench {
                             .px_2()
                             .py_2()
                             .rounded_md()
-                            .bg(rgb(ACCENT_BG))
+                            .bg(rgb(BG_SELECTED))
                             .text_sm()
                             .text_color(rgb(ACCENT))
                             .child("Demonstração local"),
@@ -435,12 +424,12 @@ impl Workbench {
             .flex_none()
             .border_t_1()
             .border_color(rgb(BORDER))
-            .bg(rgb(SIDEBAR))
+            .bg(rgb(BG_SIDEBAR))
             .child(
                 div()
                     .px_1()
                     .text_xs()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_MUTED))
                     .child("Respostas simuladas"),
             )
             .child(
@@ -506,7 +495,7 @@ impl Workbench {
             .flex_col()
             .border_r_1()
             .border_color(rgb(BORDER))
-            .bg(rgb(SIDEBAR))
+            .bg(rgb(BG_SIDEBAR))
             .px_2()
             .py_1()
             .gap_2()
@@ -543,7 +532,7 @@ impl Workbench {
                                 div()
                                     .p_2()
                                     .text_sm()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(TEXT_MUTED))
                                     .child("Nenhuma requisição enviada nesta sessão."),
                             )
                         })
@@ -554,12 +543,12 @@ impl Workbench {
                                     .gap_2()
                                     .h(px(30.))
                                     .px_2()
-                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
                                     .cursor_pointer()
                                     .text_sm()
                                     .child(
                                         div()
-                                            .text_color(rgb(if status < 400 { MINT } else { RED }))
+                                            .text_color(rgb(if status < 400 { SUCCESS } else { DANGER }))
                                             .child(status.to_string()),
                                     )
                                     .child(div().truncate().child(EXAMPLES[index].name))
@@ -598,7 +587,7 @@ impl Workbench {
                                         tree.child(
                                             div()
                                                 .text_sm()
-                                                .text_color(rgb(MUTED))
+                                                .text_color(rgb(TEXT_MUTED))
                                                 .child("Nenhuma requisição encontrada"),
                                         )
                                     })
@@ -652,12 +641,12 @@ impl Workbench {
                                                                     .h(px(31.))
                                                                     .rounded_md()
                                                                     .bg(rgb(if selected {
-                                                                        ACCENT_BG
+                                                                        BG_SELECTED
                                                                     } else {
-                                                                        SIDEBAR
+                                                                        BG_SIDEBAR
                                                                     }))
                                                                     .hover(|style| {
-                                                                        style.bg(rgb(HOVER))
+                                                                        style.bg(rgb(BG_ROW_HOVER))
                                                                     })
                                                                     .cursor_pointer()
                                                                     .child(method_label(
@@ -695,7 +684,7 @@ impl Workbench {
             .overflow_x_scroll()
             .h(px(43.))
             .px_2()
-            .bg(rgb(SIDEBAR))
+            .bg(rgb(BG_SIDEBAR))
             .border_b_1()
             .border_color(rgb(BORDER))
             .children(
@@ -713,7 +702,7 @@ impl Workbench {
                             .flex_none()
                             .h_full()
                             .pr_1()
-                            .bg(rgb(if active { PANEL } else { SIDEBAR }))
+                            .bg(rgb(if active { BG_APP } else { BG_SIDEBAR }))
                             .border_r_1()
                             .border_b_2()
                             .border_color(rgb(if active { ACCENT } else { BORDER }))
@@ -725,8 +714,8 @@ impl Workbench {
                                     .gap_2()
                                     .justify_start()
                                     .cursor_pointer()
-                                    .text_color(rgb(if active { TEXT } else { MUTED }))
-                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .text_color(rgb(if active { TEXT } else { TEXT_MUTED }))
+                                    .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
                                     .child(method_label(method))
                                     .child(div().text_sm().child(example.name))
                                     .on_click(
@@ -738,9 +727,9 @@ impl Workbench {
                                     .accessibility_label(format!("Fechar aba {}", example.name))
                                     .size(px(23.))
                                     .rounded_md()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(TEXT_MUTED))
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
                                     .child("×")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.close_tab(position, cx)
@@ -763,7 +752,7 @@ impl Workbench {
                     .items_center()
                     .gap_2()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_MUTED))
                     .child("API de demonstração")
                     .child("›")
                     .child(example.group)
@@ -784,14 +773,14 @@ impl Workbench {
                     .rounded_md()
                     .border_1()
                     .border_color(rgb(BORDER))
-                    .bg(rgb(PANEL))
+                    .bg(rgb(BG_APP))
                     .child(
                         div()
                             .relative()
                             .child(
                                 control("method", format!("{}   ▾", self.draft().method), false)
                                     .min_w(px(91.))
-                                    .font_family("monospace")
+                                    .font_family(MONO)
                                     .text_color(rgb(method_color(self.draft().method)))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_methods = !this.show_methods;
@@ -810,14 +799,14 @@ impl Workbench {
                                         .gap_1()
                                         .p_1()
                                         .rounded_md()
-                                        .bg(rgb(PANEL))
+                                        .bg(rgb(BG_APP))
                                         .border_1()
                                         .border_color(rgb(BORDER))
                                         .shadow_lg()
                                         .children(demo::METHODS.into_iter().enumerate().map(
                                             |(index, method)| {
                                                 control(("method-option", index), method, false)
-                                                    .font_family("monospace")
+                                                    .font_family(MONO)
                                                     .text_color(rgb(method_color(method)))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.draft_mut().method = method;
@@ -833,7 +822,7 @@ impl Workbench {
                         field().min_w_0().flex_1().child(
                             Input::new(&self.draft().url)
                                 .appearance(false)
-                                .font_family("monospace"),
+                                .font_family(MONO),
                         ),
                     )
                     .child(
@@ -894,14 +883,14 @@ impl Workbench {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_MUTED))
                         .child("Use demo-token em Consultar conta para receber 200."),
                 ),
             RequestTab::Body => div().child(
                 field().child(
                     Textarea::new(&draft.body)
                         .appearance(false)
-                        .font_family("monospace"),
+                        .font_family(MONO),
                 ),
             ),
         };
@@ -928,14 +917,14 @@ impl Workbench {
                         .rounded_md()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .bg(rgb(if success { 0xdff2ea } else { 0xf9e6ed }))
-                        .text_color(rgb(if success { MINT } else { RED }))
+                        .bg(rgb(if success { SUCCESS_BG } else { DANGER_BG }))
+                        .text_color(rgb(if success { SUCCESS } else { DANGER }))
                         .child(exchange.status_text),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(TEXT_MUTED))
                         .child(format!("{} ms", exchange.duration_ms)),
                 );
         }
@@ -997,7 +986,7 @@ impl Workbench {
                                 .justify_between()
                                 .pb_2()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(TEXT_MUTED))
                                 .child("JSON")
                                 .child(format!("{} bytes", text.len())),
                         )
@@ -1008,7 +997,7 @@ impl Workbench {
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .p_3()
-                                .font_family("monospace")
+                                .font_family(MONO)
                                 .text_sm()
                                 .line_height(px(22.))
                                 .children(text.lines().enumerate().map(|(index, line)| {
@@ -1019,7 +1008,7 @@ impl Workbench {
                                             div()
                                                 .w(px(21.))
                                                 .flex_none()
-                                                .text_color(rgb(0x726682))
+                                                .text_color(rgb(TEXT_SUBTLE))
                                                 .child((index + 1).to_string()),
                                         )
                                         .child(code_line(line))
@@ -1094,9 +1083,9 @@ impl Render for Workbench {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BACKGROUND))
+            .bg(rgb(BG_APP))
             .text_color(rgb(TEXT))
-            .text_base()
+            .text_size(px(BASE_SIZE))
             .child(self.toolbar(cx))
             .child(
                 div()
@@ -1155,7 +1144,7 @@ fn field() -> Div {
         .rounded_md()
         .border_1()
         .border_color(rgb(BORDER))
-        .bg(rgb(FIELD))
+        .bg(rgb(BG_FIELD))
 }
 
 fn tree_button(id: impl Into<ElementId>, expanded: bool, label: &'static str) -> Button {
@@ -1171,11 +1160,11 @@ fn tree_button(id: impl Into<ElementId>, expanded: bool, label: &'static str) ->
         .rounded_md()
         .text_sm()
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(HOVER)))
+        .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
         .child(
             div()
                 .w(px(12.))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_MUTED))
                 .child(if expanded { "▾" } else { "▸" }),
         )
         .child(label)
@@ -1186,7 +1175,7 @@ fn method_label(method: &'static str) -> Div {
         .w(px(39.))
         .flex_none()
         .text_xs()
-        .font_family("monospace")
+        .font_family(MONO)
         .font_weight(FontWeight::BOLD)
         .text_color(rgb(method_color(method)))
         .child(method)
@@ -1204,8 +1193,8 @@ fn pair_table(text: &str, separator: char) -> Div {
             .border_color(rgb(BORDER))
             .text_sm()
             .when(heading, |row| {
-                row.bg(rgb(SIDEBAR))
-                    .text_color(rgb(MUTED))
+                row.bg(rgb(BG_SIDEBAR))
+                    .text_color(rgb(TEXT_MUTED))
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .child(
@@ -1238,7 +1227,7 @@ fn pair_table(text: &str, separator: char) -> Div {
                     .px_3()
                     .py_2()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_MUTED))
                     .child("Sem entradas"),
             )
         })
@@ -1266,9 +1255,9 @@ fn control(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bo
         .rounded_md()
         .border_1()
         .border_color(rgb(if primary { ACCENT } else { BORDER }))
-        .bg(rgb(if primary { ACCENT } else { FIELD }))
-        .text_color(rgb(if primary { 0xffffff } else { TEXT }))
-        .hover(move |style| style.bg(rgb(if primary { 0x532d99 } else { HOVER })))
+        .bg(rgb(if primary { ACCENT } else { BG_FIELD }))
+        .text_color(rgb(if primary { ON_ACCENT } else { TEXT }))
+        .hover(move |style| style.bg(rgb(if primary { ACCENT } else { BG_ROW_HOVER })))
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
         .child(label)
@@ -1284,7 +1273,7 @@ fn panel() -> Div {
         .overflow_hidden()
         .border_t_1()
         .border_color(rgb(BORDER))
-        .bg(rgb(PANEL))
+        .bg(rgb(BG_APP))
 }
 
 fn panel_heading(label: &'static str) -> Div {
@@ -1318,9 +1307,9 @@ fn tab_button(id: impl Into<ElementId>, title: &'static str, selected: bool) -> 
         .h(px(36.))
         .px_2()
         .border_b_2()
-        .border_color(rgb(if selected { ACCENT } else { PANEL }))
-        .text_color(rgb(if selected { TEXT } else { MUTED }))
-        .hover(|style| style.bg(rgb(HOVER)))
+        .border_color(rgb(if selected { ACCENT } else { BG_APP }))
+        .text_color(rgb(if selected { TEXT } else { TEXT_MUTED }))
+        .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
         .cursor_pointer()
         .text_sm()
         .child(title)
@@ -1339,7 +1328,7 @@ fn empty_response(title: &'static str, detail: &'static str) -> Div {
         .child(
             div()
                 .text_sm()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(TEXT_MUTED))
                 .text_center()
                 .child(detail),
         )
@@ -1347,10 +1336,10 @@ fn empty_response(title: &'static str, detail: &'static str) -> Div {
 
 fn code_line(line: &str) -> Div {
     let preserve_space = |text: &str| text.replace(' ', "\u{00a0}");
-    let row = div().flex().text_color(rgb(MUTED));
+    let row = div().flex().text_color(rgb(TEXT_MUTED));
     if let Some((key, value)) = line.split_once(':') {
         let value_color = if value.trim_start().starts_with('"') {
-            MINT
+            SUCCESS
         } else {
             ACCENT
         };
@@ -1369,19 +1358,10 @@ fn code_line(line: &str) -> Div {
     }
 }
 
-fn method_color(method: &str) -> u32 {
-    match method {
-        "GET" => MINT,
-        "POST" => 0x8b5719,
-        "PATCH" | "PUT" => ACCENT,
-        _ => RED,
-    }
-}
-
 fn main() {
     application().with_assets(Assets).run(|cx| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Light, None, cx);
+        theme::apply(cx);
         let bounds = Bounds::centered(None, size(px(1320.), px(830.)), cx);
         gpui_kit::open_window(
             WindowOptions {

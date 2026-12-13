@@ -3,7 +3,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::{BORDER, FIELD, HOVER, MUTED, TEXT, Workbench, control, field};
+use crate::{BORDER, BG_FIELD, BG_ROW_HOVER, TEXT_MUTED, TEXT, Workbench, control, field};
 
 pub struct PairEditor {
     raw: Entity<TextareaState>,
@@ -161,7 +161,7 @@ impl PairEditor {
                             .font_family("monospace"),
                     ),
                 )
-                .child(div().mt_2().text_xs().text_color(rgb(MUTED)).child(
+                .child(div().mt_2().text_xs().text_color(rgb(TEXT_MUTED)).child(
                     if self.invalid_bulk {
                         "Corrija as linhas sem chave ou separador antes de voltar à tabela."
                     } else if self.separator == '=' {
@@ -187,9 +187,9 @@ impl PairEditor {
                     .flex()
                     .items_center()
                     .h(px(29.))
-                    .bg(rgb(FIELD))
+                    .bg(rgb(BG_FIELD))
                     .text_xs()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(TEXT_MUTED))
                     .child(div().w(px(42.)).flex_none())
                     .child(cell().child("Chave"))
                     .child(cell().child("Valor"))
@@ -217,7 +217,7 @@ impl PairEditor {
                                 .text_xs()
                                 .text_color(rgb(TEXT))
                                 .cursor_pointer()
-                                .hover(|style| style.bg(rgb(HOVER)))
+                                .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
                                 .child(if row.enabled { "✓" } else { "" })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let row = &mut this.pair_editor_mut().rows[index];
@@ -234,7 +234,7 @@ impl PairEditor {
                             .w(px(30.))
                             .h(px(26.))
                             .px_0()
-                            .border_color(rgb(FIELD))
+                            .border_color(rgb(BG_FIELD))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pair_editor_mut().rows.remove(index);
                                 cx.notify();
