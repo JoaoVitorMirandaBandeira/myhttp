@@ -12,8 +12,11 @@ use gpui_kit::{
 use gpui_kit::{
     base::Button,
     component::{
+        IndexPath,
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         resizable::{h_resizable, resizable_panel, v_resizable},
+        select::{Select, SelectEvent, SelectState},
+        tooltip::Tooltip,
     },
     prelude::*,
     *,
@@ -55,7 +58,7 @@ impl RequestTab {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Params => "Parâmetros",
+            Self::Params => "Params",
             Self::Auth => "Autorização",
             Self::Headers => "Cabeçalhos",
             Self::Body => "Corpo",
@@ -88,12 +91,37 @@ enum ResponseState {
     Cancelled,
 }
 
+type Choice = Vec<&'static str>;
+type ChoiceState = Entity<SelectState<Choice>>;
+
+fn choice(
+    options: &[&'static str],
+    selected: usize,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> ChoiceState {
+    cx.new(|cx| {
+        SelectState::new(
+            options.to_vec(),
+            Some(IndexPath::default().row(selected)),
+            window,
+            cx,
+        )
+    })
+}
+
+const AUTH_TYPES: [&str; 2] = ["Sem autenticação", "Bearer token"];
+
 struct Draft {
     name: Entity<InputState>,
     folder: Option<&'static str>,
     dirty: bool,
     _name_subscription: Subscription,
     method: &'static str,
+    method_select: ChoiceState,
+    auth_select: ChoiceState,
+    bearer: bool,
+    _edit_subscriptions: Vec<Subscription>,
     url: Entity<InputState>,
     parameters: PairEditor,
     token: Entity<InputState>,
@@ -119,7 +147,7 @@ impl Draft {
         });
         let url = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://")
+                .placeholder("Digite a URL")
                 .default_value(example.map_or("{{baseUrl}}/", |e| e.url))
         });
         let textarea = |window: &mut Window, cx: &mut Context<Workbench>, hint, text| {
@@ -130,30 +158,100 @@ impl Draft {
                     .default_value(text)
             })
         };
-        let url_subscription =
-            cx.subscribe_in(&url, window, move |this, _, event: &InputEvent, _, cx| {
-                if this.active == index
-                    && !this.open_tabs.is_empty()
-                    && matches!(event, InputEvent::PressEnter { .. })
-                {
-                    this.send(cx);
+        let url_subscription = cx.subscribe_in(
+            &url,
+            window,
+            move |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let url = input.read(cx).value();
+                    this.drafts[index].parameters.read_url(&url, window, cx);
+                    this.drafts[index].dirty = true;
+                    cx.notify();
                 }
-            });
+                InputEvent::PressEnter {
+                    secondary: false, ..
+                } if this.active == index && !this.open_tabs.is_empty() => this.send(cx),
+                _ => {}
+            },
+        );
+        let method = example.map_or("GET", |e| e.method);
+        let method_select = choice(
+            &demo::METHODS,
+            demo::METHODS.iter().position(|m| *m == method).unwrap_or(0),
+            window,
+            cx,
+        );
+        let auth_select = choice(&AUTH_TYPES, usize::from(example.is_some()), window, cx);
+        let token = cx.new(|cx| InputState::new(window, cx).default_value("{{token}}"));
+        let description = if index == 0 {
+            "Inclui limites da conta"
+        } else {
+            ""
+        };
+        let parameters = PairEditor::new(
+            index,
+            RequestTab::Params,
+            example.map_or("", |e| e.params),
+            window,
+            cx,
+        );
+        parameters.set_first_description(description, window, cx);
+        let body = textarea(window, cx, "{ }", example.map_or("", |e| e.body));
+        let edit_subscriptions = vec![
+            cx.subscribe(
+                &method_select,
+                move |this, _, event: &SelectEvent<Choice>, cx| {
+                    if let SelectEvent::Confirm(Some(method)) = event {
+                        this.drafts[index].method = method;
+                        this.drafts[index].dirty = true;
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe(
+                &auth_select,
+                move |this, _, event: &SelectEvent<Choice>, cx| {
+                    if let SelectEvent::Confirm(Some(auth)) = event {
+                        this.drafts[index].bearer = *auth == AUTH_TYPES[1];
+                        this.drafts[index].dirty = true;
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe(&token, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.drafts[index].dirty = true;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&body, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.drafts[index].dirty = true;
+                    cx.notify();
+                }
+            }),
+        ];
         Self {
             name,
             folder: example.map(|e| e.group),
             dirty: example.is_none(),
             _name_subscription: name_subscription,
-            method: example.map_or("GET", |e| e.method),
+            method,
+            method_select,
+            auth_select,
+            bearer: example.is_some(),
+            _edit_subscriptions: edit_subscriptions,
             url,
-            parameters: PairEditor::new('=', example.map_or("", |e| e.params), window, cx),
-            token: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder("Token de demonstração")
-            }),
-            headers: PairEditor::new(':', example.map_or("", |e| e.headers), window, cx),
-            body: textarea(window, cx, "{ }", example.map_or("", |e| e.body)),
+            parameters,
+            token,
+            headers: PairEditor::new(
+                index,
+                RequestTab::Headers,
+                example.map_or("", |e| e.headers),
+                window,
+                cx,
+            ),
+            body,
             request_tab: RequestTab::Params,
             response_tab: ResponseTab::Body,
             response: ResponseState::Idle,
@@ -184,7 +282,6 @@ struct Workbench {
     drafts: Vec<Draft>,
     open_tabs: Vec<usize>,
     active: usize,
-    show_methods: bool,
     section: Section,
     collection_open: bool,
     folders_open: [bool; 3],
@@ -210,7 +307,6 @@ impl Workbench {
                 .collect(),
             open_tabs: vec![0, 1],
             active: 0,
-            show_methods: false,
             section: Section::Collections,
             collection_open: true,
             folders_open: [true; 3],
@@ -234,7 +330,6 @@ impl Workbench {
             self.open_tabs.push(index);
         }
         self.active = index;
-        self.show_methods = false;
         self.copied = false;
         cx.notify();
     }
@@ -262,7 +357,6 @@ impl Workbench {
         if matches!(self.draft().response, ResponseState::Sending(_)) {
             return;
         }
-        self.show_methods = false;
         self.copied = false;
         let index = self.active;
         let draft = self.draft();
@@ -271,7 +365,7 @@ impl Workbench {
         let body = draft.body.read(cx).value();
         let mut headers = draft.headers.send_values(cx);
         let token = draft.token.read(cx).value();
-        if !token.trim().is_empty() {
+        if draft.bearer && !token.trim().is_empty() {
             headers.push_str(&format!("\nAuthorization: Bearer {}", token.trim()));
         }
         let outcome = Exchange::prepare(draft.method, &url, &parameters, &headers, &body);
@@ -454,7 +548,7 @@ impl Workbench {
                 [
                     (Section::Collections, IconName::Folder),
                     (Section::Environments, IconName::List),
-                    (Section::History, IconName::History),
+                    (Section::History, IconName::Clock),
                 ]
                 .into_iter()
                 .enumerate()
@@ -780,154 +874,294 @@ impl Workbench {
             )
     }
 
-    fn request_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let sending = matches!(self.draft().response, ResponseState::Sending(_));
+    fn save_request(&mut self, cx: &mut Context<Self>) {
+        if self.open_tabs.is_empty() {
+            return;
+        }
+        let draft = self.draft_mut();
+        if draft.folder.is_none() {
+            draft.folder = Some("Sem pasta");
+            self.collection_open = true;
+            self.folders_open[2] = true;
+        }
+        self.draft_mut().dirty = false;
+        cx.notify();
+    }
+
+    fn request_bar(&self, cx: &mut Context<Self>) -> Div {
         let draft = self.draft();
+        let sending = matches!(draft.response, ResponseState::Sending(_));
+        let url = draft.url.read(cx).value();
+        let (url_tip, missing) = (url.to_string(), Vec::<String>::new());
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .flex_none()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(draft.folder.map_or_else(
-                        || "Rascunho".to_owned(),
-                        |folder| format!("Demo API / {folder}"),
+                    .h(px(48.))
+                    .px_5()
+                    .child(div().flex_none().text_color(rgb(TEXT_MUTED)).child(
+                        draft.folder.map_or_else(
+                            || "Rascunho".to_owned(),
+                            |folder| format!("Demo API / {folder}"),
+                        ),
                     ))
-                    .child("/")
+                    .child(div().text_color(rgb(TEXT_SUBTLE)).child("/"))
                     .child(
-                        div()
-                            .text_color(rgb(TEXT))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(draft.name.read(cx).value()),
+                        div().w(px(280.)).min_w_0().child(
+                            Input::new(&draft.name)
+                                .appearance(false)
+                                .accessibility_id("Nome da requisição")
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        action("save-request")
+                            .h(px(30.))
+                            .px(px(14.))
+                            .gap(px(6.))
+                            .flex_none()
+                            .border_1()
+                            .border_color(rgb(BORDER_STRONG))
+                            .text_color(rgb(if draft.dirty { TEXT } else { TEXT_MUTED }))
+                            .child(Icon::new(IconName::Save).size(px(14.)))
+                            .child(if draft.dirty { "Salvar" } else { "Salvo" })
+                            .on_click(cx.listener(|this, _, _, cx| this.save_request(cx))),
                     ),
             )
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_1()
-                    .p_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(BG_APP))
+                    .gap_2()
+                    .px_5()
+                    .pb_3()
+                    .flex_none()
                     .child(
                         div()
-                            .relative()
+                            .flex()
+                            .items_center()
+                            .h(px(40.))
+                            .flex_1()
+                            .min_w_0()
+                            .rounded(px(8.))
+                            .bg(rgb(BG_FIELD))
+                            .border_1()
+                            .border_color(rgb(BORDER_STRONG))
                             .child(
-                                control("method", format!("{}   ▾", self.draft().method), false)
-                                    .min_w(px(91.))
-                                    .font_family(MONO)
-                                    .text_color(rgb(method_color(self.draft().method)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_methods = !this.show_methods;
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .w(px(104.))
+                                    .h_full()
+                                    .flex_none()
+                                    .px_2()
+                                    .border_r_1()
+                                    .border_color(rgb(BORDER_STRONG))
+                                    .child(
+                                        Select::new(&draft.method_select)
+                                            .appearance(false)
+                                            .w_full()
+                                            .accessibility_label("Método")
+                                            .font_family(MONO)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(method_color(draft.method))),
+                                    ),
                             )
-                            .when(self.show_methods, |select| {
-                                select.child(deferred(
-                                    div()
-                                        .absolute()
-                                        .top(px(41.))
-                                        .left_0()
-                                        .w(px(102.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .p_1()
-                                        .rounded_md()
-                                        .bg(rgb(BG_APP))
-                                        .border_1()
-                                        .border_color(rgb(BORDER))
-                                        .shadow_lg()
-                                        .children(demo::METHODS.into_iter().enumerate().map(
-                                            |(index, method)| {
-                                                control(("method-option", index), method, false)
-                                                    .font_family(MONO)
-                                                    .text_color(rgb(method_color(method)))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.draft_mut().method = method;
-                                                        this.show_methods = false;
-                                                        cx.notify();
-                                                    }))
-                                            },
-                                        )),
-                                ))
-                            }),
+                            .child(
+                                div()
+                                    .id("request-url")
+                                    .min_w_0()
+                                    .flex_1()
+                                    .px_3()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(url_tip.clone()).build(window, cx)
+                                    })
+                                    .child(
+                                        Input::new(&draft.url)
+                                            .appearance(false)
+                                            .font_family(MONO)
+                                            .accessibility_id("URL")
+                                            .w_full(),
+                                    ),
+                            ),
                     )
                     .child(
-                        field().min_w_0().flex_1().child(
-                            Input::new(&self.draft().url)
-                                .appearance(false)
-                                .font_family(MONO),
-                        ),
-                    )
-                    .child(
-                        control(
-                            "send",
-                            if sending { "Cancelar" } else { "Enviar  →" },
-                            !sending,
-                        )
-                        .min_w(px(105.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if sending {
-                                this.cancel(cx);
-                            } else {
-                                this.send(cx);
-                            }
-                        })),
+                        action("send")
+                            .h(px(40.))
+                            .min_w(px(112.))
+                            .flex_none()
+                            .rounded(px(8.))
+                            .bg(rgb(if sending { BG_SEGMENT_ON } else { ACCENT }))
+                            .text_color(rgb(if sending { TEXT } else { ON_ACCENT }))
+                            .hover(move |style| {
+                                style.bg(rgb(if sending { BG_RAISED } else { ACCENT_TEXT }))
+                            })
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if sending { "Cancelar" } else { "Enviar" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if sending {
+                                    this.cancel(cx);
+                                } else {
+                                    this.send(cx);
+                                }
+                            })),
                     ),
             )
+            .when(!missing.is_empty(), |bar| {
+                bar.child(
+                    div()
+                        .mx_5()
+                        .mb(px(10.))
+                        .text_size(px(12.))
+                        .text_color(rgb(DANGER))
+                        .child(missing.join(", ")),
+                )
+            })
     }
 
-    fn pair_editor_mut(&mut self) -> &mut PairEditor {
-        let draft = self.draft_mut();
-        match draft.request_tab {
+    fn pair_editor(&self, id: usize, tab: RequestTab) -> &PairEditor {
+        let draft = &self.drafts[id];
+        match tab {
+            RequestTab::Params => &draft.parameters,
+            RequestTab::Headers => &draft.headers,
+            _ => unreachable!(),
+        }
+    }
+
+    fn pair_editor_mut(&mut self, id: usize, tab: RequestTab) -> &mut PairEditor {
+        let draft = &mut self.drafts[id];
+        match tab {
             RequestTab::Params => &mut draft.parameters,
             RequestTab::Headers => &mut draft.headers,
-            _ => unreachable!("edição de pares só está disponível em parâmetros e cabeçalhos"),
+            _ => unreachable!(),
         }
+    }
+
+    fn pairs_changed(
+        &mut self,
+        id: usize,
+        tab: RequestTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drafts[id].dirty = true;
+        if tab == RequestTab::Params
+            && let Some(query) = self.pair_editor(id, tab).url_query(cx)
+        {
+            let url = &self.drafts[id].url;
+            let current = url.read(cx).value();
+            let base = current.split('?').next().unwrap_or_default();
+            let next = if query.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{base}?{query}")
+            };
+            if next != current.as_str() {
+                url.update(cx, |input, cx| input.set_value(next, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn authorization(&self, cx: &Context<Self>) -> Div {
+        let draft = self.draft();
+        let token = draft.token.read(cx).value();
+        div()
+            .flex()
+            .gap_6()
+            .max_w(px(760.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .w(px(200.))
+                    .flex_none()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("Tipo")
+                    .child(
+                        Select::new(&draft.auth_select)
+                            .w_full()
+                            .h(px(34.))
+                            .accessibility_label("Tipo")
+                            .bg(rgb(BG_RAISED)),
+                    ),
+            )
+            .when(draft.bearer, |row| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("Token")
+                        .child(
+                            field().px_2().bg(rgb(BG_RAISED)).child(
+                                Input::new(&draft.token)
+                                    .appearance(false)
+                                    .font_family(MONO)
+                                    .accessibility_id("Token"),
+                            ),
+                        )
+                        .child(div().text_size(px(12.)).child(if token.is_empty() {
+                            "Informe um token"
+                        } else {
+                            "Resolve para: Bearer ••••"
+                        })),
+                )
+            })
+            .when(!draft.bearer, |row| {
+                row.child(
+                    div()
+                        .pt(px(22.))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("Esta requisição será enviada sem cabeçalho Authorization."),
+                )
+            })
     }
 
     fn request_panel(&self, cx: &mut Context<Self>) -> Div {
         let draft = self.draft();
-        let strip = tabs().children(RequestTab::ALL.into_iter().enumerate().map(|(index, tab)| {
-            tab_button(
-                ("request-tab", index),
-                tab.title(),
-                draft.request_tab == tab,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.draft_mut().request_tab = tab;
-                cx.notify();
-            }))
-        }));
-        let content = match draft.request_tab {
-            RequestTab::Params => draft.parameters.render("Parâmetros da URL", cx),
-            RequestTab::Headers => draft.headers.render("Cabeçalhos da requisição", cx),
-            RequestTab::Auth => div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .max_w(px(420.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Bearer Token"),
+        let strip = tabs()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .px_5()
+            .gap_5()
+            .children(RequestTab::ALL.into_iter().enumerate().map(|(index, tab)| {
+                let count = match tab {
+                    RequestTab::Params => draft.parameters.count(cx),
+                    RequestTab::Headers => draft.headers.count(cx),
+                    _ => 0,
+                };
+                tab_button(
+                    ("request-tab", index),
+                    tab.title(),
+                    draft.request_tab == tab,
                 )
-                .child(field().child(Input::new(&draft.token).appearance(false)))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("Use demo-token em Consultar conta para receber 200."),
-                ),
+                .when(count > 0, |button| {
+                    button.child(
+                        div()
+                            .text_color(rgb(TEXT_SUBTLE))
+                            .child(format!(" ({count})")),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.draft_mut().request_tab = tab;
+                    cx.notify();
+                }))
+            }));
+        let content = match draft.request_tab {
+            RequestTab::Params => draft.parameters.render(cx),
+            RequestTab::Headers => draft.headers.render(cx),
+            RequestTab::Auth => self.authorization(cx),
             RequestTab::Body => div().child(
                 field().child(
                     Textarea::new(&draft.body)
@@ -942,7 +1176,9 @@ impl Workbench {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .p_3()
+                .px_5()
+                .pt_3()
+                .pb_4()
                 .child(content),
         )
     }

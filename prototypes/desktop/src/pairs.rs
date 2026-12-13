@@ -1,9 +1,13 @@
 use gpui_kit::{
-    component::input::{Input, InputState, Textarea, TextareaState},
+    component::{
+        checkbox::Checkbox,
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    },
+    prelude::*,
     *,
 };
 
-use crate::{BG_FIELD, BG_ROW_HOVER, BORDER, TEXT, TEXT_MUTED, Workbench, control, field};
+use crate::{RequestTab, Workbench, action, field, theme::*};
 
 pub struct PairEditor {
     raw: Entity<TextareaState>,
@@ -11,58 +15,193 @@ pub struct PairEditor {
     separator: char,
     bulk: bool,
     invalid_bulk: bool,
+    request: usize,
+    tab: RequestTab,
+    _raw_subscription: Subscription,
 }
 
-struct PairRow {
-    key: Entity<InputState>,
-    value: Entity<InputState>,
-    enabled: bool,
-}
-
-impl PairRow {
-    fn new(
-        key: &str,
-        value: &str,
-        enabled: bool,
-        window: &mut Window,
-        cx: &mut Context<Workbench>,
-    ) -> Self {
-        Self {
-            key: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Chave")
-                    .default_value(key.to_owned())
-            }),
-            value: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Valor")
-                    .default_value(value.to_owned())
-            }),
-            enabled,
-        }
-    }
+pub struct PairRow {
+    pub key: Entity<InputState>,
+    pub value: Entity<InputState>,
+    description: Entity<InputState>,
+    pub enabled: bool,
+    _subscriptions: [Subscription; 3],
 }
 
 impl PairEditor {
     pub fn new(
-        separator: char,
+        request: usize,
+        tab: RequestTab,
         data: &str,
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) -> Self {
+        let separator = if tab == RequestTab::Headers { ':' } else { '=' };
         let raw = cx.new(|cx| TextareaState::new(window, cx).rows(4));
-        let rows = parse(data, separator)
-            .expect("fixtures usam pares válidos")
-            .into_iter()
-            .map(|(key, value, enabled)| PairRow::new(key, value, enabled, window, cx))
-            .collect();
-        Self {
+        let raw_subscription = cx.subscribe_in(
+            &raw,
+            window,
+            move |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) && this.pair_editor(request, tab).bulk {
+                    this.pairs_changed(request, tab, window, cx);
+                }
+            },
+        );
+        let mut editor = Self {
             raw,
-            rows,
+            rows: Vec::new(),
             separator,
             bulk: false,
             invalid_bulk: false,
+            request,
+            tab,
+            _raw_subscription: raw_subscription,
+        };
+        editor.replace(
+            parse(data, separator).expect("pares iniciais válidos"),
+            window,
+            cx,
+        );
+        editor
+    }
+
+    fn row(
+        &self,
+        key: &str,
+        value: &str,
+        description: &str,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) -> PairRow {
+        let [key, value, description] =
+            [("chave", key), ("valor", value), ("descrição", description)].map(|(hint, value)| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(hint)
+                        .default_value(value.to_owned())
+                })
+            });
+        let (request, tab) = (self.request, self.tab);
+        let subscriptions = [&key, &value, &description].map(|state| {
+            cx.subscribe_in(
+                state,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.pairs_changed(request, tab, window, cx);
+                    }
+                },
+            )
+        });
+        PairRow {
+            key,
+            value,
+            description,
+            enabled,
+            _subscriptions: subscriptions,
         }
+    }
+
+    fn replace(
+        &mut self,
+        rows: Vec<(&str, &str, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        self.rows = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (key, value, enabled))| {
+                let description = self
+                    .rows
+                    .get(i)
+                    .map(|p| p.description.read(cx).value())
+                    .unwrap_or_default();
+                self.row(key, value, &description, enabled, window, cx)
+            })
+            .collect();
+    }
+
+    pub fn set_first_description(&self, description: &str, window: &mut Window, cx: &mut App) {
+        if let Some(row) = self.rows.first() {
+            row.description.update(cx, |input, cx| {
+                input.set_value(description.to_owned(), window, cx)
+            });
+        }
+    }
+
+    pub fn read_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Workbench>) {
+        let descriptions: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| row.enabled)
+            .map(|row| row.description.read(cx).value())
+            .collect();
+        let active: Vec<_> = url
+            .split_once('?')
+            .into_iter()
+            .flat_map(|(_, query)| query.split('&'))
+            .filter(|part| !part.is_empty())
+            .enumerate()
+            .map(|(i, part)| {
+                let (key, value) = part.split_once('=').unwrap_or((part, ""));
+                let description = descriptions.get(i).map_or("", |s| s.as_ref());
+                self.row(key, value, description, true, window, cx)
+            })
+            .collect();
+        self.rows.retain(|row| !row.enabled);
+        self.rows.splice(..0, active);
+        if self.bulk {
+            let text = self.serialize_rows(true, cx);
+            self.raw.update(cx, |s, cx| s.set_value(text, window, cx));
+        }
+    }
+
+    pub fn url_query(&self, cx: &App) -> Option<String> {
+        let format = |key: &str, value: &str| {
+            if value.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{key}={value}")
+            }
+        };
+        if self.bulk {
+            let text = self.raw.read(cx).value();
+            return Some(
+                parse(&text, '=')?
+                    .into_iter()
+                    .filter(|(_, _, enabled)| *enabled)
+                    .map(|(key, value, _)| format(key, value))
+                    .collect::<Vec<_>>()
+                    .join("&"),
+            );
+        }
+        Some(
+            self.rows
+                .iter()
+                .filter(|row| row.enabled)
+                .filter_map(|row| {
+                    let key = row.key.read(cx).value();
+                    (!key.is_empty()).then(|| format(&key, &row.value.read(cx).value()))
+                })
+                .collect::<Vec<_>>()
+                .join("&"),
+        )
+    }
+
+    pub fn count(&self, cx: &App) -> usize {
+        if self.bulk {
+            return parse(&self.raw.read(cx).value(), self.separator)
+                .unwrap_or_default()
+                .iter()
+                .filter(|(_, _, enabled)| *enabled)
+                .count();
+        }
+        self.rows
+            .iter()
+            .filter(|row| row.enabled && !row.key.read(cx).value().is_empty())
+            .count()
     }
 
     fn serialize_rows(&self, include_disabled: bool, cx: &App) -> String {
@@ -72,16 +211,11 @@ impl PairEditor {
             .filter_map(|row| {
                 let key = row.key.read(cx).value();
                 let value = row.value.read(cx).value();
-                if key.trim().is_empty() && value.is_empty() {
+                if key.is_empty() && value.is_empty() {
                     return None;
                 }
                 let prefix = if row.enabled { "" } else { "# " };
-                Some(format!(
-                    "{prefix}{}{sep}{}",
-                    key.trim(),
-                    value,
-                    sep = self.separator
-                ))
+                Some(format!("{prefix}{key}{}{value}", self.separator))
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -108,10 +242,7 @@ impl PairEditor {
                 self.invalid_bulk = true;
                 return;
             };
-            self.rows = rows
-                .into_iter()
-                .map(|(key, value, enabled)| PairRow::new(key, value, enabled, window, cx))
-                .collect();
+            self.replace(rows, window, cx);
             self.invalid_bulk = false;
         } else {
             let text = self.serialize_rows(true, cx);
@@ -121,141 +252,184 @@ impl PairEditor {
         self.bulk = !self.bulk;
     }
 
-    pub fn render(&self, title: &'static str, cx: &Context<Workbench>) -> Div {
-        let bar = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .pb_2()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(
-                control(
-                    "bulk-edit",
-                    if self.bulk {
-                        "Ver tabela"
-                    } else {
-                        "Edição em lote"
-                    },
-                    false,
-                )
-                .h(px(26.))
-                .text_xs()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.pair_editor_mut().toggle_mode(window, cx);
-                    cx.notify();
-                })),
-            );
-
-        if self.bulk {
-            return div()
-                .child(bar)
-                .child(
-                    field().child(
-                        Textarea::new(&self.raw)
-                            .appearance(false)
-                            .font_family("monospace"),
-                    ),
-                )
-                .child(div().mt_2().text_xs().text_color(rgb(TEXT_MUTED)).child(
-                    if self.invalid_bulk {
-                        "Corrija as linhas sem chave ou separador antes de voltar à tabela."
-                    } else if self.separator == '=' {
-                        "Use nome=valor. Prefixe com # e espaço para desativar."
-                    } else {
-                        "Use Nome: valor. Prefixe com # e espaço para desativar."
-                    },
-                ));
-        }
-        let cell = || {
-            div()
-                .flex_1()
-                .min_w_0()
-                .px_2()
-                .border_l_1()
-                .border_color(rgb(BORDER))
+    pub fn render(&self, cx: &Context<Workbench>) -> Div {
+        let (request, tab) = (self.request, self.tab);
+        let (title, hint, add) = match tab {
+            RequestTab::Params => (
+                "Query params",
+                "Sincronizado com a URL",
+                "+ Adicionar parâmetro",
+            ),
+            _ => (
+                "Cabeçalhos",
+                "Aceita {{variáveis}}",
+                "+ Adicionar cabeçalho",
+            ),
         };
-        let table = field()
-            .rounded(px(4.))
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(29.))
-                    .bg(rgb(BG_FIELD))
-                    .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(div().w(px(42.)).flex_none())
-                    .child(cell().child("Chave"))
-                    .child(cell().child("Valor"))
-                    .child(div().w(px(34.)).flex_none()),
-            )
-            .children(self.rows.iter().enumerate().map(|(index, row)| {
-                div()
-                    .flex()
-                    .items_center()
-                    .min_h(px(33.))
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div().w(px(42.)).flex_none().flex().justify_center().child(
-                            gpui_kit::base::Button::new(("enabled", index))
-                                .accessibility_label(if row.enabled {
-                                    "Desativar linha"
-                                } else {
-                                    "Ativar linha"
-                                })
-                                .size(px(17.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .text_xs()
-                                .text_color(rgb(TEXT))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
-                                .child(if row.enabled { "✓" } else { "" })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let row = &mut this.pair_editor_mut().rows[index];
-                                    row.enabled = !row.enabled;
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .child(cell().child(Input::new(&row.key).appearance(false)))
-                    .child(cell().child(Input::new(&row.value).appearance(false)))
-                    .child(
-                        control(("drop-row", index), "×", false)
-                            .accessibility_label("Remover linha")
-                            .w(px(30.))
-                            .h(px(26.))
-                            .px_0()
-                            .border_color(rgb(BG_FIELD))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pair_editor_mut().rows.remove(index);
-                                cx.notify();
-                            })),
-                    )
-            }));
-        div().child(bar).child(table).child(
-            control("add-row", "+ Adicionar linha", false)
-                .mt_2()
-                .h(px(25.))
-                .text_xs()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let row = PairRow::new("", "", true, window, cx);
-                    this.pair_editor_mut().rows.push(row);
-                    cx.notify();
+        let mut content = div().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .pb_2()
+                .child(div().flex_1().text_color(rgb(TEXT_MUTED)).child(title))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(TEXT_SUBTLE))
+                        .child(hint),
+                )
+                .child(
+                    action("bulk-edit")
+                        .text_color(rgb(ACCENT_TEXT))
+                        .child(if self.bulk {
+                            "Ver tabela"
+                        } else {
+                            "Edição em lote"
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pair_editor_mut(request, tab).toggle_mode(window, cx);
+                            cx.notify();
+                        })),
+                ),
+        );
+        if self.bulk {
+            return content
+                .child(field().child(Textarea::new(&self.raw).appearance(false).font_family(MONO)))
+                .child(
+                    div()
+                        .mt_2()
+                        .text_size(px(12.))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(if self.invalid_bulk {
+                            "Corrija as linhas sem chave ou separador antes de voltar à tabela."
+                        } else if self.separator == '=' {
+                            "Use nome=valor. Prefixe com # e espaço para desativar."
+                        } else {
+                            "Use Nome: valor. Prefixe com # e espaço para desativar."
+                        }),
+                );
+        }
+        content = content.child(
+            table()
+                .child(
+                    table_header()
+                        .child(fixed_cell(40., false))
+                        .child(header_cell("Chave", 1.))
+                        .child(header_cell("Valor", 1.))
+                        .child(header_cell("Descrição", 1.2))
+                        .child(fixed_cell(40., true)),
+                )
+                .children(self.rows.iter().enumerate().map(|(i, row)| {
+                    table_row(("pair", row.key.entity_id()), row.enabled)
+                        .child(
+                            fixed_cell(40., false).child(
+                                Checkbox::new("enabled")
+                                    .accessibility_label("Ativar")
+                                    .checked(row.enabled)
+                                    .on_change(cx.listener(move |this, enabled, window, cx| {
+                                        this.pair_editor_mut(request, tab).rows[i].enabled =
+                                            *enabled;
+                                        this.pairs_changed(request, tab, window, cx);
+                                    })),
+                            ),
+                        )
+                        .child(input_cell(&row.key, 1., true, cx))
+                        .child(input_cell(&row.value, 1., true, cx))
+                        .child(input_cell(&row.description, 1.2, false, cx))
+                        .child(
+                            fixed_cell(40., true).child(
+                                action("remove")
+                                    .size(px(28.))
+                                    .child("×")
+                                    .accessibility_label("Remover")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.pair_editor_mut(request, tab).rows.remove(i);
+                                        this.pairs_changed(request, tab, window, cx);
+                                    })),
+                            ),
+                        )
+                })),
+        );
+        content.child(
+            action("add-pair")
+                .mt(px(10.))
+                .text_color(rgb(ACCENT_TEXT))
+                .child(add)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let editor = this.pair_editor_mut(request, tab);
+                    let row = editor.row("", "", "", true, window, cx);
+                    editor.rows.push(row);
+                    this.pairs_changed(request, tab, window, cx);
                 })),
         )
     }
 }
 
-fn parse(text: &str, separator: char) -> Option<Vec<(&str, &str, bool)>> {
+pub fn table() -> Div {
+    div()
+        .overflow_hidden()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(BORDER))
+}
+
+pub fn table_header() -> Div {
+    div()
+        .flex()
+        .h(px(34.))
+        .bg(rgb(BG_SIDEBAR))
+        .text_color(rgb(TEXT_MUTED))
+        .text_size(px(12.))
+}
+
+pub fn table_row(id: impl Into<ElementId>, enabled: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .min_h(px(34.))
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .hover(|s| s.bg(rgb(BG_ROW_HOVER)))
+        .opacity(if enabled { 1. } else { 0.5 })
+}
+
+pub fn fixed_cell(width: f32, border: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(width))
+        .flex_none()
+        .when(border, |cell| cell.border_l_1().border_color(rgb(BORDER)))
+}
+
+pub fn flexible_cell(weight: f32) -> Div {
+    div()
+        .flex_basis(px(0.))
+        .flex_grow(weight)
+        .min_w_0()
+        .flex()
+        .items_center()
+        .px_3()
+        .border_l_1()
+        .border_color(rgb(BORDER))
+}
+
+pub fn header_cell(label: &'static str, weight: f32) -> Div {
+    flexible_cell(weight).child(label)
+}
+
+pub fn input_cell(state: &Entity<InputState>, weight: f32, mono: bool, _cx: &App) -> Div {
+    flexible_cell(weight).child(
+        Input::new(state)
+            .appearance(false)
+            .w_full()
+            .when(mono, |input| input.font_family(MONO)),
+    )
+}
+
+pub fn parse(text: &str, separator: char) -> Option<Vec<(&str, &str, bool)>> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
