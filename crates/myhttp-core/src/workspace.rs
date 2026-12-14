@@ -2,9 +2,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use thiserror::Error;
 
 pub(crate) type Variables = BTreeMap<String, String>;
+
+pub(crate) const LEGACY_VERSION: u64 = 1;
+pub(crate) const CURRENT_VERSION: u64 = 2;
 
 #[derive(Deserialize)]
 pub struct Workspace {
@@ -75,7 +79,7 @@ pub enum WorkspaceError {
     Read(#[from] std::io::Error),
     #[error("O workspace contém JSON inválido ou campos incompatíveis.")]
     Invalid,
-    #[error("Versão do workspace incompatível: esperava 1, recebi {0}.")]
+    #[error("Versão do workspace incompatível: {0}. Versões aceitas: 1 e 2.")]
     Version(u64),
 }
 
@@ -85,12 +89,22 @@ impl Workspace {
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, WorkspaceError> {
-        let document: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|_| WorkspaceError::Invalid)?;
-        match document.get("version").and_then(serde_json::Value::as_u64) {
-            Some(1) => serde_json::from_value(document).map_err(|_| WorkspaceError::Invalid),
-            Some(version) => Err(WorkspaceError::Version(version)),
-            None => Err(WorkspaceError::Invalid),
-        }
+        parse_workspace(bytes).map(|(workspace, _, _)| workspace)
     }
+}
+
+pub(crate) type WorkspaceDocument<'a> = BTreeMap<String, &'a RawValue>;
+
+pub(crate) fn parse_workspace(
+    bytes: &[u8],
+) -> Result<(Workspace, u64, WorkspaceDocument<'_>), WorkspaceError> {
+    let document: WorkspaceDocument<'_> =
+        serde_json::from_slice(bytes).map_err(|_| WorkspaceError::Invalid)?;
+    let version = document.get("version").ok_or(WorkspaceError::Invalid)?;
+    let version = serde_json::from_str(version.get()).map_err(|_| WorkspaceError::Invalid)?;
+    if !matches!(version, LEGACY_VERSION | CURRENT_VERSION) {
+        return Err(WorkspaceError::Version(version));
+    }
+    let workspace = serde_json::from_slice(bytes).map_err(|_| WorkspaceError::Invalid)?;
+    Ok((workspace, version, document))
 }

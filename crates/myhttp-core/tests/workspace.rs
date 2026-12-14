@@ -33,8 +33,8 @@ fn prepares_legacy_request_using_environment_overrides() {
 #[test]
 fn rejects_unknown_workspace_versions_and_circular_variables() {
     assert!(matches!(
-        Workspace::from_json(br#"{"version":2}"#),
-        Err(WorkspaceError::Version(2))
+        Workspace::from_json(br#"{"version":3}"#),
+        Err(WorkspaceError::Version(3))
     ));
     let mut workspace = Workspace::from_json(V1).unwrap();
     workspace.environments[0]
