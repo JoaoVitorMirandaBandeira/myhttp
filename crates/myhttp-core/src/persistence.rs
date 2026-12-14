@@ -1,15 +1,16 @@
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
 use serde_json::value::to_raw_value;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
-use crate::workspace::{CURRENT_VERSION, Workspace, WorkspaceError, parse_workspace};
+use crate::workspace::{
+    CURRENT_VERSION, Workspace, WorkspaceError, parse_workspace, serialize_workspace,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Migration {
@@ -31,6 +32,109 @@ pub enum MigrationError {
     SourceChanged,
 }
 
+#[derive(Debug, Error)]
+pub enum SaveError {
+    #[error("Falha de E/S ao salvar o workspace: {0}")]
+    Io(#[from] io::Error),
+    #[error("Não foi possível serializar o workspace.")]
+    Encode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveMode {
+    Create,
+    Replace,
+}
+
+impl Workspace {
+    pub fn save(&self, path: &Path) -> Result<(), SaveError> {
+        self.save_with(path, SaveMode::Replace)
+    }
+
+    /// Creates a new workspace without replacing a file, directory, or symbolic link.
+    pub fn save_new(&self, path: &Path) -> Result<(), SaveError> {
+        self.save_with(path, SaveMode::Create)
+    }
+
+    fn save_with(&self, path: &Path, mode: SaveMode) -> Result<(), SaveError> {
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "workspace sem arquivo"))?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+
+        let mut directory = parent.canonicalize()?;
+        let mut target = directory.join(file_name);
+        if mode == SaveMode::Replace {
+            match fs::symlink_metadata(&target) {
+                Ok(metadata) if metadata.file_type().is_symlink() => match target.canonicalize() {
+                    Ok(resolved) => {
+                        if !resolved.metadata()?.is_file() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "workspace sem arquivo regular",
+                            )
+                            .into());
+                        }
+                        directory = resolved
+                            .parent()
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "workspace sem diretório pai",
+                                )
+                            })?
+                            .to_path_buf();
+                        target = resolved;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                },
+                Ok(metadata) => {
+                    if !metadata.is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "workspace sem arquivo regular",
+                        )
+                        .into());
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        let _lock = acquire_lock(&target)?;
+        let mut temporary = NamedTempFile::new_in(&directory)?;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        serialize_workspace(temporary.as_file_mut(), self).map_err(|error| {
+            match error.io_error_kind() {
+                Some(kind) => SaveError::Io(io::Error::new(kind, error)),
+                None => SaveError::Encode,
+            }
+        })?;
+        temporary.write_all(b"\n")?;
+        temporary.as_file().sync_all()?;
+
+        let directory_handle = File::open(&directory)?;
+        match mode {
+            SaveMode::Create => temporary.persist_noclobber(&target),
+            SaveMode::Replace => temporary.persist(&target),
+        }
+        .map_err(|error| error.error)?;
+        directory_handle.sync_all()?;
+        Ok(())
+    }
+}
+
 pub fn migrate_workspace(path: &Path) -> Result<Migration, MigrationError> {
     let path = path.canonicalize()?;
     if !path.metadata()?.is_file() {
@@ -41,13 +145,7 @@ pub fn migrate_workspace(path: &Path) -> Result<Migration, MigrationError> {
     let directory = path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "workspace sem diretório pai")
     })?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(adjacent_path(&path, ".lock"))?;
-    lock.lock()?;
+    let _lock = acquire_lock(&path)?;
 
     let original = fs::read(&path)?;
     let (_, version, mut document) = parse_workspace(&original)?;
@@ -80,33 +178,15 @@ pub fn migrate_workspace(path: &Path) -> Result<Migration, MigrationError> {
     Ok(Migration::Migrated { backup })
 }
 
-impl Workspace {
-    /// Writes a new workspace without replacing an existing file.
-    pub fn save_new(&self, path: &Path) -> io::Result<()> {
-        #[derive(Serialize)]
-        struct VersionedWorkspace<'a> {
-            version: u64,
-            #[serde(flatten)]
-            workspace: &'a Workspace,
-        }
-
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut temporary = NamedTempFile::new_in(directory)?;
-        let document = VersionedWorkspace {
-            version: CURRENT_VERSION,
-            workspace: self,
-        };
-        serde_json::to_writer_pretty(temporary.as_file_mut(), &document)?;
-        temporary.write_all(b"\n")?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist_noclobber(path)
-            .map_err(|error| error.error)?;
-        File::open(directory)?.sync_all()
-    }
+fn acquire_lock(path: &Path) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(adjacent_path(path, ".lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 fn adjacent_path(path: &Path, suffix: &str) -> PathBuf {

@@ -9,7 +9,6 @@ version = "0.2.0"
 [workspace.dependencies]
 base64 = "0.22"
 bytes = "1"
-getrandom = "0.4"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }

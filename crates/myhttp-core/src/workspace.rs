@@ -1,5 +1,10 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::hash::{BuildHasher, RandomState};
+use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -10,15 +15,17 @@ pub(crate) type Variables = BTreeMap<String, String>;
 pub(crate) const LEGACY_VERSION: u64 = 1;
 pub(crate) const CURRENT_VERSION: u64 = 2;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
     pub collections: Vec<Collection>,
     pub environments: Vec<Environment>,
     #[serde(default)]
     pub active_environment: String,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collection {
     pub id: String,
     pub name: String,
@@ -26,14 +33,14 @@ pub struct Collection {
     pub variables: Variables,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Environment {
     pub id: String,
     pub name: String,
     pub variables: Variables,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub id: String,
     pub name: String,
@@ -49,8 +56,9 @@ pub struct Request {
     pub folder: String,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BodyType {
+    #[default]
     #[serde(rename = "Nenhum")]
     None,
     #[serde(rename = "JSON")]
@@ -61,8 +69,9 @@ pub enum BodyType {
     Form,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthType {
+    #[default]
     #[serde(rename = "Nenhuma")]
     None,
     Bearer,
@@ -105,6 +114,66 @@ pub(crate) fn parse_workspace(
     if !matches!(version, LEGACY_VERSION | CURRENT_VERSION) {
         return Err(WorkspaceError::Version(version));
     }
-    let workspace = serde_json::from_slice(bytes).map_err(|_| WorkspaceError::Invalid)?;
+    let mut workspace: Workspace =
+        serde_json::from_slice(bytes).map_err(|_| WorkspaceError::Invalid)?;
+    workspace.extra.remove("version");
     Ok((workspace, version, document))
+}
+
+#[derive(Serialize)]
+struct SerializableWorkspace<'a> {
+    version: u64,
+    collections: &'a [Collection],
+    environments: &'a [Environment],
+    active_environment: &'a str,
+    #[serde(flatten)]
+    extra: BTreeMap<&'a str, &'a serde_json::Value>,
+}
+
+pub(crate) fn serialize_workspace<W: std::io::Write>(
+    writer: W,
+    workspace: &Workspace,
+) -> Result<(), serde_json::Error> {
+    let extra = workspace
+        .extra
+        .iter()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "version" | "collections" | "environments" | "active_environment"
+            )
+        })
+        .map(|(key, value)| (key.as_str(), value))
+        .collect();
+    let serializable = SerializableWorkspace {
+        version: CURRENT_VERSION,
+        collections: &workspace.collections,
+        environments: &workspace.environments,
+        active_environment: &workspace.active_environment,
+        extra,
+    };
+    serde_json::to_writer_pretty(writer, &serializable)
+}
+
+pub(crate) fn new_id() -> String {
+    static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 16];
+    let filled = File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        let counter = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = u64::from(std::process::id());
+        let first = RandomState::new().hash_one((pid, counter));
+        let second = RandomState::new().hash_one((counter, pid));
+        bytes[..8].copy_from_slice(&first.to_le_bytes());
+        bytes[8..].copy_from_slice(&second.to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut id = String::with_capacity(32);
+    for byte in bytes {
+        let _ = write!(&mut id, "{byte:02x}");
+    }
+    id
 }

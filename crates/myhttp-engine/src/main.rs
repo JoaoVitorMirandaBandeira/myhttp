@@ -3,7 +3,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
-use myhttp_core::{ImportedItem, Migration, Workspace, import_postman, migrate_workspace};
+use myhttp_core::{
+    ImportedItem, Migration, SaveError, Workspace, import_postman, migrate_workspace,
+};
 use myhttp_transport::{
     CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, RedirectPolicy, TransportClient,
     TransportError, TransportOptions,
@@ -213,29 +215,30 @@ fn run_import(source: &Path, destination: &Path) -> Result<(), String> {
     let data =
         std::fs::read(source).map_err(|error| format!("Não foi possível ler a origem: {error}"))?;
     let import = import_postman(&data).map_err(|error| error.to_string())?;
-    let summary = match &import.item {
-        ImportedItem::Collection(collection) => format!(
-            "Coleção importada com {} requisição(ões).",
-            collection.requests.len()
-        ),
-        ImportedItem::Environment(_) => {
+    let mut workspace = Workspace::default();
+    let summary = match import.item {
+        ImportedItem::Collection(collection) => {
+            let count = collection.requests.len();
+            workspace.collections.push(collection);
+            format!("Coleção importada com {count} requisição(ões).")
+        }
+        ImportedItem::Environment(environment) => {
+            workspace.active_environment = environment.id.clone();
+            workspace.environments.push(environment);
             "Ambiente importado e selecionado no novo workspace.".into()
         }
     };
-    import
-        .item
-        .into_workspace()
+    workspace
         .save_new(destination)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
+        .map_err(|error| match error {
+            SaveError::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 "O workspace de destino já existe. Escolha um arquivo novo.".to_owned()
-            } else {
-                format!("Não foi possível gravar o workspace: {error}")
             }
+            error => error.to_string(),
         })?;
     println!("{summary}");
-    for warning in import.warnings {
-        println!("Ignorado: {warning}.");
+    for note in import.notes {
+        println!("Ignorado: {note}.");
     }
     Ok(())
 }
