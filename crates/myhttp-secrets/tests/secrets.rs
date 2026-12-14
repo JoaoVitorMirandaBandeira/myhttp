@@ -59,6 +59,16 @@ fn redactor_and_export_sanitization_strip_plaintext_but_keep_references() {
 
     let doc = json!({
         "version": 2,
+        "drafts": {
+            "draft-1": {"request": {
+                "auth_type": "Nenhuma",
+                "auth_value": "valor-desativado",
+                "headers": [
+                    {"key": "X-Api-Key", "value": "valor-do-rascunho"},
+                    ["Authorization", "Bearer myhttp-secret://env/CI_SECRET"]
+                ]
+            }}
+        },
         "environments": [
             {
                 "id": "env-1",
@@ -83,7 +93,8 @@ fn redactor_and_export_sanitization_strip_plaintext_but_keep_references() {
                         "id": "r1",
                         "name": "Com texto claro",
                         "auth_type": "Bearer",
-                        "auth_value": "bearer-em-texto-claro"
+                        "auth_value": "bearer-em-texto-claro",
+                        "headers": "Authorization: Bearer valor-do-header\nAccept: application/json"
                     },
                     {
                         "id": "r2",
@@ -97,13 +108,17 @@ fn redactor_and_export_sanitization_strip_plaintext_but_keep_references() {
     });
 
     let sanitized = sanitize_workspace_for_export(&doc);
-    assert_eq!(sanitized.stripped_count, 3);
-    assert_eq!(sanitized.preserved_references, 2);
+    assert_eq!(sanitized.stripped_count, 6);
+    assert_eq!(sanitized.preserved_references, 3);
 
     let exported = serde_json::to_string(&sanitized.document).unwrap();
     assert!(!exported.contains(secret));
     assert!(!exported.contains("segredo-colecao"));
     assert!(!exported.contains("bearer-em-texto-claro"));
+    assert!(!exported.contains("valor-do-header"));
+    assert!(!exported.contains("valor-do-rascunho"));
+    assert!(!exported.contains("valor-desativado"));
+    assert!(exported.contains("Accept: application/json"));
     assert!(exported.contains("https://api.exemplo.com"));
     assert!(exported.contains("myhttp-secret://env/CI_SECRET"));
     assert!(exported.contains("myhttp-secret://keyring/req:r2:auth"));

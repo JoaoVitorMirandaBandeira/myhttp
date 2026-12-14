@@ -6,7 +6,7 @@ use crate::reference::SecretRef;
 const REDACTED: &str = "[REDACTED]";
 
 /// Redator para impedir que segredos resolvidos apareçam em logs, históricos, cópias ou diffs.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Redactor {
     secrets: Vec<String>,
 }
@@ -106,114 +106,165 @@ pub struct SanitizedExport {
 
 /// Remove credenciais em texto claro antes de exportar, preservando referências `myhttp-secret://`.
 pub fn sanitize_workspace_for_export(document: &Value) -> SanitizedExport {
+    let mut export = SanitizedExport {
+        document: Value::Null,
+        stripped_count: 0,
+        preserved_references: 0,
+        stripped_locations: Vec::new(),
+    };
     let mut sanitized = document.clone();
-    let mut stripped_count = 0_usize;
-    let mut preserved_references = 0_usize;
-    let mut stripped_locations = Vec::new();
+    sanitize_document(&mut sanitized, "workspace", &mut export);
+    export.document = sanitized;
+    export
+}
 
-    if let Some(collections) = sanitized
-        .get_mut("collections")
-        .and_then(Value::as_array_mut)
-    {
-        for (col_idx, collection) in collections.iter_mut().enumerate() {
-            let col_id = collection
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("collection-{col_idx}"));
-            if let Some(vars) = collection
-                .get_mut("variables")
-                .and_then(Value::as_object_mut)
-            {
-                sanitize_variables_map(
-                    vars,
-                    &format!("collection:{col_id}"),
-                    &mut stripped_count,
-                    &mut preserved_references,
-                    &mut stripped_locations,
-                );
+fn sanitize_document(node: &mut Value, location: &str, export: &mut SanitizedExport) {
+    match node {
+        Value::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                sanitize_document(item, &format!("{location}[{index}]"), export);
             }
-            if let Some(requests) = collection.get_mut("requests").and_then(Value::as_array_mut) {
-                for (req_idx, request) in requests.iter_mut().enumerate() {
-                    let req_id = request
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| format!("request-{req_idx}"));
-                    let auth_disabled = request
-                        .get("auth_type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|kind| kind == "Nenhuma");
-                    if !auth_disabled
-                        && let Some(auth_value) = request.get("auth_value").and_then(Value::as_str)
-                        && !auth_value.is_empty()
-                    {
-                        if SecretRef::parse(auth_value).is_ok() {
-                            preserved_references += 1;
-                        } else if let Some(slot) = request.get_mut("auth_value") {
-                            *slot = Value::String(String::new());
-                            stripped_count += 1;
-                            stripped_locations.push(format!("request:{req_id}:auth_value"));
+        }
+        Value::Object(fields) => {
+            let custom_header = fields
+                .get("auth_type")
+                .and_then(Value::as_str)
+                .filter(|kind| *kind == "API key no header")
+                .and_then(|_| fields.get("auth_name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            for (key, value) in fields {
+                let location = format!("{location}.{key}");
+                match key.as_str() {
+                    "variables" => {
+                        if let Some(variables) = value.as_object_mut() {
+                            for (name, variable) in variables {
+                                sanitize_value(
+                                    variable,
+                                    is_sensitive_variable_name(name),
+                                    &format!("{location}.{name}"),
+                                    export,
+                                );
+                            }
                         }
                     }
+                    "headers" => {
+                        sanitize_headers(value, custom_header.as_deref(), &location, export)
+                    }
+                    "auth_value" | "token" | "password" | "api_key" => {
+                        sanitize_value(value, true, &location, export);
+                    }
+                    _ => sanitize_document(value, &location, export),
                 }
             }
         }
-    }
-
-    if let Some(environments) = sanitized
-        .get_mut("environments")
-        .and_then(Value::as_array_mut)
-    {
-        for (env_idx, environment) in environments.iter_mut().enumerate() {
-            let env_id = environment
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("environment-{env_idx}"));
-            if let Some(vars) = environment
-                .get_mut("variables")
-                .and_then(Value::as_object_mut)
-            {
-                sanitize_variables_map(
-                    vars,
-                    &format!("environment:{env_id}"),
-                    &mut stripped_count,
-                    &mut preserved_references,
-                    &mut stripped_locations,
-                );
-            }
-        }
-    }
-
-    SanitizedExport {
-        document: sanitized,
-        stripped_count,
-        preserved_references,
-        stripped_locations,
+        _ => {}
     }
 }
 
-fn sanitize_variables_map(
-    variables: &mut serde_json::Map<String, Value>,
-    scope: &str,
-    stripped_count: &mut usize,
-    preserved_references: &mut usize,
-    stripped_locations: &mut Vec<String>,
+fn sanitize_headers(
+    headers: &mut Value,
+    custom_header: Option<&str>,
+    location: &str,
+    export: &mut SanitizedExport,
 ) {
-    for (key, value) in variables.iter_mut() {
-        let Some(raw) = value.as_str() else {
-            continue;
-        };
-        if raw.is_empty() {
-            continue;
+    let is_sensitive = |name: &str| {
+        is_sensitive_header_name(name)
+            || custom_header.is_some_and(|custom| name.trim().eq_ignore_ascii_case(custom))
+    };
+    match headers {
+        Value::String(text) => {
+            let mut sanitized = Vec::new();
+            for line in text.lines() {
+                let header = line.trim().strip_prefix("# ").unwrap_or(line);
+                let Some((name, raw)) = header.split_once(':') else {
+                    if !line.trim().is_empty() {
+                        record_removal(location, export);
+                    }
+                    continue;
+                };
+                if is_header_reference(raw) {
+                    export.preserved_references += 1;
+                    sanitized.push(line);
+                } else if is_sensitive(name) {
+                    record_removal(location, export);
+                } else {
+                    sanitized.push(line);
+                }
+            }
+            *text = sanitized.join("\n");
         }
-        if SecretRef::parse(raw).is_ok() {
-            *preserved_references += 1;
-        } else if is_sensitive_variable_name(key) {
-            *value = Value::String(String::new());
-            *stripped_count += 1;
-            stripped_locations.push(format!("{scope}:var:{key}"));
+        Value::Object(values) => {
+            for (name, value) in values {
+                sanitize_header_value(value, is_sensitive(name), location, export);
+            }
         }
+        Value::Array(rows) => {
+            for row in rows {
+                match row {
+                    Value::Array(pair) => {
+                        if let [Value::String(name), value, ..] = pair.as_mut_slice() {
+                            sanitize_header_value(value, is_sensitive(name), location, export);
+                        }
+                    }
+                    Value::Object(fields) => {
+                        let sensitive = fields
+                            .get("name")
+                            .or_else(|| fields.get("key"))
+                            .and_then(Value::as_str)
+                            .is_some_and(&is_sensitive);
+                        if let Some(value) = fields.get_mut("value") {
+                            sanitize_header_value(value, sensitive, location, export);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
     }
+}
+
+fn is_header_reference(raw: &str) -> bool {
+    let raw = raw.trim();
+    SecretRef::parse(raw).is_ok()
+        || raw.split_once(' ').is_some_and(|(scheme, reference)| {
+            (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+                && SecretRef::parse(reference).is_ok()
+        })
+}
+
+fn sanitize_header_value(
+    value: &mut Value,
+    sensitive: bool,
+    location: &str,
+    export: &mut SanitizedExport,
+) {
+    if value.as_str().is_some_and(is_header_reference) {
+        export.preserved_references += 1;
+    } else {
+        sanitize_value(value, sensitive, location, export);
+    }
+}
+
+fn sanitize_value(
+    value: &mut Value,
+    sensitive: bool,
+    location: &str,
+    export: &mut SanitizedExport,
+) {
+    if value
+        .as_str()
+        .is_some_and(|text| SecretRef::parse(text).is_ok())
+    {
+        export.preserved_references += 1;
+    } else if sensitive && !value.is_null() && value.as_str() != Some("") {
+        *value = Value::String(String::new());
+        record_removal(location, export);
+    }
+}
+
+fn record_removal(location: &str, export: &mut SanitizedExport) {
+    export.stripped_count += 1;
+    export.stripped_locations.push(location.to_owned());
 }

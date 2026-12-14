@@ -47,6 +47,8 @@ pub enum PrepareError {
     VariableCycle(String),
     #[error("O campo excedeu o limite de tamanho ou de substituições de variáveis.")]
     ExpansionLimit,
+    #[error("Falha ao resolver uma credencial: {0}")]
+    Secret(String),
     #[error("Método HTTP inválido.")]
     Method,
     #[error("Use uma URL HTTP ou HTTPS válida, sem usuário ou senha na URL.")]
@@ -67,6 +69,15 @@ pub enum PrepareError {
 
 impl Workspace {
     pub fn prepare(&self, request_id: &str) -> Result<PreparedRequest, PrepareError> {
+        self.prepare_with_secrets(request_id, |_| Ok(None))
+    }
+
+    /// Resolves complete field values and referenced variables before encoding a request.
+    pub fn prepare_with_secrets(
+        &self,
+        request_id: &str,
+        mut secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
+    ) -> Result<PreparedRequest, PrepareError> {
         let mut matches = self.collections.iter().flat_map(|collection| {
             collection
                 .requests
@@ -87,11 +98,15 @@ impl Workspace {
                 .ok_or(PrepareError::EnvironmentNotFound)?;
             variables.extend(environment.variables.clone());
         }
-        prepare(request, &variables)
+        prepare(request, |text| resolve(text, &variables, &mut secret))
     }
 }
 
-fn resolve(text: &str, variables: &Variables) -> Result<String, PrepareError> {
+fn resolve(
+    text: &str,
+    variables: &Variables,
+    secret: &mut impl FnMut(&str) -> Result<Option<String>, PrepareError>,
+) -> Result<String, PrepareError> {
     let mut output = String::new();
     let mut remaining = MAX_SUBSTITUTIONS;
     expand(
@@ -100,6 +115,7 @@ fn resolve(text: &str, variables: &Variables) -> Result<String, PrepareError> {
         &mut output,
         &mut Vec::new(),
         &mut remaining,
+        secret,
     )?;
     Ok(output)
 }
@@ -118,7 +134,11 @@ fn expand<'a>(
     output: &mut String,
     stack: &mut Vec<&'a str>,
     remaining: &mut usize,
+    secret: &mut impl FnMut(&str) -> Result<Option<String>, PrepareError>,
 ) -> Result<(), PrepareError> {
+    if let Some(value) = secret(text)? {
+        return append(output, &value);
+    }
     let mut end = 0;
     for captures in VARIABLE.captures_iter(text) {
         *remaining = remaining
@@ -135,7 +155,7 @@ fn expand<'a>(
             return Err(PrepareError::VariableCycle(key.into()));
         }
         stack.push(key);
-        expand(value, variables, output, stack, remaining)?;
+        expand(value, variables, output, stack, remaining, secret)?;
         stack.pop();
     }
     append(output, &text[end..])
@@ -145,7 +165,7 @@ fn parse_pairs(
     text: &str,
     separator: char,
     field: &'static str,
-    variables: &Variables,
+    resolve_field: &mut impl FnMut(&str) -> Result<String, PrepareError>,
 ) -> Result<Vec<(String, String)>, PrepareError> {
     text.lines()
         .enumerate()
@@ -165,7 +185,7 @@ fn parse_pairs(
             } else {
                 value
             };
-            Ok((resolve(name, variables)?, resolve(value, variables)?))
+            Ok((resolve_field(name)?, resolve_field(value)?))
         })
         .collect()
 }
@@ -178,8 +198,10 @@ fn encode_pairs(pairs: Vec<(String, String)>) -> String {
     encoded.finish()
 }
 
-fn prepare(request: &Request, variables: &Variables) -> Result<PreparedRequest, PrepareError> {
-    let resolve_field = |value: &str| resolve(value, variables);
+fn prepare(
+    request: &Request,
+    mut resolve_field: impl FnMut(&str) -> Result<String, PrepareError>,
+) -> Result<PreparedRequest, PrepareError> {
     let method = Method::from_bytes(request.method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|_| PrepareError::Method)?;
     let address = resolve_field(request.url.trim())?;
@@ -199,8 +221,8 @@ fn prepare(request: &Request, variables: &Variables) -> Result<PreparedRequest, 
         return Err(PrepareError::Url);
     }
     url.set_fragment(None);
-    let mut headers = parse_pairs(&request.headers, ':', "cabeçalhos", variables)?;
-    let mut query = parse_pairs(&request.params, '=', "parâmetros", variables)?;
+    let mut headers = parse_pairs(&request.headers, ':', "cabeçalhos", &mut resolve_field)?;
+    let mut query = parse_pairs(&request.params, '=', "parâmetros", &mut resolve_field)?;
 
     let auth = match request.auth_type {
         AuthType::None => None,
@@ -239,7 +261,12 @@ fn prepare(request: &Request, variables: &Variables) -> Result<PreparedRequest, 
         BodyType::Json => Some((resolve_field(&request.body)?, "application/json")),
         BodyType::Text => Some((resolve_field(&request.body)?, "text/plain; charset=utf-8")),
         BodyType::Form => Some((
-            encode_pairs(parse_pairs(&request.body, '=', "formulário", variables)?),
+            encode_pairs(parse_pairs(
+                &request.body,
+                '=',
+                "formulário",
+                &mut resolve_field,
+            )?),
             "application/x-www-form-urlencoded",
         )),
     };

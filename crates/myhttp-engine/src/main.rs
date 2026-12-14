@@ -1,12 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
-use myhttp_core::{Migration, Workspace, migrate_workspace};
+use myhttp_core::{Migration, PrepareError, PreparedRequest, Workspace, migrate_workspace};
 use myhttp_secrets::{
-    LinuxKeyringStore, SecretStore, VaultStatus, plan_workspace_migration,
-    sanitize_workspace_for_export,
+    LinuxKeyringStore, Redactor, SECRET_REF_PREFIX, SecretRef, SecretResolver, SecretStore,
+    VaultStatus, plan_workspace_migration, sanitize_workspace_for_export,
 };
 use myhttp_transport::{
     CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, RedirectPolicy, TransportClient,
@@ -135,23 +136,87 @@ fn format_transport_error(error: &TransportError) -> String {
     format!("[{}] {}", error.kind(), error.message())
 }
 
+fn prepare_with_secrets(
+    workspace: &Workspace,
+    id: &str,
+) -> Result<(PreparedRequest, Redactor), String> {
+    let mut resolver = None;
+    let mut secrets = BTreeMap::new();
+    let mut request = workspace
+        .prepare_with_secrets(id, |value| {
+            let (scheme, reference) = match value.split_once(' ') {
+                Some((scheme, rest))
+                    if (scheme.eq_ignore_ascii_case("bearer")
+                        || scheme.eq_ignore_ascii_case("basic"))
+                        && SecretRef::is_reference(rest) =>
+                {
+                    (Some(scheme), rest)
+                }
+                _ if SecretRef::is_reference(value) => (None, value),
+                _ if value.contains(SECRET_REF_PREFIX) => {
+                    return Err(PrepareError::Secret(
+                        "use a referência como valor completo ou em uma variável".into(),
+                    ));
+                }
+                _ => return Ok(None),
+            };
+            let reference = SecretRef::parse(reference)
+                .map_err(|_| PrepareError::Secret("referência inválida".into()))?;
+            let secret = match secrets.entry(reference) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    if resolver.is_none() {
+                        resolver = Some(
+                            SecretResolver::system()
+                                .map_err(|error| PrepareError::Secret(error.to_string()))?,
+                        );
+                    }
+                    let resolved = resolver
+                        .as_ref()
+                        .expect("resolvedor inicializado")
+                        .resolve(entry.key())
+                        .map_err(|error| PrepareError::Secret(error.to_string()))?;
+                    entry.insert(resolved)
+                }
+            };
+            Ok(Some(match scheme {
+                Some(scheme) => format!("{scheme} {}", secret.expose()),
+                None => secret.expose().to_owned(),
+            }))
+        })
+        .map_err(|error| error.to_string())?;
+    let redactor = Redactor::new(secrets.values().map(|value| value.expose().to_owned()));
+    for (_, value) in &mut request.headers {
+        if let Ok(text) = value.to_str()
+            && redactor.redact_text(text) != text
+        {
+            value.set_sensitive(true);
+        }
+    }
+    Ok((request, redactor))
+}
+
 fn run_send(workspace: &Workspace, options: &ArgMatches) -> Result<(), String> {
     let id = options
         .get_one::<String>("request-id")
         .expect("ID é obrigatório");
-    let prepared = workspace.prepare(id).map_err(|err| err.to_string())?;
+    let (prepared, redactor) = prepare_with_secrets(workspace, id)?;
     let transport_options = build_transport_options(options);
     let client =
         TransportClient::new(transport_options).map_err(|err| format_transport_error(&err))?;
     let runtime = HttpRuntime::new().map_err(|err| format_transport_error(&err))?;
     let response = runtime
         .send_blocking(&client, &prepared, CancelHandle::new())
-        .map_err(|err| format_transport_error(&err))?;
+        .map_err(|err| redactor.redact_text(&format_transport_error(&err)))?;
 
     let elapsed_ms = u64::try_from(response.timing.total.as_millis()).unwrap_or(u64::MAX);
     let ttfb_ms = u64::try_from(response.timing.ttfb.as_millis()).unwrap_or(u64::MAX);
 
     if options.get_flag("json") {
+        let content_type = response
+            .content_type
+            .as_deref()
+            .map(|value| redactor.redact_text(value));
         let metadata = SendMetadata {
             status: response.status,
             version: response.version.as_str(),
@@ -160,7 +225,7 @@ fn run_send(workspace: &Workspace, options: &ArgMatches) -> Result<(), String> {
             header_count: response.headers.len(),
             body_bytes: response.body.len(),
             redirects: response.redirects.len(),
-            content_type: response.content_type.as_deref(),
+            content_type: content_type.as_deref(),
             auth_challenge: response.is_auth_challenge(),
         };
         let encoded = serde_json::to_string(&metadata).map_err(|err| err.to_string())?;
@@ -266,7 +331,7 @@ fn run(args: ArgMatches) -> Result<(), String> {
             let id = options
                 .get_one::<String>("request-id")
                 .expect("ID é obrigatório");
-            let request = workspace.prepare(id).map_err(|err| err.to_string())?;
+            let (request, _) = prepare_with_secrets(&workspace, id)?;
             let body_size = request.body.as_ref().map_or(0, Vec::len);
             println!(
                 "{} · {} cabeçalho(s) · {body_size} bytes no corpo · pronta.",

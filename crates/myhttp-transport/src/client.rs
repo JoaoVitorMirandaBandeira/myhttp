@@ -293,8 +293,9 @@ fn same_origin(left: &Url, right: &Url) -> bool {
 }
 
 fn strip_sensitive_headers(headers: &mut Vec<(HeaderName, HeaderValue)>) {
-    headers.retain(|(name, _)| {
-        !name.as_str().eq_ignore_ascii_case("authorization")
+    headers.retain(|(name, value)| {
+        !value.is_sensitive()
+            && !name.as_str().eq_ignore_ascii_case("authorization")
             && !name.as_str().eq_ignore_ascii_case("proxy-authorization")
             && !name.as_str().eq_ignore_ascii_case("cookie")
     });

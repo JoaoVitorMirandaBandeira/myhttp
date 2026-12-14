@@ -1,6 +1,6 @@
 # Separação de credenciais e cofre no Linux
 
-Este documento descreve a arquitetura implementada em `crates/myhttp-secrets` para a issue `#9` (`[P0-09]`), mantendo segredos fora de `workspace.json`, exportações, logs, históricos, cópias e diffs.
+A crate `myhttp-secrets` oferece referências a credenciais, migração seletiva e exportação sanitizada. O motor Rust usa essas referências nos comandos `check` e `send`.
 
 ## Formato das referências
 
@@ -9,6 +9,8 @@ Em vez de gravar tokens, senhas ou chaves em texto claro, o workspace persiste r
 - `myhttp-secret://keyring/<id>` — segredo armazenado no cofre do sistema Linux via Freedesktop Secret Service / XDG Portal (`oo7`, implementação pura em Rust sem dependência de `libsecret`).
 - `myhttp-secret://env/<VAR>` — segredo lido de uma variável de ambiente do processo (ideal para execução local controlada e pipelines de CI sem cofre gráfico).
 - `myhttp-secret://session/<id>` — credencial temporária mantida apenas em memória durante a sessão atual.
+
+O motor resolve referências em valores completos e em variáveis usadas pela requisição. Por exemplo, uma variável de ambiente do workspace pode ter o valor `myhttp-secret://env/CI_TOKEN` e ser usada como `{{token}}` no campo de autenticação. Se a referência for inválida ou o segredo estiver indisponível, o envio é interrompido antes da conexão.
 
 ## Sessões sem cofre disponível
 
@@ -36,4 +38,4 @@ O fluxo em duas etapas evita sobrescrever credenciais sem revisão prévia:
 
 - `SecretValue` usa `zeroize::Zeroizing<String>` e imprime apenas `SecretValue([REDACTED])` em `Debug`.
 - `Redactor` remove ocorrências de segredos resolvidos em textos e mascara cabeçalhos sensíveis (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Api-Key`, `X-Auth-Token`) preservando apenas o esquema (`Bearer [REDACTED]`).
-- `sanitize_workspace_for_export` (`myhttp-engine --workspace <arquivo> secrets sanitize-export`) remove credenciais em texto claro por padrão antes de exportar, preservando referências `myhttp-secret://...`.
+- `sanitize_workspace_for_export` (`myhttp-engine --workspace <arquivo> secrets sanitize-export`) remove valores de autenticação, variáveis e cabeçalhos reconhecidos como sensíveis, inclusive em rascunhos. A exportação preserva referências válidas.

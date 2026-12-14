@@ -52,7 +52,7 @@ fn migrate_command_creates_a_backup_and_check_accepts_v2() {
 
 #[test]
 fn send_command_executes_loopback_http_and_redacts_secrets() {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -60,8 +60,16 @@ fn send_command_executes_loopback_http_and_redacts_secrets() {
 
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut buffer = [0_u8; 2048];
-        let _ = stream.read(&mut buffer);
+        let mut request = String::new();
+        let mut reader = BufReader::new(&stream);
+        loop {
+            let start = request.len();
+            let read = reader.read_line(&mut request).unwrap();
+            if read == 0 || &request[start..] == "\r\n" {
+                break;
+            }
+        }
+        assert!(request.contains("Bearer valor-local-123"));
         let body = b"{\"ok\":true}";
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -73,7 +81,7 @@ fn send_command_executes_loopback_http_and_redacts_secrets() {
 
     let directory = tempfile::tempdir().unwrap();
     let workspace = directory.path().join("workspace.json");
-    let secret = "super-segredo-cli-123";
+    let secret = "valor-local-123";
     let workspace_json = serde_json::json!({
         "version": 2,
         "active_environment": "local",
@@ -83,7 +91,7 @@ fn send_command_executes_loopback_http_and_redacts_secrets() {
                 "name": "Local",
                 "variables": {
                     "base": format!("http://{addr}"),
-                    "token": secret
+                    "token": "myhttp-secret://env/MYHTTP_TEST_TOKEN"
                 }
             }
         ],
@@ -121,6 +129,7 @@ fn send_command_executes_loopback_http_and_redacts_secrets() {
         .arg("--workspace")
         .arg(&workspace)
         .args(["send", "ping", "--json"])
+        .env("MYHTTP_TEST_TOKEN", secret)
         .output()
         .unwrap();
 
