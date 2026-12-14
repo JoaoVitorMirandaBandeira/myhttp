@@ -2,6 +2,8 @@ use std::{sync::LazyLock, time::Duration};
 
 use gpui_kit::component::Sizable;
 use gpui_kit::{base::ToggleGroup, component::spinner::Spinner, prelude::*, *};
+use myhttp_core::PreparedRequest;
+use myhttp_transport::CancelHandle;
 use regex::Regex;
 
 use crate::{
@@ -9,7 +11,7 @@ use crate::{
     body::{BodyKind, size_label},
     demo::{Exchange, Payload, SendError, SimulatedRequest, simulate},
     environments::{EnvironmentPopup, mask_token, resolve},
-    tab_button,
+    live_http, tab_button,
     theme::*,
 };
 
@@ -27,10 +29,26 @@ pub enum ResponseView {
 
 pub enum ResponseState {
     Idle,
-    Sending(Task<()>),
+    Sending(PendingSend),
     Complete(Exchange, SendContext),
     Error(SendError),
     Cancelled,
+}
+
+pub struct PendingSend {
+    _task: Task<()>,
+    cancel: CancelHandle,
+}
+
+impl Drop for PendingSend {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+enum SendMode {
+    Simulated(Result<Exchange, SendError>),
+    Http(Result<PreparedRequest, SendError>),
 }
 
 pub struct SendContext {
@@ -59,16 +77,18 @@ impl Workbench {
         }
         let variables = self.variables(cx);
         let url = resolve(&draft.url.read(cx).value(), &variables);
+        let mut missing = url.missing.clone();
         let environment_name = self.environment_name(cx);
         let mut headers: Vec<_> = draft
             .headers
             .values(cx)
             .into_iter()
             .map(|(key, value)| {
-                (
-                    resolve(&key, &variables).text,
-                    resolve(&value, &variables).text,
-                )
+                let key = resolve(&key, &variables);
+                let value = resolve(&value, &variables);
+                missing.extend(key.missing);
+                missing.extend(value.missing);
+                (key.text, value.text)
             })
             .collect();
         if let Some(content_type) = draft.body.content_type(&headers) {
@@ -91,6 +111,7 @@ impl Workbench {
             }
         } else if draft.bearer && !draft.token.read(cx).value().is_empty() {
             let token = resolve(&draft.token.read(cx).value(), &variables);
+            missing.extend(token.missing.iter().cloned());
             headers.push(("Authorization".into(), format!("Bearer {}", token.text)));
             if token.missing.is_empty() {
                 format!("Bearer {}", mask_token(&token.text))
@@ -100,19 +121,35 @@ impl Workbench {
         } else {
             "sem autenticação".to_owned()
         };
-        let payload = match draft.body.kind {
-            BodyKind::Binary => Payload::Binary,
-            BodyKind::GraphQl => Payload::GraphQl(draft.body.payload(&variables, cx)),
-            _ => Payload::Object(draft.body.payload(&variables, cx)),
+        let mode = if self.live_http {
+            SendMode::Http(if let Some(variable) = missing.first() {
+                Err(SendError {
+                    title: "Variável não definida",
+                    detail: format!("{variable} não existe no ambiente ativo."),
+                })
+            } else {
+                live_http::prepare(
+                    draft.method,
+                    &url.text,
+                    &headers,
+                    draft.body.kind != BodyKind::None,
+                )
+            })
+        } else {
+            let payload = match draft.body.kind {
+                BodyKind::Binary => Payload::Binary,
+                BodyKind::GraphQl => Payload::GraphQl(draft.body.payload(&variables, cx)),
+                _ => Payload::Object(draft.body.payload(&variables, cx)),
+            };
+            SendMode::Simulated(simulate(SimulatedRequest {
+                method: draft.method,
+                url: &url.text,
+                missing_url_variable: url.missing.first().map(String::as_str),
+                environment: &environment_name,
+                headers: &headers,
+                payload,
+            }))
         };
-        let outcome = simulate(SimulatedRequest {
-            method: draft.method,
-            url: &url.text,
-            missing_url_variable: url.missing.first().map(String::as_str),
-            environment: &environment_name,
-            headers: &headers,
-            payload,
-        });
         let send_context = SendContext {
             environment: self.active_environment,
             environment_name: environment_name.clone(),
@@ -122,16 +159,30 @@ impl Workbench {
             request: id,
             method: draft.method,
             name: draft.name.read(cx).value(),
-            status: outcome.as_ref().ok().map(|res| res.status),
+            status: None,
             at: String::new(),
             environment: environment_name,
         };
+        let cancel = CancelHandle::new();
+        let request_cancel = cancel.clone();
         let task = cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(650))
-                .await;
+            let outcome = match mode {
+                SendMode::Simulated(result) => {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(650))
+                        .await;
+                    result
+                }
+                SendMode::Http(Ok(request)) => {
+                    cx.background_executor()
+                        .spawn(live_http::send(request, request_cancel))
+                        .await
+                }
+                SendMode::Http(Err(error)) => Err(error),
+            };
             let _ = view.update(cx, |this, cx| {
                 history.at = chrono::Local::now().format("%T").to_string();
+                history.status = outcome.as_ref().ok().map(|response| response.status);
                 this.history.push_front(history);
                 this.history.truncate(30);
                 let draft = &mut this.drafts[id];
@@ -144,7 +195,10 @@ impl Workbench {
                 cx.notify();
             });
         });
-        self.drafts[id].response = ResponseState::Sending(task);
+        self.drafts[id].response = ResponseState::Sending(PendingSend {
+            _task: task,
+            cancel,
+        });
         cx.notify();
     }
 
@@ -287,7 +341,7 @@ impl Workbench {
                             div()
                                 .id("response-http-status")
                                 .role(Role::Status)
-                                .aria_label(exchange.status_text)
+                                .aria_label(exchange.status_text.clone())
                                 .px_2()
                                 .py(px(3.))
                                 .rounded(px(4.))
@@ -302,10 +356,11 @@ impl Workbench {
                                 } else {
                                     DANGER
                                 }))
-                                .child(exchange.status_text),
+                                .child(exchange.status_text.clone()),
                         )
                         .child(format!("{} ms", exchange.duration_ms))
-                        .child(size_label(exchange.original.len() as u64)),
+                        .child(exchange.http_version.unwrap_or("Simulado"))
+                        .child(size_label(exchange.body_len() as u64)),
                 );
             panel = panel.child(heading);
             if matches!(exchange.status, 401 | 403) {
@@ -315,39 +370,48 @@ impl Workbench {
                 ResponseTab::Body => self
                     .response_body(exchange, draft.response_view, cx)
                     .into_any_element(),
-                ResponseTab::Headers => div()
-                    .id("received-headers")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_5()
-                    .py_3()
-                    .font_family(MONO)
-                    .text_size(px(CODE_SIZE))
-                    .children(exchange.headers.iter().map(|(key, value)| {
-                        div()
-                            .flex()
-                            .gap_3()
-                            .py(px(7.))
-                            .border_b_1()
-                            .border_color(rgb(BORDER_RESPONSE))
-                            .child(
+                ResponseTab::Headers => {
+                    div()
+                        .id("received-headers")
+                        .role(Role::List)
+                        .aria_label("Cabeçalhos recebidos")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px_5()
+                        .py_3()
+                        .font_family(MONO)
+                        .text_size(px(CODE_SIZE))
+                        .children(exchange.headers.iter().enumerate().map(
+                            |(index, (key, value))| {
                                 div()
-                                    .w(px(220.))
-                                    .max_w(relative(0.5))
-                                    .flex_none()
-                                    .text_color(rgb(ACCENT_TEXT))
-                                    .child(*key),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .child(value.clone()),
-                            )
-                    }))
-                    .into_any_element(),
+                                    .id(("received-header", index))
+                                    .role(Role::ListItem)
+                                    .aria_label(format!("{key}: {value}"))
+                                    .flex()
+                                    .gap_3()
+                                    .py(px(7.))
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER_RESPONSE))
+                                    .child(
+                                        div()
+                                            .w(px(220.))
+                                            .max_w(relative(0.5))
+                                            .flex_none()
+                                            .text_color(rgb(ACCENT_TEXT))
+                                            .child(key.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .child(value.clone()),
+                                    )
+                            },
+                        ))
+                        .into_any_element()
+                }
             });
         }
         panel.child(heading).child(match &draft.response {
@@ -437,7 +501,7 @@ impl Workbench {
         } else {
             &exchange.original
         };
-        let body_empty = exchange.original.is_empty();
+        let body_empty = exchange.body_len() == 0;
         let modes = [
             (ResponseView::Pretty, "Formatado"),
             (ResponseView::Original, "Original"),
@@ -477,14 +541,34 @@ impl Workbench {
                     .text_size(px(11.))
                     .font_family(MONO)
                     .text_color(rgb(TEXT_MUTED))
-                    .child(if body_empty { "—" } else { "JSON" }),
+                    .child(if body_empty {
+                        "—"
+                    } else if exchange.is_binary {
+                        "Binário"
+                    } else if exchange.is_json {
+                        "JSON"
+                    } else {
+                        "Texto"
+                    }),
             )
+            .when(exchange.clipped, |controls| {
+                controls.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("Prévia parcial. Salve o corpo para ver todos os bytes."),
+                )
+            })
             .child(div().flex_1())
             .child(
-                icon_button("copy-body", "Copiar corpo", IconName::Copy).on_click({
-                    let text = text.clone();
-                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-                }),
+                icon_button("copy-body", "Copiar corpo", IconName::Copy)
+                    .disabled(exchange.is_binary)
+                    .on_click({
+                        let text = text.clone();
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                        }
+                    }),
             )
             .child(
                 icon_button("save-body", "Salvar corpo", IconName::Download)
@@ -516,26 +600,42 @@ impl Workbench {
                                 .child("Resposta sem corpo."),
                         )
                     })
-                    .when(!body_empty && view == ResponseView::Original, |scroller| {
-                        scroller
-                            .whitespace_normal()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(text.clone())
-                    })
-                    .when(!body_empty && view == ResponseView::Pretty, |scroller| {
-                        scroller.children(text.lines().enumerate().map(|(i, line)| {
+                    .when(exchange.is_binary, |scroller| {
+                        scroller.child(
                             div()
-                                .flex()
-                                .child(
-                                    div()
-                                        .w(px(32.))
-                                        .flex_none()
-                                        .text_color(rgb(TEXT_SUBTLE))
-                                        .child((i + 1).to_string()),
-                                )
-                                .child(div().flex_1().min_w_0().child(json_line(line)))
-                        }))
-                    }),
+                                .mt_2()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child("Corpo binário. Use Salvar corpo para exportar o arquivo."),
+                        )
+                    })
+                    .when(
+                        !body_empty
+                            && !exchange.is_binary
+                            && (view == ResponseView::Original || !exchange.is_json),
+                        |scroller| {
+                            scroller
+                                .whitespace_normal()
+                                .text_color(rgb(TEXT_SECONDARY))
+                                .child(text.clone())
+                        },
+                    )
+                    .when(
+                        !body_empty && exchange.is_json && view == ResponseView::Pretty,
+                        |scroller| {
+                            scroller.children(text.lines().enumerate().map(|(i, line)| {
+                                div()
+                                    .flex()
+                                    .child(
+                                        div()
+                                            .w(px(32.))
+                                            .flex_none()
+                                            .text_color(rgb(TEXT_SUBTLE))
+                                            .child((i + 1).to_string()),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(json_line(line)))
+                            }))
+                        },
+                    ),
             )
     }
 
@@ -544,13 +644,22 @@ impl Workbench {
         let ResponseState::Complete(exchange, _) = &draft.response else {
             return;
         };
-        let body = if draft.response_view == ResponseView::Pretty {
-            exchange.formatted.clone()
+        let body = exchange.bytes.clone().unwrap_or_else(|| {
+            if draft.response_view == ResponseView::Pretty {
+                exchange.formatted.as_bytes().to_vec()
+            } else {
+                exchange.original.as_bytes().to_vec()
+            }
+        });
+        let name = if exchange.is_json {
+            "resposta.json"
+        } else if exchange.is_binary {
+            "resposta.bin"
         } else {
-            exchange.original.clone()
+            "resposta.txt"
         };
         let directory = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let receiver = cx.prompt_for_new_path(&directory, Some("resposta.json"));
+        let receiver = cx.prompt_for_new_path(&directory, Some(name));
         let executor = cx.background_executor().clone();
         cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(path))) = receiver.await {
