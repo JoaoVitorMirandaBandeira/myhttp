@@ -30,6 +30,7 @@ pub enum ImportError {
 }
 
 pub fn import_postman(bytes: &[u8]) -> Result<PostmanImport, ImportError> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let data: Value = serde_json::from_slice(bytes).map_err(|_| ImportError::InvalidJson)?;
     import_postman_value(&data)
 }
@@ -138,10 +139,10 @@ fn visit_group<'a>(
             notes.insert("Scripts".to_string());
         }
 
-        let (url, params) = extract_url_and_params(request.get("url"));
+        let (url, params) = extract_url_and_params(request.get("url"), notes);
         let headers = match request.get("header") {
             Some(Value::String(raw_headers)) => raw_headers.clone(),
-            other => pair_lines(other, ": "),
+            other => pair_lines(other, ": ", notes),
         };
         let (body_type, body) = extract_body(request.get("body"), notes);
         let request_auth = non_empty_object(request.get("auth")).or(auth);
@@ -168,7 +169,7 @@ fn visit_group<'a>(
     }
 }
 
-fn extract_url_and_params(value: Option<&Value>) -> (String, String) {
+fn extract_url_and_params(value: Option<&Value>, notes: &mut BTreeSet<String>) -> (String, String) {
     match value {
         Some(Value::String(raw)) => (raw.clone(), String::new()),
         Some(Value::Object(url_map)) => {
@@ -176,7 +177,7 @@ fn extract_url_and_params(value: Option<&Value>) -> (String, String) {
                 .map(str::to_string)
                 .unwrap_or_else(|| build_structured_url(url_map));
             let params = if let Some(query) = url_map.get("query") {
-                let parsed = pair_lines(Some(query), "=");
+                let parsed = pair_lines(Some(query), "=", notes);
                 let (address, fragment) = match raw_url.split_once('#') {
                     Some((address, fragment)) => (address, Some(fragment)),
                     None => (raw_url.as_str(), None),
@@ -298,9 +299,12 @@ fn extract_body(value: Option<&Value>, notes: &mut BTreeSet<String>) -> (BodyTyp
                 .to_string();
             (kind, raw)
         }
-        "urlencoded" => (BodyType::Form, pair_lines(body.get("urlencoded"), "=")),
-        other => {
-            notes.insert(format!("Corpo {other}"));
+        "urlencoded" => (
+            BodyType::Form,
+            pair_lines(body.get("urlencoded"), "=", notes),
+        ),
+        _ => {
+            notes.insert("Corpo incompatível".to_owned());
             (BodyType::None, String::new())
         }
     }
@@ -343,8 +347,8 @@ fn read_auth(
             )
         }
         "" | "noauth" => (AuthType::None, String::new(), String::new()),
-        other => {
-            notes.insert(format!("Autenticação {other}"));
+        _ => {
+            notes.insert("Autenticação incompatível".to_owned());
             (AuthType::None, String::new(), String::new())
         }
     }
@@ -373,7 +377,7 @@ fn read_auth_attributes(value: Option<&Value>) -> BTreeMap<String, String> {
     values
 }
 
-fn pair_lines(items: Option<&Value>, joiner: &str) -> String {
+fn pair_lines(items: Option<&Value>, joiner: &str, notes: &mut BTreeSet<String>) -> String {
     let Some(items) = items.and_then(Value::as_array) else {
         return String::new();
     };
@@ -389,6 +393,14 @@ fn pair_lines(items: Option<&Value>, joiner: &str) -> String {
             continue;
         }
         let text = value_text(entry.get("value"));
+        if key.trim().is_empty()
+            || key.contains(joiner.trim_end())
+            || key.contains(['\r', '\n', '\0'])
+            || text.contains(['\r', '\n', '\0'])
+        {
+            notes.insert("Campo incompatível com a edição em linhas".to_owned());
+            continue;
+        }
         lines.push(format!("{key}{joiner}{text}"));
     }
     lines.join("\n")

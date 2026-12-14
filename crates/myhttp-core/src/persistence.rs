@@ -42,8 +42,23 @@ pub enum SaveError {
     Encode,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveMode {
+    Create,
+    Replace,
+}
+
 impl Workspace {
     pub fn save(&self, path: &Path) -> Result<(), SaveError> {
+        self.save_with(path, SaveMode::Replace)
+    }
+
+    /// Creates a new workspace without replacing a file, directory, or symbolic link.
+    pub fn save_new(&self, path: &Path) -> Result<(), SaveError> {
+        self.save_with(path, SaveMode::Create)
+    }
+
+    fn save_with(&self, path: &Path, mode: SaveMode) -> Result<(), SaveError> {
         let file_name = path
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "workspace sem arquivo"))?;
@@ -58,41 +73,43 @@ impl Workspace {
 
         let mut directory = parent.canonicalize()?;
         let mut target = directory.join(file_name);
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.file_type().is_symlink() => match target.canonicalize() {
-                Ok(resolved) => {
-                    if !resolved.metadata()?.is_file() {
+        if mode == SaveMode::Replace {
+            match fs::symlink_metadata(&target) {
+                Ok(metadata) if metadata.file_type().is_symlink() => match target.canonicalize() {
+                    Ok(resolved) => {
+                        if !resolved.metadata()?.is_file() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "workspace sem arquivo regular",
+                            )
+                            .into());
+                        }
+                        directory = resolved
+                            .parent()
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "workspace sem diretório pai",
+                                )
+                            })?
+                            .to_path_buf();
+                        target = resolved;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                },
+                Ok(metadata) => {
+                    if !metadata.is_file() {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             "workspace sem arquivo regular",
                         )
                         .into());
                     }
-                    directory = resolved
-                        .parent()
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "workspace sem diretório pai",
-                            )
-                        })?
-                        .to_path_buf();
-                    target = resolved;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
-            },
-            Ok(metadata) => {
-                if !metadata.is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "workspace sem arquivo regular",
-                    )
-                    .into());
-                }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
         }
 
         let _lock = acquire_lock(&target)?;
@@ -110,7 +127,9 @@ impl Workspace {
         temporary.as_file().sync_all()?;
 
         let directory_handle = File::open(&directory)?;
-        if let Some(original) = existing_legacy_workspace(&target)? {
+        if mode == SaveMode::Replace
+            && let Some(original) = existing_legacy_workspace(&target)?
+        {
             let backup = adjacent_path(&target, ".v1.bak");
             ensure_backup(&backup, &directory, &original)?;
             directory_handle.sync_all()?;
@@ -118,7 +137,11 @@ impl Workspace {
                 return Err(MigrationError::SourceChanged.into());
             }
         }
-        temporary.persist(&target).map_err(|error| error.error)?;
+        match mode {
+            SaveMode::Create => temporary.persist_noclobber(&target),
+            SaveMode::Replace => temporary.persist(&target),
+        }
+        .map_err(|error| error.error)?;
         directory_handle.sync_all()?;
         Ok(())
     }

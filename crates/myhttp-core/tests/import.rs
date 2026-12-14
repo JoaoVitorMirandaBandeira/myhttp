@@ -47,7 +47,7 @@ fn nested_collection_migrates_request_details_and_notes() {
     let imported = import_postman_value(&data).unwrap();
     assert_eq!(
         imported.notes,
-        BTreeSet::from(["Scripts".to_string(), "Corpo formdata".to_string()])
+        BTreeSet::from(["Scripts".to_string(), "Corpo incompatível".to_string()])
     );
     let ImportedItem::Collection(collection) = imported.item else {
         panic!("deveria importar como coleção");
@@ -164,7 +164,10 @@ fn imports_all_auth_modes_body_modes_and_nested_folders() {
     let imported = import_postman(&serde_json::to_vec(&data).unwrap()).unwrap();
     assert_eq!(
         imported.notes,
-        BTreeSet::from(["Scripts".to_string(), "Autenticação oauth2".to_string()])
+        BTreeSet::from([
+            "Scripts".to_string(),
+            "Autenticação incompatível".to_string()
+        ])
     );
     let ImportedItem::Collection(collection) = imported.item else {
         panic!("deveria importar como coleção");

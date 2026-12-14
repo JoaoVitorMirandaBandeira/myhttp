@@ -1,9 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
-use myhttp_core::{Migration, Workspace, migrate_workspace};
+use myhttp_core::{
+    ImportedItem, Migration, SaveError, Workspace, import_postman, migrate_workspace,
+};
 use myhttp_transport::{
     CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, RedirectPolicy, TransportClient,
     TransportError, TransportOptions,
@@ -26,7 +28,7 @@ struct SendMetadata<'a> {
 fn command() -> Command {
     Command::new("myhttp-engine")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Migração e diagnóstico do workspace e da preparação HTTP")
+        .about("Migração, importação e execução de requisições do workspace")
         .subcommand_required(true)
         .arg(
             Arg::new("workspace")
@@ -34,6 +36,16 @@ fn command() -> Command {
                 .value_name("ARQUIVO")
                 .value_parser(value_parser!(PathBuf))
                 .required(true),
+        )
+        .subcommand(
+            Command::new("import-postman")
+                .about("Cria um workspace v2 a partir de uma coleção ou ambiente do Postman.")
+                .arg(
+                    Arg::new("source")
+                        .value_name("POSTMAN_JSON")
+                        .value_parser(value_parser!(PathBuf))
+                        .required(true),
+                ),
         )
         .subcommand(Command::new("inspect").about("Valida o formato sem gravar ou enviar tráfego."))
         .subcommand(
@@ -153,6 +165,12 @@ fn run(args: ArgMatches) -> Result<(), String> {
     let path = args
         .get_one::<PathBuf>("workspace")
         .expect("arquivo é obrigatório");
+    if let Some(("import-postman", options)) = args.subcommand() {
+        let source = options
+            .get_one::<PathBuf>("source")
+            .expect("origem é obrigatória");
+        return run_import(source, path);
+    }
     if args.subcommand_name() == Some("migrate") {
         match migrate_workspace(path).map_err(|err| err.to_string())? {
             Migration::Migrated { backup } => {
@@ -189,6 +207,38 @@ fn run(args: ArgMatches) -> Result<(), String> {
                 workspace.environments.len()
             );
         }
+    }
+    Ok(())
+}
+
+fn run_import(source: &Path, destination: &Path) -> Result<(), String> {
+    let data =
+        std::fs::read(source).map_err(|error| format!("Não foi possível ler a origem: {error}"))?;
+    let import = import_postman(&data).map_err(|error| error.to_string())?;
+    let mut workspace = Workspace::default();
+    let summary = match import.item {
+        ImportedItem::Collection(collection) => {
+            let count = collection.requests.len();
+            workspace.collections.push(collection);
+            format!("Coleção importada com {count} requisição(ões).")
+        }
+        ImportedItem::Environment(environment) => {
+            workspace.active_environment = environment.id.clone();
+            workspace.environments.push(environment);
+            "Ambiente importado e selecionado no novo workspace.".into()
+        }
+    };
+    workspace
+        .save_new(destination)
+        .map_err(|error| match error {
+            SaveError::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                "O workspace de destino já existe. Escolha um arquivo novo.".to_owned()
+            }
+            error => error.to_string(),
+        })?;
+    println!("{summary}");
+    for note in import.notes {
+        println!("Ignorado: {note}.");
     }
     Ok(())
 }
