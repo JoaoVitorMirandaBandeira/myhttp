@@ -34,6 +34,8 @@ pub enum MigrationError {
 
 #[derive(Debug, Error)]
 pub enum SaveError {
+    #[error(transparent)]
+    Migration(#[from] MigrationError),
     #[error("Falha de E/S ao salvar o workspace: {0}")]
     Io(#[from] io::Error),
     #[error("Não foi possível serializar o workspace.")]
@@ -108,6 +110,14 @@ impl Workspace {
         temporary.as_file().sync_all()?;
 
         let directory_handle = File::open(&directory)?;
+        if let Some(original) = existing_legacy_workspace(&target)? {
+            let backup = adjacent_path(&target, ".v1.bak");
+            ensure_backup(&backup, &directory, &original)?;
+            directory_handle.sync_all()?;
+            if fs::read(&target)? != original {
+                return Err(MigrationError::SourceChanged.into());
+            }
+        }
         temporary.persist(&target).map_err(|error| error.error)?;
         directory_handle.sync_all()?;
         Ok(())
@@ -155,6 +165,32 @@ pub fn migrate_workspace(path: &Path) -> Result<Migration, MigrationError> {
     migrated.persist(&path).map_err(|error| error.error)?;
     directory_handle.sync_all()?;
     Ok(Migration::Migrated { backup })
+}
+
+fn existing_legacy_workspace(path: &Path) -> Result<Option<Vec<u8>>, SaveError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            // Preserve the behavior for a dangling link. A link created since the
+            // target was resolved must not redirect the read to another file.
+            if path.try_exists()? {
+                return Err(MigrationError::SourceChanged.into());
+            }
+            return Ok(None);
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workspace sem arquivo regular",
+            )
+            .into());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let original = fs::read(path)?;
+    let (_, version, _) = parse_workspace(&original).map_err(MigrationError::from)?;
+    Ok((version != CURRENT_VERSION).then_some(original))
 }
 
 fn acquire_lock(path: &Path) -> io::Result<File> {

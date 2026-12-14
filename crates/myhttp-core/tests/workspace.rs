@@ -143,6 +143,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
     let workspace = Workspace {
         collections: vec![
             Collection {
+                extra: Default::default(),
                 id: "col-1".into(),
                 name: "Principal".into(),
                 variables: BTreeMap::from([
@@ -163,6 +164,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         auth_name: String::new(),
                         auth_value: String::new(),
                         folder: String::new(),
+                        extra: Default::default(),
                     },
                     Request {
                         id: "req-bearer".into(),
@@ -177,6 +179,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         auth_name: String::new(),
                         auth_value: "{{token}}".into(),
                         folder: "API / Itens".into(),
+                        extra: Default::default(),
                     },
                     Request {
                         id: "req-basic".into(),
@@ -191,6 +194,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         auth_name: "user".into(),
                         auth_value: "pass".into(),
                         folder: "API / Auth".into(),
+                        extra: Default::default(),
                     },
                     Request {
                         id: "req-api-header".into(),
@@ -205,6 +209,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         auth_name: "X-API-Key".into(),
                         auth_value: "{{apiKey}}".into(),
                         folder: "API / Auth".into(),
+                        extra: Default::default(),
                     },
                     Request {
                         id: "req-api-query".into(),
@@ -219,6 +224,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         auth_name: "api_key".into(),
                         auth_value: "{{apiKey}}".into(),
                         folder: "API / Auth".into(),
+                        extra: Default::default(),
                     },
                 ],
             },
@@ -226,10 +232,12 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                 id: "col-2".into(),
                 name: "Vazia".into(),
                 variables: BTreeMap::new(),
+                extra: Default::default(),
                 requests: Vec::new(),
             },
         ],
         environments: vec![Environment {
+            extra: Default::default(),
             id: "env-prod".into(),
             name: "Prod".into(),
             variables: BTreeMap::from([
@@ -298,6 +306,7 @@ fn matches_python_core_preparation_equivalence() {
             id: "c1".into(),
             name: "Equivalence".into(),
             variables: BTreeMap::new(),
+            extra: Default::default(),
             requests: vec![
                 Request {
                     id: "form-basic".into(),
@@ -312,6 +321,7 @@ fn matches_python_core_preparation_equivalence() {
                     auth_name: "user".into(),
                     auth_value: "pass".into(),
                     folder: String::new(),
+                    extra: Default::default(),
                 },
                 Request {
                     id: "api-key-empty".into(),
@@ -326,6 +336,7 @@ fn matches_python_core_preparation_equivalence() {
                     auth_name: String::new(),
                     auth_value: "secret".into(),
                     folder: String::new(),
+                    extra: Default::default(),
                 },
             ],
         }],
