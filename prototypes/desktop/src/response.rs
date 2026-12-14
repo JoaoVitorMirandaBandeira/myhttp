@@ -79,9 +79,17 @@ impl Workbench {
         let url = resolve(&draft.url.read(cx).value(), &variables);
         let mut missing = url.missing.clone();
         let environment_name = self.environment_name(cx);
-        let mut headers: Vec<_> = draft
-            .headers
-            .values(cx)
+        let headers = draft.headers.try_values(cx);
+        if self.live_http && headers.is_none() {
+            self.drafts[id].response = ResponseState::Error(SendError {
+                title: "Cabeçalhos inválidos",
+                detail: "Corrija a edição em massa. Use Nome: valor em cada linha.".into(),
+            });
+            cx.notify();
+            return;
+        }
+        let mut headers: Vec<_> = headers
+            .unwrap_or_default()
             .into_iter()
             .map(|(key, value)| {
                 let key = resolve(&key, &variables);
