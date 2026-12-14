@@ -116,3 +116,26 @@ fn save_and_migrate_share_lock_and_preserve_drafts() {
     assert_eq!(reloaded, workspace);
     assert_eq!(reloaded.extra["drafts"], document["drafts"]);
 }
+
+#[test]
+fn saving_an_existing_legacy_workspace_keeps_the_backup_and_nested_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let original = serde_json::json!({
+        "version": 1,
+        "collections": [{"id": "c", "name": "C", "variables": {}, "requests": [], "color": "blue"}],
+        "environments": [],
+        "drafts": [{"name": "draft"}]
+    });
+    fs::write(&path, original.to_string()).unwrap();
+    Workspace::load(&path).unwrap().save(&path).unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(result["version"], 2);
+    assert_eq!(result["drafts"], original["drafts"]);
+    assert_eq!(result["collections"][0]["color"], "blue");
+    let backup = fs::read(dir.path().join("workspace.json.v1.bak")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&backup).unwrap(),
+        original
+    );
+}

@@ -78,6 +78,7 @@ fn nested_collection_migrates_request_details_and_notes() {
             id: "env".into(),
             name: "Local".into(),
             variables: env_vars,
+            extra: Default::default(),
         }],
         active_environment: "env".into(),
         ..Workspace::default()

@@ -52,6 +52,7 @@ pub fn import_postman_value(data: &Value) -> Result<PostmanImport, ImportError> 
                 id: new_id(),
                 name,
                 variables: variables_from_slice(values),
+                extra: Default::default(),
             }),
             notes: BTreeSet::new(),
         });
@@ -84,6 +85,7 @@ pub fn import_postman_value(data: &Value) -> Result<PostmanImport, ImportError> 
             name: collection_name,
             requests,
             variables,
+            extra: Default::default(),
         }),
         notes,
     })
@@ -162,6 +164,7 @@ fn visit_group<'a>(
             auth_name,
             auth_value,
             folder: folders.join(" / "),
+            extra: Default::default(),
         });
     }
 }
