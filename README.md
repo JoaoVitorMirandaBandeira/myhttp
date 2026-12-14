@@ -41,7 +41,15 @@ O [estudo de mercado](docs/pesquisa-de-mercado.md) reúne as referências de Pos
 
 ### Protótipo de layout em Rust
 
-Abra a janela GPUI em uma sessão gráfica Linux:
+Para instalar o **myhttp** com ícone no menu de aplicativos do Linux, execute na raiz do repositório com Python 3 e Cargo disponíveis:
+
+```sh
+python3 tools/install_desktop.py
+```
+
+O comando instala para a sua conta e pode ser repetido para atualizar o executável. Depois, procure **myhttp** no menu de aplicativos. Na janela, arraste a barra de título para mover e as bordas ou os cantos para redimensionar.
+
+Também é possível abrir o protótipo Rust pelo terminal em uma sessão gráfica Linux:
 
 ```sh
 CARGO_TARGET_DIR=target/desktop-prototype cargo run --locked --manifest-path prototypes/desktop/Cargo.toml
