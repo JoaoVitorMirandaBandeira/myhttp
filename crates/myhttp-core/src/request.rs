@@ -13,6 +13,7 @@ static VARIABLE: LazyLock<Regex> =
 const MAX_FIELD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SUBSTITUTIONS: usize = 4096;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedRequest {
     pub method: Method,
     pub url: Url,
