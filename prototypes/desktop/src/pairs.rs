@@ -248,30 +248,37 @@ impl PairEditor {
     }
 
     pub fn values(&self, cx: &App) -> Vec<(String, String)> {
+        self.try_values(cx).unwrap_or_default()
+    }
+
+    pub fn try_values(&self, cx: &App) -> Option<Vec<(String, String)>> {
         if self.bulk {
-            return parse(&self.raw.read(cx).value(), self.separator)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(_, _, enabled)| *enabled)
-                .map(|(key, value, _)| (key.to_owned(), value.to_owned()))
-                .collect();
+            return Some(
+                parse(&self.raw.read(cx).value(), self.separator)?
+                    .into_iter()
+                    .filter(|(_, _, enabled)| *enabled)
+                    .map(|(key, value, _)| (key.to_owned(), value.to_owned()))
+                    .collect(),
+            );
         }
-        self.rows
-            .iter()
-            .filter(|p| p.enabled)
-            .filter_map(|p| {
-                let key = p.key.read(cx).value();
-                if key.is_empty() {
-                    return None;
-                }
-                let value = if let Some(form) = p.form.as_ref().filter(|form| form.file_mode) {
-                    form.path.as_deref().map(file_name).unwrap_or_default()
-                } else {
-                    p.value.read(cx).value().to_string()
-                };
-                Some((key.to_string(), value))
-            })
-            .collect()
+        Some(
+            self.rows
+                .iter()
+                .filter(|p| p.enabled)
+                .filter_map(|p| {
+                    let key = p.key.read(cx).value();
+                    if key.is_empty() {
+                        return None;
+                    }
+                    let value = if let Some(form) = p.form.as_ref().filter(|form| form.file_mode) {
+                        form.path.as_deref().map(file_name).unwrap_or_default()
+                    } else {
+                        p.value.read(cx).value().to_string()
+                    };
+                    Some((key.to_string(), value))
+                })
+                .collect(),
+        )
     }
 
     pub fn count(&self, cx: &App) -> usize {

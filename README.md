@@ -51,6 +51,8 @@ Abra requisições pela árvore de coleções e alterne entre elas pelas abas. E
 
 Em **Consultar conta**, envie com **Local** para ver um 200, com **Produção** para ver um 401 e sem ambiente para ver um erro de variável. Use **Ctrl+Enter** para enviar ou cancelar e **Ctrl+N** para criar um rascunho. O protótipo usa dados de demonstração em memória.
 
+Para testar uma requisição real, abra **Nova requisição** e alterne **Modo: simulação** para **Modo: HTTP real** na barra superior. Use o método **GET**, deixe o corpo como **Nenhum** e informe a URL do seu servidor, por exemplo `http://127.0.0.1:8080/`. Clique em **Enviar**. A janela mostra status, versão HTTP, cabeçalhos e corpo. **Cancelar** interrompe o envio, e **Salvar corpo** grava a resposta completa quando ela cabe no limite do transporte.
+
 ### Núcleo e ferramentas Rust
 
 O workspace Cargo inclui o núcleo de preparação de requisições e o executável `myhttp-engine`. Os comandos `inspect` e `check` leem os formatos v1 e v2 sem gravar nem enviar tráfego. Para testar com uma fixture sintética:

@@ -98,4 +98,13 @@ impl InFlightRequest {
             ))
         })
     }
+
+    /// Aguarda a resposta sem bloquear o executor do chamador.
+    pub async fn recv_async(self) -> Result<HttpResponse, TransportError> {
+        self.receiver.await.unwrap_or_else(|_| {
+            Err(TransportError::protocol(
+                "A tarefa de envio foi encerrada antes de produzir resposta.",
+            ))
+        })
+    }
 }
