@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use thiserror::Error;
 
@@ -10,7 +10,7 @@ pub(crate) type Variables = BTreeMap<String, String>;
 pub(crate) const LEGACY_VERSION: u64 = 1;
 pub(crate) const CURRENT_VERSION: u64 = 2;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Workspace {
     pub collections: Vec<Collection>,
     pub environments: Vec<Environment>,
@@ -18,7 +18,7 @@ pub struct Workspace {
     pub active_environment: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Collection {
     pub id: String,
     pub name: String,
@@ -26,14 +26,14 @@ pub struct Collection {
     pub variables: Variables,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Environment {
     pub id: String,
     pub name: String,
     pub variables: Variables,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Request {
     pub id: String,
     pub name: String,
@@ -49,7 +49,7 @@ pub struct Request {
     pub folder: String,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub enum BodyType {
     #[serde(rename = "Nenhum")]
     None,
@@ -61,7 +61,7 @@ pub enum BodyType {
     Form,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub enum AuthType {
     #[serde(rename = "Nenhuma")]
     None,

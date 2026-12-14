@@ -4,11 +4,12 @@ use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use serde_json::value::to_raw_value;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
-use crate::workspace::{CURRENT_VERSION, WorkspaceError, parse_workspace};
+use crate::workspace::{CURRENT_VERSION, Workspace, WorkspaceError, parse_workspace};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Migration {
@@ -77,6 +78,35 @@ pub fn migrate_workspace(path: &Path) -> Result<Migration, MigrationError> {
     migrated.persist(&path).map_err(|error| error.error)?;
     directory_handle.sync_all()?;
     Ok(Migration::Migrated { backup })
+}
+
+impl Workspace {
+    /// Writes a new workspace without replacing an existing file.
+    pub fn save_new(&self, path: &Path) -> io::Result<()> {
+        #[derive(Serialize)]
+        struct VersionedWorkspace<'a> {
+            version: u64,
+            #[serde(flatten)]
+            workspace: &'a Workspace,
+        }
+
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut temporary = NamedTempFile::new_in(directory)?;
+        let document = VersionedWorkspace {
+            version: CURRENT_VERSION,
+            workspace: self,
+        };
+        serde_json::to_writer_pretty(temporary.as_file_mut(), &document)?;
+        temporary.write_all(b"\n")?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist_noclobber(path)
+            .map_err(|error| error.error)?;
+        File::open(directory)?.sync_all()
+    }
 }
 
 fn adjacent_path(path: &Path, suffix: &str) -> PathBuf {

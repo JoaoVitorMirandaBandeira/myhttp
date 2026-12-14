@@ -73,6 +73,16 @@ O comando grava o backup `copia.json.v1.bak` com os bytes originais e substitui 
 
 O protótipo aberto por `./run` exige um arquivo v1. O workspace e seus backups podem conter credenciais e ficam com permissão `0600` quando gravados pelo migrador.
 
+### Importar um arquivo do Postman
+
+A opção `import-postman` cria um workspace v2 novo a partir de uma coleção Postman v2.1 ou de um ambiente exportado. Indique um caminho de destino que ainda não exista.
+
+```sh
+cargo run --locked -p myhttp-engine -- --workspace /caminho/workspace-novo.json import-postman postman.json
+```
+
+Coleções mantêm a hierarquia de pastas, variáveis, cabeçalhos e os modos de autenticação e corpo suportados pelo núcleo. Ao importar um ambiente em um workspace novo, ele se torna o ambiente ativo. O comando informa categorias de recursos ignorados, como scripts e corpos incompatíveis. Os valores importados ficam no arquivo com permissão `0600`.
+
 ### Referência do protótipo
 
 - `myhttp/core.py` modela requisições, variáveis, importação e persistência sem depender do GTK.
