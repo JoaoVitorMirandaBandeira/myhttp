@@ -1,0 +1,13 @@
+[package]
+name = "myhttp-secrets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+oo7.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
