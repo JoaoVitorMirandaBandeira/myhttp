@@ -182,6 +182,7 @@ impl Workbench {
                     None => ("erro".into(), DANGER),
                 };
                 action(("history-entry", i))
+                    .accessibility_label(format!("Reabrir {} · {status}", entry.name))
                     .flex_col()
                     .items_start()
                     .gap(px(2.))
@@ -234,7 +235,14 @@ impl Workbench {
             .border_t_1()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Resposta"));
+            .child(
+                div()
+                    .id("response-title")
+                    .role(Role::Heading)
+                    .aria_label("Resposta")
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Resposta"),
+            );
         let mut panel = div().size_full().min_h_0().min_w_0().flex().flex_col();
         if let ResponseState::Complete(exchange, send) = &draft.response {
             heading = heading
@@ -255,6 +263,7 @@ impl Workbench {
                         "Cabeçalhos",
                         draft.response_tab == ResponseTab::Headers,
                     )
+                    .accessibility_label("Cabeçalhos da resposta")
                     .child(
                         div()
                             .text_color(rgb(TEXT_SUBTLE))
@@ -276,6 +285,9 @@ impl Workbench {
                         .text_color(rgb(TEXT_MUTED))
                         .child(
                             div()
+                                .id("response-http-status")
+                                .role(Role::Status)
+                                .aria_label(exchange.status_text)
                                 .px_2()
                                 .py(px(3.))
                                 .rounded(px(4.))
@@ -341,6 +353,9 @@ impl Workbench {
         panel.child(heading).child(match &draft.response {
             ResponseState::Idle => response_message(None, "Clique em Enviar para ver a resposta."),
             ResponseState::Sending(_) => div()
+                .id("response-progress")
+                .role(Role::Status)
+                .aria_label("Enviando requisição…")
                 .flex_1()
                 .flex()
                 .items_center()
@@ -559,8 +574,19 @@ fn icon_button(id: &'static str, label: &'static str, icon: IconName) -> gpui_ki
         .child(Icon::new(icon).size(px(14.)))
 }
 
-fn response_message(title: Option<(&'static str, u32)>, detail: impl Into<SharedString>) -> Div {
+fn response_message(
+    title: Option<(&'static str, u32)>,
+    detail: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let detail = detail.into();
+    let label = title.map_or_else(
+        || detail.clone(),
+        |(title, _)| format!("{title}. {detail}").into(),
+    );
     div()
+        .id("response-message")
+        .role(Role::Status)
+        .aria_label(label)
         .flex_1()
         .flex()
         .flex_col()
@@ -577,7 +603,7 @@ fn response_message(title: Option<(&'static str, u32)>, detail: impl Into<Shared
                     .child(title),
             )
         })
-        .child(div().text_color(rgb(TEXT_MUTED)).child(detail.into()))
+        .child(div().text_color(rgb(TEXT_MUTED)).child(detail))
 }
 
 fn json_line(line: &str) -> StyledText {

@@ -350,7 +350,16 @@ impl Workbench {
     fn shortcut(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         match key {
             "k" => self.filter.read(cx).focus_handle(cx).focus(window, cx),
-            "enter" => self.send(cx),
+            "enter" => {
+                if self
+                    .current_request()
+                    .is_some_and(|id| matches!(self.drafts[id].response, ResponseState::Sending(_)))
+                {
+                    self.cancel(cx);
+                } else {
+                    self.send(cx);
+                }
+            }
             "s" => self.save_request(cx),
             "n" => self.new_request(false, window, cx),
             "w" => {
@@ -424,6 +433,10 @@ impl Workbench {
         }
         self.drafts.push(draft);
         self.select(index, cx);
+        let name = self.drafts[index].name.clone();
+        window.on_next_frame(move |window, cx| {
+            name.read(cx).focus_handle(cx).focus(window, cx);
+        });
     }
 
     fn toolbar(&self) -> Div {
@@ -494,7 +507,7 @@ impl Workbench {
             .child(div().w(px(300.)).min_w(px(175.)))
     }
 
-    fn footer(&self, side_by_side: bool, cx: &Context<Self>) -> impl IntoElement {
+    fn footer(&self, narrow: bool, side_by_side: bool, cx: &Context<Self>) -> impl IntoElement {
         let sending = self
             .drafts
             .iter()
@@ -518,11 +531,19 @@ impl Workbench {
             )
             .right(
                 action("layout")
+                    .disabled(narrow)
+                    .accessibility_label(if narrow {
+                        "Empilhado em janela estreita"
+                    } else if side_by_side {
+                        "Empilhado"
+                    } else {
+                        "Lado a lado"
+                    })
                     .gap(px(6.))
                     .text_size(px(12.))
                     .text_color(rgb(TEXT_SECONDARY))
-                    .child(if side_by_side { "⊟" } else { "⊞" })
-                    .child(if side_by_side {
+                    .child(if narrow || side_by_side { "⊟" } else { "⊞" })
+                    .child(if narrow || side_by_side {
                         "Empilhado"
                     } else {
                         "Lado a lado"
@@ -557,6 +578,7 @@ impl Workbench {
                 .map(|(i, (section, icon))| {
                     let active = section == self.section;
                     action(("section", i))
+                        .accessibility_label(section.title())
                         .flex_col()
                         .gap_1()
                         .py_2()
@@ -698,6 +720,7 @@ impl Workbench {
                                         list.children(items.into_iter().map(|(id, draft)| {
                                             let selected = self.active == Some(TabKey::Request(id));
                                             action(("request", id))
+                                                .accessibility_label(draft.name.read(cx).value())
                                                 .justify_start()
                                                 .h(px(30.))
                                                 .pl(px(44.))
@@ -797,6 +820,7 @@ impl Workbench {
                             )
                             .child(
                                 action(("open-tab", position))
+                                    .accessibility_label(format!("Abrir aba {name}"))
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
@@ -804,7 +828,7 @@ impl Workbench {
                                     .gap_2()
                                     .text_color(rgb(if active { TEXT } else { TEXT_MUTED }))
                                     .child(method)
-                                    .child(div().truncate().child(name))
+                                    .child(div().truncate().child(name.clone()))
                                     .on_click(
                                         cx.listener(move |this, _, _, cx| this.open_tab(key, cx)),
                                     ),
@@ -815,7 +839,7 @@ impl Workbench {
                                     .size(px(22.))
                                     .flex_none()
                                     .child("×")
-                                    .accessibility_label("Fechar aba")
+                                    .accessibility_label(format!("Fechar aba {name}"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.close_tab(position, cx)
                                     })),
@@ -856,7 +880,7 @@ impl Workbench {
         let sending = matches!(draft.response, ResponseState::Sending(_));
         let url = draft.url.read(cx).value();
         let resolved = resolve(&url, &self.variables(cx));
-        let url_tip = resolved.text;
+        let url_tip = resolve(&url, &self.preview_variables(cx)).text;
         let missing = resolved.missing;
         let styled_url = !resolved.references.is_empty()
             && !draft.url.read(cx).focus_handle(cx).is_focused(window);
@@ -909,6 +933,7 @@ impl Workbench {
                     .child(div().flex_1())
                     .child(
                         action("save-request")
+                            .accessibility_label(if draft.dirty { "Salvar" } else { "Salvo" })
                             .h(px(30.))
                             .px(px(14.))
                             .gap(px(6.))
@@ -997,6 +1022,7 @@ impl Workbench {
                     )
                     .child(
                         action("send")
+                            .accessibility_label(if sending { "Cancelar" } else { "Enviar" })
                             .h(px(40.))
                             .min_w(px(112.))
                             .flex_none()
@@ -1356,7 +1382,7 @@ impl Render for Workbench {
                             }),
                     ),
             )
-            .child(self.footer(side_by_side, cx))
+            .child(self.footer(narrow, side_by_side, cx))
     }
 }
 
@@ -1515,7 +1541,7 @@ fn main() {
                     ..Default::default()
                 }),
                 app_id: Some("io.github.myhttp.Prototype".into()),
-                window_min_size: Some(size(px(690.), px(540.))),
+                window_min_size: Some(size(px(640.), px(440.))),
                 ..Default::default()
             },
             cx,

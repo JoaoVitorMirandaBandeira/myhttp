@@ -47,7 +47,9 @@ Abra a janela GPUI em uma sessão gráfica Linux:
 CARGO_TARGET_DIR=target/desktop-prototype cargo run --locked --manifest-path prototypes/desktop/Cargo.toml
 ```
 
-Abra requisições pela árvore de coleções e alterne entre elas pelas abas. Edite parâmetros e cabeçalhos diretamente na tabela ou use **Edição em lote**. Clique em **Enviar** para simular uma resposta e revisite a requisição no **Histórico**. Em uma janela larga, use **Lado a lado** no rodapé para mudar a disposição ou **Inspetor** para alternar o painel de contexto. Em **Consultar conta**, envie primeiro sem token para ver um 401. Em seguida, informe `demo-token` na aba **Autorização** e envie novamente para ver um 200. O protótipo usa dados de demonstração em memória e mantém seu workspace fora do teste.
+Abra requisições pela árvore de coleções e alterne entre elas pelas abas. Edite parâmetros e cabeçalhos diretamente na tabela ou use **Edição em lote**. Clique em **Enviar** para simular uma resposta e revisite a requisição no **Histórico**. Em uma janela larga, use **Lado a lado** no rodapé. Em janelas estreitas, os painéis ficam empilhados e o trilho abre as coleções.
+
+Em **Consultar conta**, envie com **Local** para ver um 200, com **Produção** para ver um 401 e sem ambiente para ver um erro de variável. Use **Ctrl+Enter** para enviar ou cancelar e **Ctrl+N** para criar um rascunho. O protótipo usa dados de demonstração em memória.
 
 ### Núcleo e ferramentas Rust
 

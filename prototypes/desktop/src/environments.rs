@@ -180,13 +180,32 @@ impl Workbench {
     }
 
     pub fn variables(&self, cx: &App) -> HashMap<SharedString, SharedString> {
+        self.environment_values(cx, false)
+    }
+
+    pub fn preview_variables(&self, cx: &App) -> HashMap<SharedString, SharedString> {
+        self.environment_values(cx, true)
+    }
+
+    fn environment_values(
+        &self,
+        cx: &App,
+        mask_secrets: bool,
+    ) -> HashMap<SharedString, SharedString> {
         self.active_environment
             .into_iter()
             .flat_map(|id| self.environments[id].variables.iter())
             .filter(|variable| variable.enabled)
             .filter_map(|variable| {
                 let key = variable.key.read(cx).value();
-                (!key.is_empty()).then(|| (key, variable.value.read(cx).value()))
+                (!key.is_empty()).then(|| {
+                    let value = if mask_secrets && variable.secret {
+                        "••••".into()
+                    } else {
+                        variable.value.read(cx).value()
+                    };
+                    (key, value)
+                })
             })
             .collect()
     }
@@ -207,7 +226,7 @@ impl Workbench {
         div().flex().flex_col()
             .children(self.environments.iter().enumerate().map(|(id, env)| {
                 let active = self.active_environment == Some(id);
-                action(("open-environment", id)).justify_start().gap(px(10.)).px(px(10.)).py_2()
+                action(("open-environment", id)).accessibility_label(env.label(cx)).justify_start().gap(px(10.)).px(px(10.)).py_2()
                     .when(self.active == Some(TabKey::Environment(id)), |row| row.bg(rgb(BG_SELECTED)))
                     .text_color(rgb(TEXT))
                     .child(dot(8., if active { SUCCESS } else { BORDER_STRONG }))
@@ -232,6 +251,7 @@ impl Workbench {
             )
             .trigger(
                 Button::new("environment-select")
+                    .accessibility_label(format!("Ambiente ativo: {}", self.environment_name(cx)))
                     .h(px(28.))
                     .min_w(px(150.))
                     .max_w(px(220.))

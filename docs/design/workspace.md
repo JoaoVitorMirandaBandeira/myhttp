@@ -369,7 +369,7 @@ Aplique os tokens pelo tema (`component::theme::Theme`) quando o componente expu
 
 - Todo controle é focável. A ordem de tabulação é: busca, trilho, barra lateral, abas, seletor de ambiente, nome, Salvar, método, URL, Enviar, abas da requisição, conteúdo, abas da resposta, rodapé.
 - Botões só com ícone têm rótulo acessível: Nova requisição, Fechar aba, Ver variáveis do ambiente, Remover, Copiar corpo.
-- Atalhos: `Ctrl+Enter` envia, `Enter` na URL envia, `Ctrl+S` salva, `Ctrl+N` cria um rascunho, `Ctrl+W` fecha a aba, `Ctrl+K` busca e `Esc` fecha menus e popovers.
+- Atalhos: `Ctrl+Enter` envia ou cancela um envio em curso, `Enter` na URL envia, `Ctrl+S` salva, `Ctrl+N` cria um rascunho e foca o nome, `Ctrl+W` fecha a aba, `Ctrl+K` busca e `Esc` fecha menus e popovers.
 - Contraste medido: `TEXT_MUTED` sobre `BG_APP` dá 6,85:1, `ON_ACCENT` sobre `ACCENT` 7,21:1 e os selos de status passam de 7:1. `TEXT_SUBTLE` dá 3,87:1, então use-o só em contadores, separadores e placeholders, nunca em texto essencial.
 - Estados não dependem só da cor. O status tem texto ("401 Unauthorized"), a variável ausente tem mensagem e a alteração não salva muda o texto do botão para "Salvar".
 - Verifique o fluxo principal a 100% e 200% de escala (P0-04).
@@ -404,7 +404,6 @@ Aplique os tokens pelo tema (`component::theme::Theme`) quando o componente expu
 ## Pendências
 
 - **Tema claro:** ainda não desenhado. Ao criar, mantenha os mesmos nomes de token.
-- **Janelas estreitas (abaixo de 1180 px):** recolher a barra lateral para só o trilho e forçar o modo empilhado.
 - **Menu de contexto da árvore** (renomear, duplicar, mover, excluir): P0-06.
 - **Basic, API key e "Herdar" na autorização:** P0-08, no mesmo layout de duas colunas.
 - **Configurações e troca de workspace na barra superior:** fora deste escopo.
