@@ -22,6 +22,8 @@ pub enum SecretError {
         "O workspace contém JSON inválido ou estrutura incompatível para migração de segredos."
     )]
     InvalidWorkspace,
+    #[error("O workspace mudou durante a migração. Revise o plano novamente.")]
+    WorkspaceChanged,
     #[error("Falha de E/S ao manipular credenciais do workspace: {0}")]
     Io(#[from] std::io::Error),
 }

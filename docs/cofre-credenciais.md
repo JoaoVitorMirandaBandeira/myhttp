@@ -27,11 +27,11 @@ O fluxo em duas etapas evita sobrescrever credenciais sem revisão prévia:
 1. **`plan_workspace_migration`** (`myhttp-engine --workspace <arquivo> secrets plan`):
    - Lê o JSON (v1 ou v2) sem modificá-lo;
    - Identifica `auth_value` (quando `auth_type != "Nenhuma"`) e variáveis com nomes sensíveis (`token`, `secret`, `password`, `senha`, `api_key`, etc.) ainda em texto claro;
-   - Exibe apenas `masked_preview` (ex.: `••••7890`) e a `suggested_ref`;
+   - Exibe uma prévia mascarada e uma referência ilustrativa;
    - Detecta arquivos de backup adjacentes (`.v1.bak` e `.bak`) e emite `BackupGuidance` explicando que backups antigos preservam valores em texto claro e orientando validação e limpeza segura após a migração.
 2. **`apply_workspace_migration`**:
    - Adquire o lock exclusivo `workspace.json.lock` (`0600`);
-   - Grava cada segredo aprovado no `SecretStore` **antes** de reescrever o arquivo; se o cofre falhar, o workspace permanece inalterado;
+   - Gera um identificador novo para cada credencial aprovada e grava o valor no `SecretStore` **antes** de reescrever o arquivo; se o cofre falhar, o workspace permanece inalterado;
    - Substitui apenas os itens selecionados pelas respectivas referências e publica o novo arquivo atomicamente.
 
 ## Proteção contra vazamento

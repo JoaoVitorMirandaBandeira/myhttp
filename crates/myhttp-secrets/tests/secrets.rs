@@ -274,15 +274,26 @@ fn reviewable_migration_plans_applies_selectively_and_preserves_on_vault_failure
     assert_eq!(mode, 0o600);
 
     // Segredo gravado no cofre e substituído por referência no JSON
-    assert_eq!(
-        store.get("req:req-1:auth").unwrap().unwrap().expose(),
-        "bearer_plaintext_secret_8765"
-    );
     let updated: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&workspace_path).unwrap()).unwrap();
+    let reference = updated["collections"][0]["requests"][0]["auth_value"]
+        .as_str()
+        .unwrap();
+    let SecretRef::Keyring { id } = SecretRef::parse(reference).unwrap() else {
+        panic!("a migração deve usar o cofre");
+    };
     assert_eq!(
-        updated["collections"][0]["requests"][0]["auth_value"],
-        "myhttp-secret://keyring/req:req-1:auth"
+        store.get(&id).unwrap().unwrap().expose(),
+        "bearer_plaintext_secret_8765"
+    );
+
+    let copy = dir.path().join("copy.json");
+    std::fs::write(&copy, &initial_bytes).unwrap();
+    apply_workspace_migration(&copy, Some(&selected), &store).unwrap();
+    let copied: serde_json::Value = serde_json::from_slice(&std::fs::read(copy).unwrap()).unwrap();
+    assert_ne!(
+        copied["collections"][0]["requests"][0]["auth_value"].as_str(),
+        Some(reference)
     );
     // Item não selecionado foi preservado para decisão posterior
     assert_eq!(

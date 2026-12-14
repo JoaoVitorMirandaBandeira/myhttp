@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -136,31 +137,46 @@ pub fn apply_workspace_migration(
         serde_json::from_slice(&original).map_err(|_| SecretError::InvalidWorkspace)?;
     let (found, _) = scan_workspace(&document)?;
 
-    let mut migrated_count = 0_usize;
-    let mut skipped_count = 0_usize;
-
-    for item in found {
-        let should_migrate = selected_ids.is_none_or(|ids| ids.contains(&item.candidate.id));
-        if !should_migrate {
-            skipped_count += 1;
-            continue;
+    let mut written = Vec::new();
+    let update = (|| {
+        let mut skipped = 0;
+        for item in found {
+            if selected_ids.is_some_and(|ids| !ids.contains(&item.candidate.id)) {
+                skipped += 1;
+                continue;
+            }
+            let id = new_keyring_id()?;
+            let reference = SecretRef::keyring(&id)?;
+            let label = format!("myhttp · {}", item.candidate.id);
+            store.set(&id, &label, &item.plaintext)?;
+            written.push(id);
+            apply_reference(&mut document, &item.target, &reference)?;
         }
-        let SecretRef::Keyring { id: ref secret_id } = item.candidate.suggested_ref else {
-            unreachable!();
-        };
-        let label = format!("myhttp · {}", item.candidate.id);
-        store.set(secret_id, &label, &item.plaintext)?;
-        apply_reference(&mut document, &item.target, &item.candidate.suggested_ref)?;
-        migrated_count += 1;
-    }
 
+        if !written.is_empty() {
+            let mut temp = NamedTempFile::new_in(directory)?;
+            serde_json::to_writer_pretty(temp.as_file_mut(), &document)
+                .map_err(|err| SecretError::Backend(err.to_string()))?;
+            temp.write_all(b"\n")?;
+            temp.as_file().sync_all()?;
+            if fs::read(&canonical)? != original {
+                return Err(SecretError::WorkspaceChanged);
+            }
+            temp.persist(&canonical).map_err(|err| err.error)?;
+        }
+        Ok(skipped)
+    })();
+    let skipped_count = match update {
+        Ok(skipped) => skipped,
+        Err(error) => {
+            for id in &written {
+                let _ = store.delete(id);
+            }
+            return Err(error);
+        }
+    };
+    let migrated_count = written.len();
     if migrated_count > 0 {
-        let mut temp = NamedTempFile::new_in(directory)?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), &document)
-            .map_err(|err| SecretError::Backend(err.to_string()))?;
-        temp.write_all(b"\n")?;
-        temp.as_file().sync_all()?;
-        temp.persist(&canonical).map_err(|err| err.error)?;
         File::open(directory)?.sync_all()?;
     }
 
@@ -169,6 +185,16 @@ pub fn apply_workspace_migration(
         skipped_count,
         backup_guidance: build_backup_guidance(Some(&canonical)),
     })
+}
+
+fn new_keyring_id() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let mut id = String::from("secret-");
+    for byte in bytes {
+        let _ = write!(id, "{byte:02x}");
+    }
+    Ok(id)
 }
 
 fn scan_workspace(document: &Value) -> Result<(Vec<FoundSecret>, usize), SecretError> {
