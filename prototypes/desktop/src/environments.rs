@@ -1,0 +1,511 @@
+use std::{collections::HashMap, ops::Range, sync::LazyLock};
+
+use gpui_kit::{
+    component::{
+        button::Button,
+        checkbox::Checkbox,
+        input::{Input, InputEvent, InputState},
+        popover::Popover,
+    },
+    prelude::*,
+    *,
+};
+use regex::Regex;
+
+use crate::{Icon, IconName, Section, TabKey, Workbench, action, dot, pairs::*, theme::*};
+
+pub struct Environment {
+    pub name: Entity<InputState>,
+    variables: Vec<Variable>,
+    _subscription: Subscription,
+}
+
+struct Variable {
+    key: Entity<InputState>,
+    value: Entity<InputState>,
+    enabled: bool,
+    secret: bool,
+    _subscriptions: [Subscription; 2],
+}
+
+fn input(
+    value: &str,
+    placeholder: &'static str,
+    masked: bool,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(value.to_owned())
+            .placeholder(placeholder)
+            .masked(masked)
+    })
+}
+
+fn watch(state: &Entity<InputState>, cx: &mut Context<Workbench>) -> Subscription {
+    cx.subscribe(state, |_, _, event: &InputEvent, cx| {
+        if matches!(
+            event,
+            InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+        ) {
+            cx.notify();
+        }
+    })
+}
+
+impl Variable {
+    fn new(
+        key: &str,
+        value: &str,
+        secret: bool,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) -> Self {
+        let key = input(key, "nome", false, window, cx);
+        let value = input(value, "valor", secret, window, cx);
+        let subscriptions = [&key, &value].map(|state| watch(state, cx));
+        Self {
+            key,
+            value,
+            enabled: true,
+            secret,
+            _subscriptions: subscriptions,
+        }
+    }
+}
+
+impl Environment {
+    fn new(
+        name: &str,
+        values: &[(&str, &str, bool)],
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) -> Self {
+        let name = input(name, "Nome do ambiente", false, window, cx);
+        let subscription = watch(&name, cx);
+        Self {
+            name,
+            variables: values
+                .iter()
+                .map(|(key, value, secret)| Variable::new(key, value, *secret, window, cx))
+                .collect(),
+            _subscription: subscription,
+        }
+    }
+
+    pub fn examples(window: &mut Window, cx: &mut Context<Workbench>) -> Vec<Self> {
+        vec![
+            Self::new(
+                "Local",
+                &[
+                    ("baseUrl", "http://localhost:8080", false),
+                    ("token", "demo-token", true),
+                ],
+                window,
+                cx,
+            ),
+            Self::new(
+                "Produção",
+                &[("baseUrl", "https://api.exemplo.com", false)],
+                window,
+                cx,
+            ),
+        ]
+    }
+
+    pub fn label(&self, cx: &App) -> SharedString {
+        self.name.read(cx).value()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EnvironmentPopup {
+    Menu,
+    Peek,
+}
+
+pub struct Resolution {
+    pub text: String,
+    pub missing: Vec<String>,
+    pub references: Vec<(Range<usize>, bool)>,
+}
+
+// TODO(P0-07): mover para myhttp-core
+pub fn resolve(text: &str, vars: &HashMap<SharedString, SharedString>) -> Resolution {
+    static REFERENCE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}").unwrap());
+    let mut result = Resolution {
+        text: String::new(),
+        missing: Vec::new(),
+        references: Vec::new(),
+    };
+    let mut end = 0;
+    for capture in REFERENCE.captures_iter(text) {
+        let whole = capture.get(0).unwrap();
+        let key = &capture[1];
+        let value = vars.get(&SharedString::new(key));
+        result.text.push_str(&text[end..whole.start()]);
+        result.references.push((whole.range(), value.is_some()));
+        if let Some(value) = value {
+            result.text.push_str(value);
+        } else {
+            result.text.push_str(whole.as_str());
+            let reference = format!("{{{{{key}}}}}");
+            if !result.missing.contains(&reference) {
+                result.missing.push(reference);
+            }
+        }
+        end = whole.end();
+    }
+    result.text.push_str(&text[end..]);
+    result
+}
+
+pub fn mask_token(token: &str) -> String {
+    let prefix: String = if token.chars().count() > 4 {
+        token.chars().take(4).collect()
+    } else {
+        String::new()
+    };
+    format!("{prefix}••••")
+}
+
+impl Workbench {
+    pub fn environment_name(&self, cx: &App) -> SharedString {
+        self.active_environment.map_or_else(
+            || "Sem ambiente".into(),
+            |id| self.environments[id].label(cx),
+        )
+    }
+
+    pub fn variables(&self, cx: &App) -> HashMap<SharedString, SharedString> {
+        self.environment_values(cx, false)
+    }
+
+    pub fn preview_variables(&self, cx: &App) -> HashMap<SharedString, SharedString> {
+        self.environment_values(cx, true)
+    }
+
+    fn environment_values(
+        &self,
+        cx: &App,
+        mask_secrets: bool,
+    ) -> HashMap<SharedString, SharedString> {
+        self.active_environment
+            .into_iter()
+            .flat_map(|id| self.environments[id].variables.iter())
+            .filter(|variable| variable.enabled)
+            .filter_map(|variable| {
+                let key = variable.key.read(cx).value();
+                (!key.is_empty()).then(|| {
+                    let value = if mask_secrets && variable.secret {
+                        "••••".into()
+                    } else {
+                        variable.value.read(cx).value()
+                    };
+                    (key, value)
+                })
+            })
+            .collect()
+    }
+
+    pub fn new_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.environments.len();
+        self.environments.push(Environment::new(
+            "Novo ambiente",
+            &[("baseUrl", "", false)],
+            window,
+            cx,
+        ));
+        self.section = Section::Environments;
+        self.open_tab(TabKey::Environment(id), cx);
+    }
+
+    pub fn environment_list(&self, cx: &Context<Self>) -> Div {
+        div().flex().flex_col()
+            .children(self.environments.iter().enumerate().map(|(id, env)| {
+                let active = self.active_environment == Some(id);
+                action(("open-environment", id)).accessibility_label(env.label(cx)).justify_start().gap(px(10.)).px(px(10.)).py_2()
+                    .when(self.active == Some(TabKey::Environment(id)), |row| row.bg(rgb(BG_SELECTED)))
+                    .text_color(rgb(TEXT))
+                    .child(dot(8., if active { SUCCESS } else { BORDER_STRONG }))
+                    .child(div().flex_1().min_w_0().truncate().child(env.label(cx)))
+                    .child(div().text_size(px(11.)).text_color(rgb(TEXT_MUTED))
+                        .child(if active { "ativo".to_owned() } else { format!("{} variáveis", env.variables.len()) }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_tab(TabKey::Environment(id), cx)))
+            }))
+            .child(div().mt_3().mx(px(10.)).text_size(px(12.)).line_height(px(18.)).text_color(rgb(TEXT_MUTED))
+                .child("O ambiente ativo resolve as variáveis {{nome}} na URL, nos cabeçalhos, no corpo e na autenticação."))
+    }
+
+    pub fn environment_controls(&self, cx: &Context<Self>) -> Div {
+        let active = self.active_environment;
+        let menu = Popover::new("environment-menu")
+            .anchor(Anchor::TopRight)
+            .arrow(false)
+            .appearance(false)
+            .open(self.environment_popup == Some(EnvironmentPopup::Menu))
+            .on_open_change(
+                cx.listener(|this, open, _, cx| this.set_popup(EnvironmentPopup::Menu, *open, cx)),
+            )
+            .trigger(
+                Button::new("environment-select")
+                    .accessibility_label(format!("Ambiente ativo: {}", self.environment_name(cx)))
+                    .h(px(28.))
+                    .min_w(px(150.))
+                    .max_w(px(220.))
+                    .px(px(10.))
+                    .gap_2()
+                    .rounded(px(6.))
+                    .bg(rgb(BG_INPUT))
+                    .border_1()
+                    .border_color(rgb(BORDER_INPUT))
+                    .child(dot(
+                        8.,
+                        if active.is_some() {
+                            SUCCESS
+                        } else {
+                            TEXT_SUBTLE
+                        },
+                    ))
+                    .child(div().flex_1().truncate().child(self.environment_name(cx)))
+                    .child(Icon::new(IconName::ChevronDown).size(px(12.))),
+            )
+            .child(
+                popup_surface(220.)
+                    .p(px(6.))
+                    .children(
+                        std::iter::once((None, "Sem ambiente".into()))
+                            .chain(
+                                self.environments
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(id, env)| (Some(id), env.label(cx))),
+                            )
+                            .enumerate()
+                            .map(|(i, (id, name))| {
+                                action(("pick-env", i))
+                                    .w_full()
+                                    .justify_start()
+                                    .gap_2()
+                                    .p_2()
+                                    .text_color(rgb(TEXT))
+                                    .child(
+                                        div()
+                                            .w(px(14.))
+                                            .text_color(rgb(ACCENT))
+                                            .child(if id == active { "✓" } else { "" }),
+                                    )
+                                    .child(div().min_w_0().truncate().child(name))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_environment = id;
+                                        this.environment_popup = None;
+                                        cx.notify();
+                                    }))
+                            }),
+                    )
+                    .child(div().my(px(6.)).h(px(1.)).bg(rgb(BORDER_STRONG)))
+                    .child(
+                        action("manage-environments")
+                            .w_full()
+                            .justify_start()
+                            .p_2()
+                            .text_color(rgb(ACCENT_TEXT))
+                            .child("Gerenciar ambientes")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.section = Section::Environments;
+                                this.environment_popup = None;
+                                if let Some(id) = this.active_environment {
+                                    this.open_tab(TabKey::Environment(id), cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        let variables: Vec<_> = active
+            .into_iter()
+            .flat_map(|id| self.environments[id].variables.iter())
+            .filter(|v| v.enabled && !v.key.read(cx).value().is_empty())
+            .collect();
+        let peek = Popover::new("environment-peek")
+            .anchor(Anchor::TopRight)
+            .arrow(false)
+            .appearance(false)
+            .open(self.environment_popup == Some(EnvironmentPopup::Peek))
+            .on_open_change(
+                cx.listener(|this, open, _, cx| this.set_popup(EnvironmentPopup::Peek, *open, cx)),
+            )
+            .trigger(
+                Button::new("peek-variables")
+                    .size(px(28.))
+                    .p_0()
+                    .border_0()
+                    .bg(gpui_kit::transparent_black())
+                    .accessibility_label("Ver variáveis do ambiente")
+                    .child(Icon::new(IconName::Eye).size(px(16.))),
+            )
+            .child(
+                popup_surface(340.)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .px_3()
+                            .py(px(10.))
+                            .border_b_1()
+                            .border_color(rgb(BORDER_STRONG))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.environment_name(cx)),
+                            )
+                            .when_some(active, |line, id| {
+                                line.child(
+                                    action("edit-env")
+                                        .text_color(rgb(ACCENT_TEXT))
+                                        .child("Editar")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_tab(TabKey::Environment(id), cx)
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(variables.is_empty(), |popup| {
+                        popup.child(div().p_3().text_color(rgb(TEXT_MUTED)).child(
+                            if active.is_some() {
+                                "Este ambiente não tem variáveis ativas."
+                            } else {
+                                "Nenhum ambiente ativo. As variáveis não serão resolvidas."
+                            },
+                        ))
+                    })
+                    .children(variables.into_iter().map(|v| {
+                        let value = v.value.read(cx).value();
+                        div()
+                            .flex()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(rgb(BORDER))
+                            .font_family(MONO)
+                            .child(
+                                div()
+                                    .w(px(120.))
+                                    .flex_none()
+                                    .truncate()
+                                    .text_color(rgb(ACCENT_TEXT))
+                                    .child(v.key.read(cx).value()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .child(if v.secret {
+                                        "••••••••".into()
+                                    } else if value.is_empty() {
+                                        "(vazio)".into()
+                                    } else {
+                                        value
+                                    }),
+                            )
+                    })),
+            );
+        div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .gap_1()
+            .px_3()
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .child(menu)
+            .child(peek)
+    }
+
+    fn set_popup(&mut self, popup: EnvironmentPopup, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.environment_popup = Some(popup);
+        } else if self.environment_popup == Some(popup) {
+            self.environment_popup = None;
+        }
+        cx.notify();
+    }
+
+    pub fn environment_editor(
+        &self,
+        id: usize,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let env = &self.environments[id];
+        let active = self.active_environment == Some(id);
+        div().id("environment-editor").flex_1().min_h_0().overflow_y_scroll().px_6().py_5()
+            .child(div().flex().flex_col().gap_4()
+                .child(div().flex().items_center().gap_3()
+                    .child(div().w(px(320.)).min_w_0().child(Input::new(&env.name).appearance(false)
+                        .text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).aria_label("Nome do ambiente")))
+                    .when(active, |line| line.child(div().rounded_full().px(px(10.)).py(px(3.))
+                        .text_size(px(12.)).font_weight(FontWeight::MEDIUM).bg(rgb(SUCCESS_BG))
+                        .text_color(rgb(SUCCESS)).child("Ambiente ativo")))
+                    .when(!active, |line| line.child(action("use-environment").h(px(30.)).px(px(14.))
+                        .border_1().border_color(rgb(BORDER_STRONG)).text_color(rgb(TEXT))
+                        .child("Usar este ambiente").on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_environment = Some(id);
+                            cx.notify();
+                        })))))
+                .child(div().max_w(px(720.)).line_height(px(20.)).text_color(rgb(TEXT_MUTED))
+                    .child("Use {{variável}} em qualquer campo da requisição. Variáveis desativadas são ignoradas; valores secretos aparecem mascarados e não vão para o histórico."))
+                .child(table().child(table_header().child(fixed_cell(40., false))
+                    .child(header_cell("Variável", 1.)).child(header_cell("Valor", 1.4))
+                    .child(fixed_cell(90., true).child("Secreto")).child(fixed_cell(40., true)))
+                    .children(env.variables.iter().enumerate().map(|(i, v)| {
+                        table_row(("variable", v.key.entity_id()), v.enabled)
+                            .child(fixed_cell(40., false).child(Checkbox::new("enabled").accessibility_label("Ativar variável")
+                                .checked(v.enabled).on_change(cx.listener(move |this, checked, _, cx| {
+                                    this.environments[id].variables[i].enabled = *checked;
+                                    cx.notify();
+                                }))))
+                            .child(input_cell(&v.key, 1., true, window, cx))
+                            .child(input_cell(&v.value, 1.4, true, window, cx))
+                            .child(fixed_cell(90., true).child(Checkbox::new("secret").accessibility_label("Valor secreto")
+                                .checked(v.secret).on_change(cx.listener(move |this, checked, window, cx| {
+                                    let variable = &mut this.environments[id].variables[i];
+                                    variable.secret = *checked;
+                                    variable.value.update(cx, |s, cx| s.set_masked(*checked, window, cx));
+                                    cx.notify();
+                                }))))
+                            .child(fixed_cell(40., true).child(action("remove").size(px(28.)).child("×")
+                                .accessibility_label("Remover variável").on_click(cx.listener(move |this, _, _, cx| {
+                                    this.environments[id].variables.remove(i);
+                                    cx.notify();
+                                }))))
+                    })))
+                .child(action("add-variable").self_start().text_color(rgb(ACCENT_TEXT)).child("+ Adicionar variável")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.environments[id].variables.push(Variable::new("", "", false, window, cx));
+                        cx.notify();
+                    }))))
+    }
+}
+
+fn popup_surface(width: f32) -> Div {
+    div()
+        .w(px(width))
+        .rounded(px(8.))
+        .overflow_hidden()
+        .bg(rgb(BG_RAISED))
+        .border_1()
+        .border_color(rgb(BORDER_STRONG))
+        .shadow(vec![BoxShadow {
+            color: Hsla::from(rgb(POPOVER_SHADOW)).opacity(0.45),
+            offset: point(px(0.), px(12.)),
+            blur_radius: px(32.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
+}

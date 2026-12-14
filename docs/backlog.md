@@ -30,7 +30,7 @@ Construir uma janela mínima com editor, coleções e resposta. Usar o mygui com
 
 ### P0-04 Redesenhar a área de trabalho de requisições
 
-Priorizar a URL e Enviar, dar hierarquia visível a coleção, requisição e resposta, e destacar o ambiente ativo.
+Priorizar a URL e Enviar, dar hierarquia visível a coleção, requisição e resposta, e destacar o ambiente ativo. A [especificação de design da área de trabalho](design/workspace.md) define layout, tokens, estados e critérios de aceite.
 
 - [ ] Divisão redimensionável oferece layout lado a lado em tela larga e empilhado em janela estreita.
 - [ ] Estados vazio, envio, cancelamento, sucesso e erro são distinguíveis por texto e contraste.
@@ -297,3 +297,16 @@ Verificar se expansão para macOS, Windows ou recursos hospedados se justifica.
 - [ ] Documentar decisão e pré-requisitos de privacidade e operação.
 
 Depende de P1-11 e P2-04.
+
+### P3-04 Avaliar testes de MCP e funções no myhttp
+
+Avaliar, como diferencial do myhttp, um espaço local de testes para requisições HTTP, servidores Model Context Protocol (MCP) e chamadas de função com entradas JSON. Validar quais tarefas ficam mais fáceis quando os três fluxos compartilham ambientes, casos de teste e inspeção de resultados.
+
+- [ ] Prototipar a conexão com um servidor MCP de teste, a descoberta de ferramentas e a chamada de uma ferramenta escolhida, mostrando argumentos, resposta, erros e duração.
+- [ ] Prototipar casos de teste para funções com schema JSON, argumentos editáveis e resultados esperados. Definir quais adaptadores farão parte da primeira versão.
+- [ ] Testar o fluxo com fixtures determinísticas e registrar como permissões, cancelamento, credenciais e dados sensíveis serão tratados.
+- [ ] Validar com usuários se a experiência integrada justifica a implementação e definir o escopo do MVP.
+
+Depende de P1-11.
+
+Relacionado a P2-02 e P3-02.
