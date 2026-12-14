@@ -1,0 +1,39 @@
+# Separação de credenciais e cofre no Linux
+
+Este documento descreve a arquitetura implementada em `crates/myhttp-secrets` para a issue `#9` (`[P0-09]`), mantendo segredos fora de `workspace.json`, exportações, logs, históricos, cópias e diffs.
+
+## Formato das referências
+
+Em vez de gravar tokens, senhas ou chaves em texto claro, o workspace persiste referências no formato:
+
+- `myhttp-secret://keyring/<id>` — segredo armazenado no cofre do sistema Linux via Freedesktop Secret Service / XDG Portal (`oo7`, implementação pura em Rust sem dependência de `libsecret`).
+- `myhttp-secret://env/<VAR>` — segredo lido de uma variável de ambiente do processo (ideal para execução local controlada e pipelines de CI sem cofre gráfico).
+- `myhttp-secret://session/<id>` — credencial temporária mantida apenas em memória durante a sessão atual.
+
+## Sessões sem cofre disponível
+
+Quando o daemon Secret Service está bloqueado ou ausente (por exemplo, sessões headless, containers ou ambientes sem keyring ativo):
+
+1. `SecretResolver::vault_status()` retorna `VaultStatus::Locked` ou `VaultStatus::Unavailable` com `action_hint` explicando o que fazer.
+2. O usuário pode informar credenciais temporárias com `set_session_secret()` ou `store_or_session()` (que usa `StoredIn::Session`), ou apontar para `myhttp-secret://env/<VAR>`.
+3. As credenciais temporárias nunca são gravadas em disco.
+
+## Migração revisável de valores antigos
+
+O fluxo em duas etapas evita sobrescrever credenciais sem revisão prévia:
+
+1. **`plan_workspace_migration`** (`myhttp-engine --workspace <arquivo> secrets plan`):
+   - Lê o JSON (v1 ou v2) sem modificá-lo;
+   - Identifica `auth_value` (quando `auth_type != "Nenhuma"`) e variáveis com nomes sensíveis (`token`, `secret`, `password`, `senha`, `api_key`, etc.) ainda em texto claro;
+   - Exibe apenas `masked_preview` (ex.: `••••7890`) e a `suggested_ref`;
+   - Detecta arquivos de backup adjacentes (`.v1.bak` e `.bak`) e emite `BackupGuidance` explicando que backups antigos preservam valores em texto claro e orientando validação e limpeza segura após a migração.
+2. **`apply_workspace_migration`**:
+   - Adquire o lock exclusivo `workspace.json.lock` (`0600`);
+   - Grava cada segredo aprovado no `SecretStore` **antes** de reescrever o arquivo; se o cofre falhar, o workspace permanece inalterado;
+   - Substitui apenas os itens selecionados pelas respectivas referências e publica o novo arquivo atomicamente.
+
+## Proteção contra vazamento
+
+- `SecretValue` usa `zeroize::Zeroizing<String>` e imprime apenas `SecretValue([REDACTED])` em `Debug`.
+- `Redactor` remove ocorrências de segredos resolvidos em textos e mascara cabeçalhos sensíveis (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Api-Key`, `X-Auth-Token`) preservando apenas o esquema (`Bearer [REDACTED]`).
+- `sanitize_workspace_for_export` (`myhttp-engine --workspace <arquivo> secrets sanitize-export`) remove credenciais em texto claro por padrão antes de exportar, preservando referências `myhttp-secret://...`.

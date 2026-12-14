@@ -140,3 +140,55 @@ fn send_command_executes_loopback_http_and_redacts_secrets() {
     assert_eq!(parsed["body_bytes"], 11);
     assert_eq!(parsed["auth_challenge"], false);
 }
+
+#[test]
+fn secrets_plan_and_sanitize_export_hide_plaintext_credentials() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../myhttp-core/tests/fixtures/workspace-v1.json");
+
+    let plan_output = Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+        .arg("--workspace")
+        .arg(&fixture)
+        .args(["secrets", "plan", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        plan_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan_output.stderr)
+    );
+    let plan_stdout = String::from_utf8(plan_output.stdout).unwrap();
+    let plan_stderr = String::from_utf8(plan_output.stderr).unwrap();
+    assert!(!plan_stdout.contains("segredo-de-teste"));
+    assert!(!plan_stderr.contains("segredo-de-teste"));
+    let plan: serde_json::Value = serde_json::from_str(&plan_stdout).unwrap();
+    assert!(
+        !plan["candidates"].as_array().unwrap().is_empty(),
+        "deve identificar credenciais da fixture v1"
+    );
+    assert!(
+        !plan["backup_guidance"]["steps"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let export_output = Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+        .arg("--workspace")
+        .arg(&fixture)
+        .args(["secrets", "sanitize-export"])
+        .output()
+        .unwrap();
+    assert!(
+        export_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export_output.stderr)
+    );
+    let exported = String::from_utf8(export_output.stdout).unwrap();
+    assert!(!exported.contains("segredo-de-teste"));
+    let parsed_export: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(
+        parsed_export["collections"][0]["requests"][0]["auth_value"],
+        ""
+    );
+}

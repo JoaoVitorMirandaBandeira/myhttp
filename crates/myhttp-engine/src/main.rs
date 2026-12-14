@@ -1,9 +1,13 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use myhttp_core::{Migration, Workspace, migrate_workspace};
+use myhttp_secrets::{
+    LinuxKeyringStore, SecretStore, VaultStatus, plan_workspace_migration,
+    sanitize_workspace_for_export,
+};
 use myhttp_transport::{
     CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, RedirectPolicy, TransportClient,
     TransportError, TransportOptions,
@@ -33,7 +37,7 @@ fn command() -> Command {
                 .long("workspace")
                 .value_name("ARQUIVO")
                 .value_parser(value_parser!(PathBuf))
-                .required(true),
+                .global(true),
         )
         .subcommand(Command::new("inspect").about("Valida o formato sem gravar ou enviar tráfego."))
         .subcommand(
@@ -79,6 +83,31 @@ fn command() -> Command {
                 )
                 .arg(Arg::new("json").long("json").action(ArgAction::SetTrue)),
         )
+        .subcommand(
+            Command::new("secrets")
+                .about("Inspeciona o cofre do sistema e prepara migração ou exportação segura de credenciais.")
+                .subcommand_required(true)
+                .subcommand(
+                    Command::new("status")
+                        .about("Verifica disponibilidade do cofre de credenciais no Linux.")
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue)),
+                )
+                .subcommand(
+                    Command::new("plan")
+                        .about("Lista credenciais em texto claro e orientações de backup sem expor valores.")
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue)),
+                )
+                .subcommand(
+                    Command::new("sanitize-export")
+                        .about("Exporta o JSON do workspace removendo valores sensíveis que não sejam referências."),
+                ),
+        )
+}
+
+fn require_workspace_path(args: &ArgMatches) -> Result<&Path, String> {
+    args.get_one::<PathBuf>("workspace")
+        .map(PathBuf::as_path)
+        .ok_or_else(|| "Informe `--workspace <ARQUIVO>` para este comando.".to_owned())
 }
 
 fn build_transport_options(options: &ArgMatches) -> TransportOptions {
@@ -149,10 +178,79 @@ fn run_send(workspace: &Workspace, options: &ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
+fn run_secrets(root_args: &ArgMatches, options: &ArgMatches) -> Result<(), String> {
+    match options.subcommand() {
+        Some(("status", sub)) => {
+            let store = LinuxKeyringStore::new().map_err(|err| err.to_string())?;
+            let status = store.status();
+            if sub.get_flag("json") {
+                let encoded = serde_json::to_string(&status).map_err(|err| err.to_string())?;
+                println!("{encoded}");
+            } else {
+                match status {
+                    VaultStatus::Available { backend } => {
+                        println!("Cofre disponível ({backend}).");
+                    }
+                    VaultStatus::Locked {
+                        message,
+                        action_hint,
+                    } => {
+                        println!("Cofre bloqueado: {message} {action_hint}");
+                    }
+                    VaultStatus::Unavailable {
+                        reason,
+                        action_hint,
+                    } => {
+                        println!("Cofre indisponível: {reason} {action_hint}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some(("plan", sub)) => {
+            let path = require_workspace_path(root_args)?;
+            let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+            let plan =
+                plan_workspace_migration(&bytes, Some(path)).map_err(|err| err.to_string())?;
+            if sub.get_flag("json") {
+                let encoded = serde_json::to_string_pretty(&plan).map_err(|err| err.to_string())?;
+                println!("{encoded}");
+            } else {
+                println!(
+                    "{} credencial(is) para revisar, {} já migrada(s).",
+                    plan.candidates.len(),
+                    plan.already_migrated
+                );
+                for candidate in &plan.candidates {
+                    println!(
+                        "- {} -> {} ({})",
+                        candidate.id, candidate.suggested_ref, candidate.masked_preview
+                    );
+                }
+                println!("{}", plan.backup_guidance.summary);
+            }
+            Ok(())
+        }
+        Some(("sanitize-export", _)) => {
+            let path = require_workspace_path(root_args)?;
+            let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+            let document: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| "O workspace contém JSON inválido.".to_owned())?;
+            let sanitized = sanitize_workspace_for_export(&document);
+            let encoded =
+                serde_json::to_string_pretty(&sanitized.document).map_err(|err| err.to_string())?;
+            println!("{encoded}");
+            Ok(())
+        }
+        _ => unreachable!("subcomando obrigatório"),
+    }
+}
+
 fn run(args: ArgMatches) -> Result<(), String> {
-    let path = args
-        .get_one::<PathBuf>("workspace")
-        .expect("arquivo é obrigatório");
+    if let Some(("secrets", options)) = args.subcommand() {
+        return run_secrets(&args, options);
+    }
+    let path = require_workspace_path(&args)?;
     if args.subcommand_name() == Some("migrate") {
         match migrate_workspace(path).map_err(|err| err.to_string())? {
             Migration::Migrated { backup } => {
