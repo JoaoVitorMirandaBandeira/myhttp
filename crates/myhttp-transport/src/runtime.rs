@@ -1,0 +1,101 @@
+use myhttp_core::PreparedRequest;
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::oneshot;
+
+use crate::client::TransportClient;
+use crate::config::CancelHandle;
+use crate::error::TransportError;
+use crate::response::HttpResponse;
+
+/// Runtime compartilhado para executar envios HTTP fora da thread da interface.
+pub struct HttpRuntime {
+    runtime: Runtime,
+}
+
+/// Alça não bloqueante para acompanhar ou cancelar uma requisição disparada em segundo plano.
+pub struct InFlightRequest {
+    cancel: CancelHandle,
+    receiver: oneshot::Receiver<Result<HttpResponse, TransportError>>,
+    finished: bool,
+}
+
+impl HttpRuntime {
+    pub fn new() -> Result<Self, TransportError> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("myhttp-http")
+            .enable_all()
+            .build()
+            .map_err(|_| {
+                TransportError::protocol("Não foi possível inicializar o runtime de rede.")
+            })?;
+        Ok(Self { runtime })
+    }
+
+    /// Agenda o envio em segundo plano e retorna imediatamente sem bloquear o chamador.
+    pub fn spawn_send(
+        &self,
+        client: TransportClient,
+        request: PreparedRequest,
+        cancel: CancelHandle,
+    ) -> InFlightRequest {
+        let (sender, receiver) = oneshot::channel();
+        let cancel_clone = cancel.clone();
+        self.runtime.spawn(async move {
+            let result = client.send(&request, cancel_clone).await;
+            let _ = sender.send(result);
+        });
+        InFlightRequest {
+            cancel,
+            receiver,
+            finished: false,
+        }
+    }
+
+    /// Executa o envio de forma síncrona até a conclusão (uso em CLI e testes).
+    pub fn send_blocking(
+        &self,
+        client: &TransportClient,
+        request: &PreparedRequest,
+        cancel: CancelHandle,
+    ) -> Result<HttpResponse, TransportError> {
+        self.runtime.block_on(client.send(request, cancel))
+    }
+}
+
+impl InFlightRequest {
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished || !self.receiver.is_empty()
+    }
+
+    pub fn try_recv(&mut self) -> Option<Result<HttpResponse, TransportError>> {
+        if self.finished {
+            return None;
+        }
+        match self.receiver.try_recv() {
+            Ok(result) => {
+                self.finished = true;
+                Some(result)
+            }
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                self.finished = true;
+                Some(Err(TransportError::protocol(
+                    "A tarefa de envio foi encerrada antes de produzir resposta.",
+                )))
+            }
+        }
+    }
+
+    pub fn recv(self) -> Result<HttpResponse, TransportError> {
+        self.receiver.blocking_recv().unwrap_or_else(|_| {
+            Err(TransportError::protocol(
+                "A tarefa de envio foi encerrada antes de produzir resposta.",
+            ))
+        })
+    }
+}

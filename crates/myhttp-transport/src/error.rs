@@ -1,0 +1,198 @@
+use std::error::Error as StdError;
+use std::io;
+
+use serde::Serialize;
+use thiserror::Error;
+
+/// Categoria estruturada de falha no transporte HTTP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    InvalidRequest,
+    Dns,
+    Connect,
+    Tls,
+    Timeout,
+    Cancelled,
+    RedirectLimit,
+    BodyTooLarge,
+    Protocol,
+}
+
+impl ErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::Dns => "dns",
+            Self::Connect => "connect",
+            Self::Tls => "tls",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::RedirectLimit => "redirect_limit",
+            Self::BodyTooLarge => "body_too_large",
+            Self::Protocol => "protocol",
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Erro seguro para UI e CLI, preservando a categoria da falha sem expor credenciais.
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct TransportError {
+    kind: ErrorKind,
+    message: String,
+}
+
+impl TransportError {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::InvalidRequest, message)
+    }
+
+    pub fn dns(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Dns, message)
+    }
+
+    pub fn connect(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Connect, message)
+    }
+
+    pub fn tls(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Tls, message)
+    }
+
+    pub fn timeout() -> Self {
+        Self::new(
+            ErrorKind::Timeout,
+            "Tempo limite da requisição excedido antes de concluir a resposta.",
+        )
+    }
+
+    pub fn cancelled() -> Self {
+        Self::new(ErrorKind::Cancelled, "Requisição cancelada pelo usuário.")
+    }
+
+    pub fn redirect_limit(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::RedirectLimit, message)
+    }
+
+    pub fn body_too_large(max_bytes: usize) -> Self {
+        Self::new(
+            ErrorKind::BodyTooLarge,
+            format!("A resposta ultrapassou o limite configurado de {max_bytes} bytes."),
+        )
+    }
+
+    pub fn protocol(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Protocol, message)
+    }
+}
+
+pub(crate) fn classify_client_error(error: &hyper_util::client::legacy::Error) -> TransportError {
+    if let Some(classified) = classify_error_chain(error) {
+        return classified;
+    }
+    if error.is_connect() {
+        return TransportError::connect("Não foi possível conectar ao servidor de destino.");
+    }
+    TransportError::protocol("Falha de protocolo ao enviar a requisição HTTP.")
+}
+
+pub(crate) fn classify_hyper_error(error: &hyper::Error) -> TransportError {
+    if let Some(classified) = classify_error_chain(error) {
+        return classified;
+    }
+    if error.is_timeout() {
+        return TransportError::timeout();
+    }
+    if error.is_canceled() {
+        return TransportError::cancelled();
+    }
+    TransportError::protocol("Falha de protocolo ao ler a resposta HTTP.")
+}
+
+fn classify_error_chain(root: &(dyn StdError + 'static)) -> Option<TransportError> {
+    let mut current: Option<&(dyn StdError + 'static)> = Some(root);
+    while let Some(err) = current {
+        if let Some(tls) = err.downcast_ref::<rustls::Error>() {
+            return Some(TransportError::tls(format!(
+                "Falha na verificação ou negociação TLS: {tls}"
+            )));
+        }
+        if let Some(io_err) = err.downcast_ref::<io::Error>() {
+            if let Some(inner) = io_err.get_ref()
+                && let Some(classified) = classify_error_chain(inner)
+            {
+                return Some(classified);
+            }
+            if let Some(classified) = classify_io_error(io_err) {
+                return Some(classified);
+            }
+        }
+        if looks_like_dns_error(&err.to_string()) {
+            return Some(TransportError::dns(
+                "Não foi possível resolver o endereço DNS do servidor.",
+            ));
+        }
+        current = err.source();
+    }
+    None
+}
+
+fn classify_io_error(io_err: &io::Error) -> Option<TransportError> {
+    if looks_like_dns_error(&io_err.to_string()) {
+        return Some(TransportError::dns(
+            "Não foi possível resolver o endereço DNS do servidor.",
+        ));
+    }
+    match io_err.kind() {
+        io::ErrorKind::TimedOut => Some(TransportError::timeout()),
+        io::ErrorKind::ConnectionRefused => Some(TransportError::connect(
+            "Conexão recusada pelo servidor de destino.",
+        )),
+        io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::NotConnected => Some(TransportError::connect(
+            "A conexão com o servidor foi encerrada antes de concluir a troca HTTP.",
+        )),
+        io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::AddrNotAvailable => Some(TransportError::connect(
+            "O servidor ou a rede de destino está inacessível.",
+        )),
+        _ => None,
+    }
+}
+
+fn looks_like_dns_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("nodename nor servname")
+        || lower.contains("no address associated with hostname")
+        || lower.contains("no such host")
+}

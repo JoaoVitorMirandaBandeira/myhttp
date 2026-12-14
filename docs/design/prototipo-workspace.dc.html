@@ -1,0 +1,908 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>myhttp — workspace</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#12141c}
+a{color:#b4b2ff}a:hover{color:#d6d5ff}
+button,select,textarea,input{font:inherit;color:inherit}
+button{background:none;border:0;cursor:pointer;padding:0}
+button:hover{filter:brightness(1.25)}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+.cell{background:transparent;border:0;outline:none;width:100%;box-sizing:border-box;padding:8px 12px;border-left:1px solid #252936}
+.cell:focus{background:#1d2030}
+.cell::placeholder,input::placeholder,textarea::placeholder{color:#6e7287}
+.row:hover{background:#1b1e2b}
+select option{background:#171a24;color:#e6e7ee}
+@keyframes spin{to{transform:rotate(360deg)}}
+</style>
+</helmet>
+<div style="overflow-x: auto; background: #12141c">
+<div style="min-width: 1180px; height: 900px; display: flex; flex-direction: column; font-family: Inter, system-ui, sans-serif; font-size: 13px; color: #e6e7ee; background: #12141c">
+
+<!-- Barra superior -->
+<header style="height: 48px; flex: none; display: flex; align-items: center; gap: 16px; padding: 0 16px; background: #0d0f15; border-bottom: 1px solid #252936">
+  <div style="display: flex; align-items: center; gap: 10px; width: 300px">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 10a4 4 0 0 1 4-4h10m0 0-3-3m3 3-3 3" stroke="#9b98f8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M19 14a4 4 0 0 1-4 4H5m0 0 3-3m-3 3 3 3" stroke="#5ee3bb" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span style="font-weight: 600; font-size: 14px">myhttp</span>
+    <span style="color: #6e7287">/</span>
+    <span style="color: #c9cbd8">Meu workspace</span>
+  </div>
+  <label style="flex: 1; display: flex; justify-content: center">
+    <span style="display: flex; align-items: center; gap: 8px; width: 420px; height: 32px; padding: 0 12px; border-radius: 8px; background: #1a1d28; border: 1px solid #262a37; color: #9a9db0">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input aria-label="Filtrar requisições" placeholder="Buscar requisições" value="{{filter}}" onChange="{{onFilter}}" style="flex: 1; background: none; border: 0; outline: none">
+      <span class="mono" style="font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #252936">Ctrl K</span>
+    </span>
+  </label>
+  <div style="width: 300px"></div>
+</header>
+
+<div style="flex: 1; min-height: 0; display: flex">
+
+  <!-- Trilho -->
+  <nav aria-label="Seções" style="width: 72px; flex: none; display: flex; flex-direction: column; align-items: center; gap: 4px; padding-top: 8px; background: #0d0f15; border-right: 1px solid #252936">
+    <button onClick="{{goCollections}}" style="width: 60px; padding: 8px 0; border-radius: 8px; display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 11px; background: {{railCol.bg}}; color: {{railCol.fg}}">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Coleções</button>
+    <button onClick="{{goEnvs}}" style="width: 60px; padding: 8px 0; border-radius: 8px; display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 11px; background: {{railEnv.bg}}; color: {{railEnv.fg}}">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>Ambientes</button>
+    <button onClick="{{goHistory}}" style="width: 60px; padding: 8px 0; border-radius: 8px; display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 11px; background: {{railHist.bg}}; color: {{railHist.fg}}">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Histórico</button>
+  </nav>
+
+  <!-- Barra lateral -->
+  <aside style="width: 272px; flex: none; display: flex; flex-direction: column; background: #161923; border-right: 1px solid #252936">
+    <div style="height: 44px; flex: none; display: flex; align-items: center; justify-content: space-between; padding: 0 8px 0 16px">
+      <span style="font-weight: 600">{{sideTitle}}</span>
+      <sc-if value="{{sideAdd}}" hint-placeholder-val="{{ true }}">
+        <button aria-label="{{sideAddLabel}}" title="{{sideAddLabel}}" onClick="{{sideAdd}}" style="width: 28px; height: 28px; border-radius: 6px; display: grid; place-items: center; color: #9a9db0"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+      </sc-if>
+    </div>
+    <div style="flex: 1; overflow: auto; padding: 0 6px 12px; display: flex; flex-direction: column; gap: 1px; line-height: 18px">
+
+      <sc-if value="{{secCollections}}" hint-placeholder-val="{{ true }}">
+        <button onClick="{{toggleColl}}" style="display: flex; align-items: center; gap: 6px; padding: 6px 8px; font-weight: 500; text-align: left">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#9a9db0" stroke-width="2.5" aria-hidden="true" style="transform: {{collRot}}"><path d="m6 9 6 6 6-6"/></svg>Demo API</button>
+        <sc-if value="{{collOpen}}" hint-placeholder-val="{{ true }}">
+          <sc-for list="{{tree}}" as="f" hint-placeholder-count="2">
+            <button onClick="{{f.toggle}}" style="display: flex; align-items: center; gap: 6px; padding: 6px 8px 6px 26px; color: #c9cbd8; text-align: left">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#9a9db0" stroke-width="2.5" aria-hidden="true" style="transform: {{f.rot}}"><path d="m6 9 6 6 6-6"/></svg>{{f.name}}</button>
+            <sc-if value="{{f.open}}" hint-placeholder-val="{{ true }}">
+              <sc-for list="{{f.items}}" as="it" hint-placeholder-count="2">
+                <button onClick="{{it.open}}" style="display: flex; align-items: center; gap: 10px; padding: 6px 8px 6px 44px; border-radius: 6px; text-align: left; background: {{it.bg}}; color: {{it.fg}}">
+                  <span class="mono" style="width: 34px; flex: none; font-size: 10px; font-weight: 600; color: {{it.mColor}}">{{it.mLabel}}</span>{{it.name}}</button>
+              </sc-for>
+            </sc-if>
+          </sc-for>
+        </sc-if>
+        <sc-if value="{{treeEmpty}}" hint-placeholder-val="{{ false }}">
+          <p style="margin: 8px 10px; color: #9a9db0">Nenhuma requisição encontrada.</p>
+        </sc-if>
+      </sc-if>
+
+      <sc-if value="{{secEnvs}}" hint-placeholder-val="{{ false }}">
+        <sc-for list="{{envList}}" as="e" hint-placeholder-count="2">
+          <button onClick="{{e.open}}" style="display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 6px; text-align: left; background: {{e.bg}}">
+            <span style="width: 8px; height: 8px; border-radius: 50%; flex: none; background: {{e.dot}}"></span>
+            <span style="flex: 1">{{e.name}}</span>
+            <span style="font-size: 11px; color: #9a9db0">{{e.meta}}</span>
+          </button>
+        </sc-for>
+        <p style="margin: 12px 10px 0; color: #9a9db0; font-size: 12px; line-height: 18px">{{envHelp}}</p>
+      </sc-if>
+
+      <sc-if value="{{secHistory}}" hint-placeholder-val="{{ false }}">
+        <sc-if value="{{histEmpty}}" hint-placeholder-val="{{ true }}">
+          <p style="margin: 8px 10px; color: #9a9db0">Nenhum envio ainda. Clique em Enviar em uma requisição.</p>
+        </sc-if>
+        <sc-for list="{{history}}" as="h" hint-placeholder-count="2">
+          <button onClick="{{h.open}}" style="display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: 6px; text-align: left">
+            <span style="display: flex; gap: 8px; align-items: center; width: 100%">
+              <span class="mono" style="font-size: 10px; font-weight: 600; color: {{h.mColor}}">{{h.mLabel}}</span>
+              <span style="flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{h.name}}</span>
+              <span class="mono" style="font-size: 11px; color: {{h.sColor}}">{{h.status}}</span>
+            </span>
+            <span class="mono" style="font-size: 11px; color: #9a9db0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: 100%">{{h.at}} · {{h.env}}</span>
+          </button>
+        </sc-for>
+      </sc-if>
+    </div>
+  </aside>
+
+  <!-- Área principal -->
+  <main style="flex: 1; min-width: 0; display: flex; flex-direction: column">
+
+    <!-- Abas + ambiente -->
+    <div style="height: 40px; flex: none; display: flex; align-items: stretch; background: #0f1118; border-bottom: 1px solid #252936">
+      <div role="tablist" aria-label="Abas abertas" style="display: flex; overflow-x: auto; min-width: 0">
+        <sc-for list="{{tabs}}" as="t" hint-placeholder-count="2">
+          <div style="display: flex; align-items: center; gap: 8px; padding: 0 6px 0 12px; min-width: 150px; max-width: 220px; flex: none; border-right: 1px solid #252936; border-top: 2px solid {{t.bt}}; background: {{t.bg}}; color: {{t.fg}}">
+            <button role="tab" aria-selected="{{t.on}}" onClick="{{t.select}}" style="flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 100%; text-align: left">
+              <span class="mono" style="font-size: 10px; font-weight: 600; color: {{t.mColor}}">{{t.mLabel}}</span>
+              <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{t.label}}</span>
+            </button>
+            <sc-if value="{{t.dirty}}" hint-placeholder-val="{{ false }}">
+              <span title="Alterações não salvas" style="width: 6px; height: 6px; border-radius: 50%; flex: none; background: #9b98f8"></span>
+            </sc-if>
+            <button aria-label="Fechar aba" onClick="{{t.close}}" style="width: 22px; height: 22px; border-radius: 4px; color: #9a9db0; flex: none">×</button>
+          </div>
+        </sc-for>
+      </div>
+      <button aria-label="Nova requisição" title="Nova requisição" onClick="{{newDraft}}" style="width: 40px; flex: none; color: #9a9db0; font-size: 18px">+</button>
+
+      <div style="margin-left: auto; flex: none; position: relative; display: flex; align-items: center; gap: 4px; padding: 0 12px; border-left: 1px solid #252936">
+        <button aria-haspopup="true" onClick="{{toggleEnvMenu}}" style="display: flex; align-items: center; gap: 8px; height: 28px; min-width: 150px; padding: 0 10px; border-radius: 6px; background: #1a1d28; border: 1px solid #262a37">
+          <span style="width: 8px; height: 8px; border-radius: 50%; background: {{envDot}}"></span>
+          <span style="flex: 1; text-align: left">{{envLabel}}</span>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#9a9db0" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <button aria-label="Ver variáveis do ambiente" title="Ver variáveis do ambiente" onClick="{{togglePeek}}" style="width: 28px; height: 28px; border-radius: 6px; display: grid; place-items: center; color: {{peekColor}}">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+
+        <sc-if value="{{envMenuOpen}}" hint-placeholder-val="{{ false }}">
+          <div role="menu" style="position: absolute; top: 38px; right: 48px; z-index: 20; width: 220px; padding: 6px; border-radius: 8px; background: #1d2030; border: 1px solid #343949; box-shadow: 0 12px 32px rgba(0,0,0,.45)">
+            <button role="menuitem" onClick="{{pickNoEnv}}" style="width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 6px; text-align: left; color: #9a9db0">
+              <span style="width: 14px; color: #9b98f8">{{noEnvCheck}}</span>Sem ambiente</button>
+            <sc-for list="{{envOptions}}" as="o" hint-placeholder-count="2">
+              <button role="menuitem" onClick="{{o.pick}}" style="width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 6px; text-align: left">
+                <span style="width: 14px; color: #9b98f8">{{o.check}}</span>{{o.name}}</button>
+            </sc-for>
+            <div style="height: 1px; background: #343949; margin: 6px 0"></div>
+            <button role="menuitem" onClick="{{manageEnvs}}" style="width: 100%; padding: 8px; border-radius: 6px; text-align: left; color: #b4b2ff">Gerenciar ambientes</button>
+          </div>
+        </sc-if>
+
+        <sc-if value="{{peekOpen}}" hint-placeholder-val="{{ false }}">
+          <div style="position: absolute; top: 38px; right: 12px; z-index: 20; width: 340px; border-radius: 8px; background: #1d2030; border: 1px solid #343949; box-shadow: 0 12px 32px rgba(0,0,0,.45); overflow: hidden">
+            <div style="display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid #343949">
+              <span style="font-weight: 600">{{peekTitle}}</span>
+              <sc-if value="{{peekEdit}}" hint-placeholder-val="{{ true }}"><button onClick="{{peekEdit}}" style="color: #b4b2ff">Editar</button></sc-if>
+            </div>
+            <sc-if value="{{peekEmpty}}" hint-placeholder-val="{{ false }}">
+              <p style="margin: 0; padding: 12px; color: #9a9db0">{{peekEmptyText}}</p>
+            </sc-if>
+            <sc-for list="{{peekVars}}" as="v" hint-placeholder-count="2">
+              <div style="display: grid; grid-template-columns: 120px 1fr; gap: 8px; padding: 8px 12px; border-top: 1px solid #252936">
+                <span class="mono" style="color: #b4b2ff; overflow: hidden; text-overflow: ellipsis">{{v.key}}</span>
+                <span class="mono" style="color: #c9cbd8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{v.shown}}</span>
+              </div>
+            </sc-for>
+          </div>
+        </sc-if>
+      </div>
+    </div>
+
+    <!-- Nenhuma aba -->
+    <sc-if value="{{noneOpen}}" hint-placeholder-val="{{ false }}">
+      <div style="flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: #9a9db0">
+        <p style="margin: 0; font-size: 15px; color: #e6e7ee">Nenhuma requisição aberta</p>
+        <p style="margin: 0">Escolha uma requisição na barra lateral ou crie uma nova.</p>
+        <button onClick="{{newDraft}}" style="margin-top: 4px; height: 36px; padding: 0 18px; border-radius: 8px; background: #9b98f8; color: #12141c; font-weight: 600">Nova requisição</button>
+      </div>
+    </sc-if>
+
+    <!-- Editor de ambiente -->
+    <sc-if value="{{envOpen}}" hint-placeholder-val="{{ false }}">
+      <div style="flex: 1; overflow: auto; padding: 20px 24px; display: flex; flex-direction: column; gap: 16px">
+        <div style="display: flex; align-items: center; gap: 12px">
+          <input aria-label="Nome do ambiente" value="{{env.name}}" onChange="{{onEnvName}}" style="font-size: 18px; font-weight: 600; background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 4px 8px; margin-left: -8px; outline: none; width: 320px">
+          <sc-if value="{{envIsActive}}" hint-placeholder-val="{{ true }}">
+            <span style="padding: 3px 10px; border-radius: 999px; background: #163a33; color: #5ee3bb; font-size: 12px; font-weight: 500">Ambiente ativo</span>
+          </sc-if>
+          <sc-if value="{{makeActive}}" hint-placeholder-val="{{ false }}">
+            <button onClick="{{makeActive}}" style="height: 30px; padding: 0 14px; border-radius: 6px; border: 1px solid #343949">Usar este ambiente</button>
+          </sc-if>
+        </div>
+        <p style="margin: 0; color: #9a9db0; max-width: 720px; line-height: 20px">{{envUsage}}</p>
+        <div style="border: 1px solid #252936; border-radius: 8px; overflow: hidden">
+          <div style="display: grid; grid-template-columns: 40px 1fr 1.4fr 90px 40px; background: #161923; color: #9a9db0; font-size: 12px">
+            <span></span><span style="padding: 8px 12px; border-left: 1px solid #252936">Variável</span><span style="padding: 8px 12px; border-left: 1px solid #252936">Valor</span><span style="padding: 8px 12px; border-left: 1px solid #252936">Secreto</span><span style="border-left: 1px solid #252936"></span>
+          </div>
+          <sc-for list="{{envVars}}" as="v" hint-placeholder-count="2">
+            <div class="row" style="display: grid; grid-template-columns: 40px 1fr 1.4fr 90px 40px; border-top: 1px solid #252936">
+              <span style="display: grid; place-items: center"><input type="checkbox" aria-label="Ativar variável" checked="{{v.on}}" onChange="{{v.onToggle}}" style="accent-color: #9b98f8"></span>
+              <input class="cell mono" aria-label="Variável" placeholder="nome" value="{{v.key}}" onChange="{{v.onKey}}">
+              <input class="cell mono" aria-label="Valor" placeholder="valor" type="{{v.inputType}}" value="{{v.value}}" onChange="{{v.onValue}}">
+              <span style="display: grid; place-items: center; border-left: 1px solid #252936"><input type="checkbox" aria-label="Valor secreto" checked="{{v.secret}}" onChange="{{v.onSecret}}" style="accent-color: #9b98f8"></span>
+              <button aria-label="Remover variável" onClick="{{v.remove}}" style="border-left: 1px solid #252936; color: #9a9db0">×</button>
+            </div>
+          </sc-for>
+        </div>
+        <button onClick="{{addVar}}" style="align-self: flex-start; color: #b4b2ff">+ Adicionar variável</button>
+      </div>
+    </sc-if>
+
+    <!-- Requisição -->
+    <sc-if value="{{reqOpen}}" hint-placeholder-val="{{ true }}">
+      <div style="height: 48px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 20px">
+        <span style="color: #9a9db0">{{crumb}}</span><span style="color: #6e7287">/</span>
+        <input aria-label="Nome da requisição" value="{{req.name}}" onChange="{{onName}}" style="font-weight: 600; font-size: 14px; background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 4px 6px; outline: none; width: 280px">
+        <button onClick="{{onSave}}" style="margin-left: auto; height: 30px; padding: 0 14px; border-radius: 6px; border: 1px solid #343949; display: flex; align-items: center; gap: 6px; color: {{saveColor}}">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 3h11l3 3v15H5z"/><path d="M8 3v5h7"/></svg>{{saveLabel}}</button>
+      </div>
+
+      <div style="flex: none; display: flex; gap: 8px; padding: 0 20px 12px">
+        <div style="flex: 1; display: flex; height: 40px; border-radius: 8px; border: 1px solid #343949; background: #171a24; overflow: hidden">
+          <select aria-label="Método" class="mono" value="{{req.method}}" onChange="{{onMethod}}" style="width: 104px; padding: 0 10px; font-weight: 600; background: #171a24; border: 0; border-right: 1px solid #343949; outline: none; color: {{methodColor}}">
+            <option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option>
+          </select>
+          <div title="{{resolvedUrl}}" style="flex: 1; position: relative; min-width: 0">
+            <div class="mono" aria-hidden="true" style="position: absolute; inset: 0; padding: 0 12px; display: flex; align-items: center; white-space: pre; overflow: hidden; font-size: 13px; pointer-events: none">
+              <sc-for list="{{urlSegs}}" as="s" hint-placeholder-count="2"><span style="color: {{s.color}}; background: {{s.bg}}; border-radius: 3px">{{s.text}}</span></sc-for>
+            </div>
+            <input class="mono" aria-label="URL" placeholder="Digite a URL" value="{{req.url}}" onChange="{{onUrl}}" spellcheck="false" style="position: absolute; inset: 0; width: 100%; box-sizing: border-box; padding: 0 12px; font-size: 13px; background: transparent; border: 0; outline: none; color: transparent; caret-color: #e6e7ee">
+          </div>
+        </div>
+        <button onClick="{{onSend}}" style="height: 40px; min-width: 112px; padding: 0 20px; border-radius: 8px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 8px; background: {{sendBg}}; color: {{sendFg}}">{{sendLabel}}</button>
+      </div>
+      <sc-if value="{{missingVars}}" hint-placeholder-val="{{ false }}">
+        <p style="margin: -4px 20px 10px; color: #ff9b9b; font-size: 12px">{{missingVars}}</p>
+      </sc-if>
+
+      <div style="flex: 1; min-height: 0; display: flex; flex-direction: {{splitDir}}">
+
+        <!-- Painel da requisição -->
+        <div style="display: flex; flex-direction: column; min-width: 0; min-height: 0; {{reqPane}}">
+          <div role="tablist" style="flex: none; display: flex; gap: 20px; padding: 0 20px; border-bottom: 1px solid #252936; border-top: 1px solid #252936">
+            <sc-for list="{{reqTabs}}" as="rt" hint-placeholder-count="4">
+              <button role="tab" aria-selected="{{rt.on}}" onClick="{{rt.select}}" style="padding: 10px 0; border-bottom: 2px solid {{rt.line}}; color: {{rt.fg}}">{{rt.label}} <span style="color: #6e7287">{{rt.count}}</span></button>
+            </sc-for>
+          </div>
+          <div style="flex: 1; overflow: auto; padding: 12px 20px 16px">
+
+            <sc-if value="{{tPairs}}" hint-placeholder-val="{{ true }}">
+              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px">
+                <span style="color: #9a9db0">{{pairsTitle}}</span>
+                <span style="color: #6e7287; font-size: 12px">{{pairsHint}}</span>
+              </div>
+              <div style="border: 1px solid #252936; border-radius: 8px; overflow: hidden">
+                <div style="display: grid; grid-template-columns: 40px 1fr 1fr 1.2fr 40px; background: #161923; color: #9a9db0; font-size: 12px">
+                  <span></span><span style="padding: 8px 12px; border-left: 1px solid #252936">Chave</span><span style="padding: 8px 12px; border-left: 1px solid #252936">Valor</span><span style="padding: 8px 12px; border-left: 1px solid #252936">Descrição</span><span style="border-left: 1px solid #252936"></span>
+                </div>
+                <sc-for list="{{pairs}}" as="p" hint-placeholder-count="2">
+                  <div class="row" style="display: grid; grid-template-columns: 40px 1fr 1fr 1.2fr 40px; border-top: 1px solid #252936; opacity: {{p.opacity}}">
+                    <span style="display: grid; place-items: center"><input type="checkbox" aria-label="Ativar" checked="{{p.on}}" onChange="{{p.onToggle}}" style="accent-color: #9b98f8"></span>
+                    <input class="cell mono" aria-label="Chave" placeholder="chave" value="{{p.key}}" onChange="{{p.onKey}}">
+                    <input class="cell mono" aria-label="Valor" placeholder="valor" value="{{p.value}}" onChange="{{p.onValue}}">
+                    <input class="cell" aria-label="Descrição" placeholder="descrição" value="{{p.desc}}" onChange="{{p.onDesc}}">
+                    <button aria-label="Remover" onClick="{{p.remove}}" style="border-left: 1px solid #252936; color: #9a9db0">×</button>
+                  </div>
+                </sc-for>
+              </div>
+              <button onClick="{{addPair}}" style="margin-top: 10px; color: #b4b2ff">{{addPairLabel}}</button>
+            </sc-if>
+
+            <sc-if value="{{tAuth}}" hint-placeholder-val="{{ false }}">
+              <div style="display: grid; grid-template-columns: 200px 1fr; gap: 24px; max-width: 760px">
+                <label style="display: flex; flex-direction: column; gap: 6px; color: #9a9db0">Tipo
+                  <select value="{{req.auth.type}}" onChange="{{onAuthType}}" style="height: 34px; padding: 0 8px; border-radius: 6px; background: #1d2030; border: 1px solid #343949; color: #e6e7ee">
+                    <option value="none">Sem autenticação</option>
+                    <option value="bearer">Bearer token</option>
+                  </select>
+                </label>
+                <sc-if value="{{authBearer}}" hint-placeholder-val="{{ true }}">
+                  <label style="display: flex; flex-direction: column; gap: 6px; color: #9a9db0">Token
+                    <input class="mono" value="{{req.auth.token}}" onChange="{{onAuthToken}}" style="height: 34px; padding: 0 10px; border-radius: 6px; background: #1d2030; border: 1px solid #343949; outline: none; color: #e6e7ee">
+                    <span style="font-size: 12px; color: {{authPreviewColor}}">{{authPreview}}</span>
+                  </label>
+                </sc-if>
+                <sc-if value="{{authNone}}" hint-placeholder-val="{{ false }}">
+                  <p style="margin: 22px 0 0; color: #9a9db0">Esta requisição será enviada sem cabeçalho Authorization.</p>
+                </sc-if>
+              </div>
+            </sc-if>
+
+            <sc-if value="{{tBody}}" hint-placeholder-val="{{ false }}">
+              <div role="radiogroup" aria-label="Tipo de corpo" style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; margin-bottom: 12px">
+                <sc-for list="{{bodyTypes}}" as="b" hint-placeholder-count="6">
+                  <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; color: {{b.fg}}">
+                    <input type="radio" name="bodyType" checked="{{b.on}}" onChange="{{b.pick}}" style="accent-color: #9b98f8; margin: 0">{{b.label}}</label>
+                </sc-for>
+                <sc-if value="{{bodyRaw}}" hint-placeholder-val="{{ false }}">
+                  <select aria-label="Formato do raw" value="{{req.rawLang}}" onChange="{{onRawLang}}" style="height: 26px; padding: 0 6px; border-radius: 6px; background: #1d2030; border: 1px solid #343949; color: #b4b2ff">
+                    <option value="json">JSON</option><option value="text">Texto</option><option value="xml">XML</option><option value="html">HTML</option><option value="javascript">JavaScript</option>
+                  </select>
+                </sc-if>
+                <sc-if value="{{contentType}}" hint-placeholder-val="{{ false }}">
+                  <span class="mono" title="Cabeçalho enviado automaticamente" style="margin-left: auto; font-size: 11px; color: #9a9db0">Content-Type: {{contentType}}</span>
+                </sc-if>
+              </div>
+
+              <sc-if value="{{bodyNone}}" hint-placeholder-val="{{ false }}">
+                <p style="margin: 8px 0; color: #9a9db0">Esta requisição não envia corpo.</p>
+              </sc-if>
+
+              <sc-if value="{{bodyRaw}}" hint-placeholder-val="{{ true }}">
+                <textarea class="mono" aria-label="Corpo raw" placeholder="{{rawPlaceholder}}" value="{{req.body}}" onChange="{{onBody}}" spellcheck="false" style="width: 100%; box-sizing: border-box; min-height: 150px; padding: 10px 12px; border-radius: 8px; background: #171a24; border: 1px solid #343949; outline: none; resize: vertical; font-size: 12.5px; line-height: 20px; color: #e6e7ee"></textarea>
+                <sc-if value="{{bodyError}}" hint-placeholder-val="{{ false }}"><p style="margin: 6px 0 0; color: #ff9b9b; font-size: 12px">{{bodyError}}</p></sc-if>
+              </sc-if>
+
+              <sc-if value="{{bodyKv}}" hint-placeholder-val="{{ false }}">
+                <div style="border: 1px solid #252936; border-radius: 8px; overflow: hidden">
+                  <div style="display: grid; grid-template-columns: {{kvCols}}; background: #161923; color: #9a9db0; font-size: 12px">
+                    <span></span><span style="padding: 8px 12px; border-left: 1px solid #252936">Chave</span>
+                    <sc-if value="{{kvShowKind}}" hint-placeholder-val="{{ true }}"><span style="padding: 8px 12px; border-left: 1px solid #252936">Tipo</span></sc-if>
+                    <span style="padding: 8px 12px; border-left: 1px solid #252936">Valor</span><span style="padding: 8px 12px; border-left: 1px solid #252936">Descrição</span><span style="border-left: 1px solid #252936"></span>
+                  </div>
+                  <sc-for list="{{kvRows}}" as="k" hint-placeholder-count="2">
+                    <div class="row" style="display: grid; grid-template-columns: {{kvCols}}; border-top: 1px solid #252936; opacity: {{k.opacity}}">
+                      <span style="display: grid; place-items: center"><input type="checkbox" aria-label="Ativar" checked="{{k.on}}" onChange="{{k.onToggle}}" style="accent-color: #9b98f8"></span>
+                      <input class="cell mono" aria-label="Chave" placeholder="chave" value="{{k.key}}" onChange="{{k.onKey}}">
+                      <sc-if value="{{kvShowKind}}" hint-placeholder-val="{{ true }}">
+                        <select aria-label="Tipo do campo" value="{{k.kind}}" onChange="{{k.onKind}}" class="cell" style="background: transparent; color: #c9cbd8">
+                          <option value="text">Texto</option><option value="file">Arquivo</option>
+                        </select>
+                      </sc-if>
+                      <sc-if value="{{k.isFile}}" hint-placeholder-val="{{ false }}">
+                        <label style="display: flex; align-items: center; gap: 8px; padding: 0 12px; border-left: 1px solid #252936; cursor: pointer; color: {{k.fileColor}}">
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.5 12.5 21a5 5 0 0 1-7-7L14 5.5a3.3 3.3 0 0 1 4.7 4.7L10.2 18.7a1.7 1.7 0 0 1-2.4-2.4L15.5 8.6"/></svg>
+                          <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{k.fileLabel}}</span>
+                          <input type="file" onChange="{{k.onFile}}" style="display: none">
+                        </label>
+                      </sc-if>
+                      <sc-if value="{{k.isText}}" hint-placeholder-val="{{ true }}">
+                        <input class="cell mono" aria-label="Valor" placeholder="valor" value="{{k.value}}" onChange="{{k.onValue}}">
+                      </sc-if>
+                      <input class="cell" aria-label="Descrição" placeholder="descrição" value="{{k.desc}}" onChange="{{k.onDesc}}">
+                      <button aria-label="Remover" onClick="{{k.remove}}" style="border-left: 1px solid #252936; color: #9a9db0">×</button>
+                    </div>
+                  </sc-for>
+                </div>
+                <button onClick="{{addKv}}" style="margin-top: 10px; color: #b4b2ff">+ Adicionar campo</button>
+              </sc-if>
+
+              <sc-if value="{{bodyBinary}}" hint-placeholder-val="{{ false }}">
+                <label style="display: flex; align-items: center; gap: 14px; padding: 18px; border-radius: 8px; border: 1px dashed #343949; cursor: pointer; max-width: 560px">
+                  <span style="width: 40px; height: 40px; border-radius: 8px; background: #1d2030; display: grid; place-items: center; color: #b4b2ff; flex: none">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>
+                  </span>
+                  <span style="display: flex; flex-direction: column; gap: 2px; min-width: 0">
+                    <span style="font-weight: 500">{{binaryTitle}}</span>
+                    <span style="color: #9a9db0; font-size: 12px">{{binaryMeta}}</span>
+                  </span>
+                  <input type="file" onChange="{{onBinary}}" style="display: none">
+                </label>
+              </sc-if>
+
+              <sc-if value="{{bodyGql}}" hint-placeholder-val="{{ false }}">
+                <div style="display: grid; grid-template-columns: 1.4fr 1fr; gap: 12px">
+                  <label style="display: flex; flex-direction: column; gap: 6px; color: #9a9db0">Query
+                    <textarea class="mono" value="{{req.gqlQuery}}" onChange="{{onGqlQuery}}" spellcheck="false" style="min-height: 150px; padding: 10px 12px; border-radius: 8px; background: #171a24; border: 1px solid #343949; outline: none; resize: vertical; font-size: 12.5px; line-height: 20px; color: #e6e7ee"></textarea>
+                  </label>
+                  <label style="display: flex; flex-direction: column; gap: 6px; color: #9a9db0">Variáveis GraphQL (JSON)
+                    <textarea class="mono" value="{{req.gqlVars}}" onChange="{{onGqlVars}}" spellcheck="false" style="min-height: 150px; padding: 10px 12px; border-radius: 8px; background: #171a24; border: 1px solid #343949; outline: none; resize: vertical; font-size: 12.5px; line-height: 20px; color: #e6e7ee"></textarea>
+                  </label>
+                </div>
+                <sc-if value="{{bodyError}}" hint-placeholder-val="{{ false }}"><p style="margin: 6px 0 0; color: #ff9b9b; font-size: 12px">{{bodyError}}</p></sc-if>
+              </sc-if>
+            </sc-if>
+          </div>
+        </div>
+
+        <!-- Resposta -->
+        <section aria-label="Resposta" style="flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; {{resBorder}}">
+          <div style="flex: none; height: 41px; display: flex; align-items: center; gap: 20px; padding: 0 20px; border-bottom: 1px solid #252936; border-top: 1px solid #252936">
+            <span style="font-weight: 600">Resposta</span>
+            <sc-if value="{{resHttp}}" hint-placeholder-val="{{ false }}">
+              <button onClick="{{resShowBody}}" style="padding: 10px 0; border-bottom: 2px solid {{resBodyLine}}; color: {{resBodyFg}}">Corpo</button>
+              <button onClick="{{resShowHeaders}}" style="padding: 10px 0; border-bottom: 2px solid {{resHeadLine}}; color: {{resHeadFg}}">Cabeçalhos <span style="color: #6e7287">{{resHeadCount}}</span></button>
+              <span style="margin-left: auto; display: flex; align-items: center; gap: 14px; font-size: 12px; color: #9a9db0">
+                <span style="padding: 3px 8px; border-radius: 4px; font-weight: 600; background: {{statusBg}}; color: {{statusFg}}">{{statusText}}</span>
+                <span>{{res.ms}} ms</span><span>{{res.size}}</span>
+              </span>
+            </sc-if>
+          </div>
+
+          <sc-if value="{{show401}}" hint-placeholder-val="{{ false }}">
+            <div style="flex: none; margin: 12px 20px 0; padding: 10px 12px; border-radius: 8px; background: #2a1b22; border: 1px solid #5a2a38; display: flex; align-items: center; gap: 12px">
+              <span style="flex: 1; line-height: 18px">{{banner401}}</span>
+              <button onClick="{{openActiveEnv}}" style="height: 28px; padding: 0 12px; border-radius: 6px; border: 1px solid #5a2a38; color: #ffc2cc">Abrir ambiente</button>
+              <button onClick="{{goAuth}}" style="height: 28px; padding: 0 12px; border-radius: 6px; border: 1px solid #5a2a38; color: #ffc2cc">Ver autorização</button>
+            </div>
+          </sc-if>
+
+          <sc-if value="{{resNone}}" hint-placeholder-val="{{ true }}">
+            <div style="flex: 1; display: grid; place-items: center; color: #9a9db0">Clique em Enviar para ver a resposta.</div>
+          </sc-if>
+          <sc-if value="{{resSending}}" hint-placeholder-val="{{ false }}">
+            <div style="flex: 1; display: flex; align-items: center; justify-content: center; gap: 10px; color: #9a9db0">
+              <span style="width: 16px; height: 16px; border-radius: 50%; border: 2px solid #343949; border-top-color: #9b98f8; animation: spin .8s linear infinite"></span>Enviando requisição…</div>
+          </sc-if>
+          <sc-if value="{{resMessage}}" hint-placeholder-val="{{ false }}">
+            <div style="flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px">
+              <span style="font-weight: 600; color: {{resMessageColor}}">{{resMessageTitle}}</span>
+              <span style="color: #9a9db0">{{resMessage}}</span>
+            </div>
+          </sc-if>
+
+          <sc-if value="{{resBodyTab}}" hint-placeholder-val="{{ false }}">
+            <div style="flex: none; display: flex; align-items: center; gap: 8px; padding: 8px 20px">
+              <span style="display: flex; padding: 2px; border-radius: 6px; background: #1a1d28">
+                <button onClick="{{viewPretty}}" style="padding: 4px 10px; border-radius: 4px; font-size: 12px; background: {{prettyBg}}; color: {{prettyFg}}">Formatado</button>
+                <button onClick="{{viewRaw}}" style="padding: 4px 10px; border-radius: 4px; font-size: 12px; background: {{rawBg}}; color: {{rawFg}}">Original</button>
+              </span>
+              <span class="mono" style="font-size: 11px; color: #9a9db0; padding: 4px 8px">{{res.type}}</span>
+            </div>
+            <sc-if value="{{resEmptyBody}}" hint-placeholder-val="{{ false }}">
+              <p style="margin: 8px 20px; color: #9a9db0">Resposta sem corpo.</p>
+            </sc-if>
+            <div class="mono" style="flex: 1; overflow: auto; padding: 0 20px 16px; font-size: 12.5px; line-height: 20px">
+              <sc-for list="{{lines}}" as="ln" hint-placeholder-count="6">
+                <div style="display: flex; white-space: pre-wrap; word-break: break-all"><span style="width: 32px; flex: none; color: #6e7287; user-select: none">{{ln.n}}</span><span><sc-for list="{{ln.toks}}" as="tk" hint-placeholder-count="2"><span style="color: {{tk.c}}">{{tk.t}}</span></sc-for></span></div>
+              </sc-for>
+            </div>
+          </sc-if>
+
+          <sc-if value="{{resHeadersTab}}" hint-placeholder-val="{{ false }}">
+            <div style="flex: 1; overflow: auto; padding: 12px 20px">
+              <sc-for list="{{resHeaders}}" as="rh" hint-placeholder-count="4">
+                <div class="mono" style="display: grid; grid-template-columns: 220px 1fr; gap: 12px; padding: 7px 0; border-bottom: 1px solid #1f2230; font-size: 12.5px">
+                  <span style="color: #b4b2ff">{{rh.k}}</span><span style="color: #c9cbd8; word-break: break-all">{{rh.v}}</span>
+                </div>
+              </sc-for>
+            </div>
+          </sc-if>
+        </section>
+      </div>
+    </sc-if>
+  </main>
+</div>
+
+<!-- Rodapé -->
+<footer style="height: 28px; flex: none; display: flex; align-items: center; gap: 16px; padding: 0 12px; font-size: 12px; color: #9a9db0; background: #0d0f15; border-top: 1px solid #252936">
+  <span style="display: flex; align-items: center; gap: 6px"><span style="width: 6px; height: 6px; border-radius: 50%; background: {{footDot}}"></span>{{footText}}</span>
+  <span style="margin-left: auto"></span>
+  <button onClick="{{toggleLayout}}" style="display: flex; align-items: center; gap: 6px; color: #c9cbd8">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="{{layoutIcon}}"/></svg>{{layoutLabel}}</button>
+</footer>
+
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+const MC = { GET: '#5ee3bb', POST: '#f5b65c', PUT: '#8fb8ff', PATCH: '#d0a8ff', DELETE: '#ff9b9b' };
+const mLabel = (m) => (m === 'DELETE' ? 'DEL' : m);
+const VAR_RE = /\{\{\s*([\w.-]+)\s*\}\}/g;
+const ob = (k) => '{' + '{' + k + '}' + '}';
+
+function parseQuery(url) {
+  const i = url.indexOf('?');
+  if (i < 0) return [];
+  return url.slice(i + 1).split('&').filter((s) => s.length).map((s) => {
+    const j = s.indexOf('=');
+    return j < 0 ? { key: s, value: '' } : { key: s.slice(0, j), value: s.slice(j + 1) };
+  });
+}
+function withQuery(url, params) {
+  const base = url.split('?')[0];
+  const q = params.filter((p) => p.on && p.key).map((p) => (p.value === '' ? p.key : p.key + '=' + p.value)).join('&');
+  return q ? base + '?' + q : base;
+}
+function tokens(line) {
+  const out = [];
+  const re = /("(?:[^"\\]|\\.)*")(\s*:)?|(-?\d+(?:\.\d+)?)|\b(true|false|null)\b/g;
+  let last = 0, m;
+  while ((m = re.exec(line))) {
+    if (m.index > last) out.push({ t: line.slice(last, m.index), c: '#e6e7ee' });
+    if (m[1] && m[2]) { out.push({ t: m[1], c: '#b4b2ff' }); out.push({ t: m[2], c: '#e6e7ee' }); }
+    else if (m[1]) out.push({ t: m[1], c: '#5ee3bb' });
+    else if (m[3]) out.push({ t: m[3], c: '#f5b65c' });
+    else out.push({ t: m[4], c: '#ff9b9b' });
+    last = re.lastIndex;
+  }
+  if (last < line.length) out.push({ t: line.slice(last), c: '#e6e7ee' });
+  return out.length ? out : [{ t: ' ', c: '#e6e7ee' }];
+}
+const P = (key, value, desc, on) => ({ on: on !== false, key, value, desc: desc || '' });
+
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    const B = ob('baseUrl');
+    const req = (id, name, folder, method, url, extra) => Object.assign({
+      id, name, folder, method, url, params: parseQuery(url).map((q) => P(q.key, q.value)),
+      headers: [P('Accept', 'application/json')], auth: { type: 'bearer', token: ob('token') },
+      bodyType: 'none', body: '', rawLang: 'json', form: [], urlenc: [], binary: null,
+      gqlQuery: 'query {\n  conta(id: 42) {\n    titular\n  }\n}', gqlVars: '{}',
+      res: null, dirty: false, tab: 'params'
+    }, extra || {});
+    const reqs = {
+      r1: req('r1', 'Consultar conta', 'Contas', 'GET', B + '/contas/42?expand=limites'),
+      r2: req('r2', 'Criar conta', 'Contas', 'POST', B + '/contas', { bodyType: 'raw', body: '{\n  "titular": "Ana Souza",\n  "plano": "basico"\n}', headers: [P('Accept', 'application/json'), P('Content-Type', 'application/json')] }),
+      r3: req('r3', 'Listar usuários', 'Usuários', 'GET', B + '/usuarios?pagina=1&limite=20'),
+      r4: req('r4', 'Atualizar usuário', 'Usuários', 'PUT', B + '/usuarios/7', { bodyType: 'raw', body: '{\n  "nome": "Bruno Lima"\n}' }),
+      r5: req('r5', 'Remover usuário', 'Usuários', 'DELETE', B + '/usuarios/7')
+    };
+    reqs.r1.params[0].desc = 'Inclui limites da conta';
+    this.state = {
+      section: 'collections', reqs, order: ['r1', 'r2', 'r3', 'r4', 'r5'],
+      tabs: ['r1', 'r2'], active: 'r1', collOpen: true, folds: {},
+      envs: [
+        { id: 'e1', name: 'Local', vars: [
+          { on: true, key: 'baseUrl', value: 'http://localhost:8080', secret: false },
+          { on: true, key: 'token', value: 'demo-token', secret: true }] },
+        { id: 'e2', name: 'Produção', vars: [
+          { on: true, key: 'baseUrl', value: 'https://api.exemplo.com', secret: false }] }
+      ],
+      activeEnv: 'e1', envMenu: false, peek: false, history: [], sending: null,
+      seq: 6, filter: '', layout: 'stack'
+    };
+  }
+  componentWillUnmount() { clearTimeout(this.timer); }
+
+  envVars() {
+    const env = this.state.envs.find((e) => e.id === this.state.activeEnv);
+    const map = {};
+    if (env) env.vars.forEach((v) => { if (v.on && v.key) map[v.key] = v.value; });
+    return map;
+  }
+  resolve(str) {
+    const vars = this.envVars(), missing = [];
+    const text = (str || '').replace(VAR_RE, (all, k) => {
+      if (k in vars) return vars[k];
+      if (missing.indexOf(k) < 0) missing.push(k);
+      return all;
+    });
+    return { text, missing };
+  }
+  upd(fn, keepClean) {
+    const id = this.state.active, r = this.state.reqs[id];
+    const next = Object.assign({}, fn(r));
+    if (!keepClean) next.dirty = true;
+    this.setState({ reqs: Object.assign({}, this.state.reqs, { [id]: next }) });
+  }
+  updEnv(id, fn) {
+    this.setState({ envs: this.state.envs.map((e) => (e.id === id ? fn(e) : e)) });
+  }
+  openTab(key) {
+    const tabs = this.state.tabs.indexOf(key) < 0 ? this.state.tabs.concat(key) : this.state.tabs;
+    this.setState({ tabs, active: key, envMenu: false, peek: false });
+  }
+  closeTab(key) {
+    const tabs = this.state.tabs.filter((t) => t !== key);
+    let active = this.state.active;
+    if (active === key) {
+      const i = this.state.tabs.indexOf(key);
+      active = tabs[Math.min(i, tabs.length - 1)] || null;
+    }
+    this.setState({ tabs, active });
+  }
+  newRequest(folder) {
+    const id = 'r' + this.state.seq;
+    const r = { id, name: 'Nova requisição', folder, method: 'GET', url: ob('baseUrl') + '/', params: [], headers: [],
+      auth: { type: 'none', token: '' }, bodyType: 'none', body: '', rawLang: 'json', form: [], urlenc: [], binary: null, gqlQuery: '', gqlVars: '{}', res: null, dirty: !folder, tab: 'params' };
+    this.setState({ seq: this.state.seq + 1, reqs: Object.assign({}, this.state.reqs, { [id]: r }),
+      order: folder ? this.state.order.concat(id) : this.state.order, section: folder ? 'collections' : this.state.section });
+    this.openTab(id);
+  }
+  newEnv() {
+    const id = 'e' + this.state.seq;
+    this.setState({ seq: this.state.seq + 1, section: 'envs',
+      envs: this.state.envs.concat({ id, name: 'Novo ambiente', vars: [{ on: true, key: 'baseUrl', value: '', secret: false }] }) });
+    this.openTab('env:' + id);
+  }
+
+  send() {
+    const id = this.state.active;
+    if (this.state.sending) { clearTimeout(this.timer); this.setState({ sending: null }); this.upd((r) => Object.assign({}, r, { res: { kind: 'cancelled' } }), true); return; }
+    this.setState({ sending: id });
+    this.timer = setTimeout(() => this.finish(id), 650);
+  }
+  finish(id) {
+    const r = this.state.reqs[id];
+    const env = this.state.envs.find((e) => e.id === this.state.activeEnv);
+    const envName = env ? env.name : 'Sem ambiente';
+    const u = this.resolve(r.url);
+    let res;
+    if (u.missing.length) {
+      res = { kind: 'error', title: 'Variável não definida', detail: ob(u.missing[0]) + ' não existe em "' + envName + '". Defina a variável no ambiente ou troque de ambiente.' };
+    } else if (!/^https?:\/\/[^/]+/.test(u.text)) {
+      res = { kind: 'error', title: 'URL inválida', detail: 'Use uma URL completa, começando com http:// ou https://.' };
+    } else {
+      const path = u.text.replace(/^https?:\/\/[^/]+/, '').split('?')[0];
+      const tok = r.auth.type === 'bearer' ? this.resolve(r.auth.token) : { text: '', missing: [] };
+      let status = 200, body = null;
+      const needsAuth = /^\/contas/.test(path);
+      if (needsAuth && tok.text !== 'demo-token') {
+        status = 401; body = { erro: 'Token ausente ou inválido' };
+      } else if (r.method === 'GET' && /^\/contas\/\d+$/.test(path)) {
+        body = { id: 42, titular: 'Ana Souza', status: 'ativa', limites: { diario: 5000, mensal: 40000 }, criadaEm: '2026-03-14T10:22:00Z' };
+      } else if (r.method === 'POST' && path === '/contas') {
+        try { body = Object.assign({ id: 43, status: 'ativa' }, this.bodyObject(r)); status = 201; }
+        catch (e) { status = 400; body = { erro: e.message }; }
+      } else if (r.method === 'GET' && path === '/usuarios') {
+        body = { pagina: 1, itens: [{ id: 7, nome: 'Bruno Lima' }, { id: 8, nome: 'Carla Dias' }], total: 2 };
+      } else if (/^\/usuarios\/\d+$/.test(path) && (r.method === 'PUT' || r.method === 'PATCH')) {
+        body = { id: 7, atualizado: true };
+      } else if (/^\/usuarios\/\d+$/.test(path) && r.method === 'DELETE') {
+        status = 204;
+      } else {
+        status = 404; body = { erro: 'Rota não encontrada', caminho: path };
+      }
+      const text = body ? JSON.stringify(body, null, 2) : '';
+      const size = text.length < 1024 ? text.length + ' B' : (text.length / 1024).toFixed(1).replace('.', ',') + ' KB';
+      const texts = { 200: 'OK', 201: 'Created', 204: 'No Content', 400: 'Bad Request', 401: 'Unauthorized', 404: 'Not Found' };
+      res = { kind: 'http', status, statusText: status + ' ' + texts[status], ms: 80 + Math.floor(Math.random() * 180), size,
+        text, raw: body ? JSON.stringify(body) : '', type: body ? 'JSON' : '—', env: envName,
+        authShown: r.auth.type === 'bearer' ? 'Bearer ' + r.auth.token + (tok.missing.length ? ' (não resolvido)' : '') : 'sem autenticação',
+        headers: [['Content-Type', 'application/json; charset=utf-8'], ['Content-Length', String(text.length)], ['Date', new Date().toUTCString()],
+          ['Server', 'demo/1.0'], ['Cache-Control', 'no-store'], ['X-Request-Id', Math.random().toString(16).slice(2, 10)]]
+          .concat(status === 401 ? [['WWW-Authenticate', 'Bearer realm="demo"']] : []) };
+    }
+    const now = new Date();
+    const at = [now.getHours(), now.getMinutes(), now.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
+    const reqs = Object.assign({}, this.state.reqs, { [id]: Object.assign({}, r, { res, resTab: 'body', resView: 'pretty' }) });
+    const h = { id: 'h' + this.state.seq, reqId: id, method: r.method, name: r.name, status: res.kind === 'http' ? String(res.status) : 'erro', at, env: envName };
+    this.setState({ reqs, sending: null, seq: this.state.seq + 1, history: [h].concat(this.state.history).slice(0, 30) });
+  }
+
+  bodyObject(r) {
+    const kv = (l) => { const o = {}; l.filter((p) => p.on && p.key).forEach((p) => { o[p.key] = p.kind === 'file' ? (p.file || '') : this.resolve(p.value).text; }); return o; };
+    if (r.bodyType === 'raw') {
+      if (r.rawLang !== 'json') throw new Error('A API demo espera JSON, recebeu ' + r.rawLang);
+      try { return JSON.parse(this.resolve(r.body).text || '{}'); } catch (e) { throw new Error('JSON inválido no corpo'); }
+    }
+    if (r.bodyType === 'form') return kv(r.form);
+    if (r.bodyType === 'urlencoded') return kv(r.urlenc);
+    if (r.bodyType === 'none') return {};
+    throw new Error('Tipo de corpo não aceito por esta rota: ' + r.bodyType);
+  }
+  pairRows(list, setList) {
+    return list.map((p, i) => {
+      const put = (patch) => setList(list.map((q, j) => (j === i ? Object.assign({}, q, patch) : q)));
+      return Object.assign({}, p, {
+        opacity: p.on ? '1' : '.5',
+        onToggle: (e) => put({ on: e.target.checked }),
+        onKey: (e) => put({ key: e.target.value }),
+        onValue: (e) => put({ value: e.target.value }),
+        onDesc: (e) => put({ desc: e.target.value }),
+        onKind: (e) => put({ kind: e.target.value }),
+        onFile: (e) => put({ file: e.target.files && e.target.files[0] ? e.target.files[0].name : '' }),
+        isFile: p.kind === 'file', isText: p.kind !== 'file',
+        fileLabel: p.file || 'Selecionar arquivo', fileColor: p.file ? '#e6e7ee' : '#b4b2ff',
+        remove: () => setList(list.filter((_, j) => j !== i))
+      });
+    });
+  }
+
+  renderVals() {
+    const s = this.state;
+    const sel = (on) => ({ bg: on ? '#22253a' : 'transparent', fg: on ? '#d6d5ff' : '#9a9db0' });
+    const activeKey = s.active;
+    const isEnvTab = !!activeKey && activeKey.indexOf('env:') === 0;
+    const r = activeKey && !isEnvTab ? s.reqs[activeKey] : null;
+    const curEnv = s.envs.find((e) => e.id === s.activeEnv);
+
+    // Sidebar: árvore
+    const f = s.filter.trim().toLowerCase();
+    const folders = [];
+    s.order.forEach((id) => {
+      const q = s.reqs[id];
+      if (!q || !q.folder) return;
+      if (f && q.name.toLowerCase().indexOf(f) < 0) return;
+      let g = folders.find((x) => x.name === q.folder);
+      if (!g) { g = { name: q.folder, ids: [] }; folders.push(g); }
+      g.ids.push(id);
+    });
+    const tree = folders.map((g) => {
+      const open = f ? true : !s.folds[g.name];
+      return {
+        name: g.name, open, rot: open ? 'none' : 'rotate(-90deg)',
+        toggle: () => this.setState({ folds: Object.assign({}, s.folds, { [g.name]: !s.folds[g.name] }) }),
+        items: g.ids.map((id) => {
+          const q = s.reqs[id], on = id === activeKey;
+          return { name: q.name, mLabel: mLabel(q.method), mColor: MC[q.method], bg: on ? '#252842' : 'transparent', fg: on ? '#e6e7ee' : '#c9cbd8', open: () => this.openTab(id) };
+        })
+      };
+    });
+
+    const envList = s.envs.map((e) => ({
+      name: e.name, dot: e.id === s.activeEnv ? '#5ee3bb' : '#343949',
+      meta: e.id === s.activeEnv ? 'ativo' : e.vars.length + ' variáveis',
+      bg: activeKey === 'env:' + e.id ? '#252842' : 'transparent', open: () => this.openTab('env:' + e.id)
+    }));
+
+    const history = s.history.map((h) => {
+      const n = parseInt(h.status, 10);
+      return Object.assign({}, h, { mLabel: mLabel(h.method), mColor: MC[h.method], sColor: n >= 200 && n < 300 ? '#5ee3bb' : '#ff9b9b',
+        open: () => { if (s.reqs[h.reqId]) this.openTab(h.reqId); } });
+    });
+
+    // Abas
+    const tabs = s.tabs.map((k) => {
+      const on = k === activeKey;
+      const base = { on, bt: on ? '#9b98f8' : 'transparent', bg: on ? '#12141c' : 'transparent', fg: on ? '#e6e7ee' : '#9a9db0',
+        select: () => this.setState({ active: k }), close: () => this.closeTab(k) };
+      if (k.indexOf('env:') === 0) {
+        const e = s.envs.find((x) => 'env:' + x.id === k);
+        return Object.assign(base, { mLabel: 'ENV', mColor: '#9a9db0', label: e ? e.name : 'Ambiente', dirty: false });
+      }
+      const q = s.reqs[k];
+      return Object.assign(base, { mLabel: mLabel(q.method), mColor: MC[q.method], label: q.name, dirty: q.dirty });
+    });
+
+    // Menu de ambientes
+    const envOptions = s.envs.map((e) => ({ name: e.name, check: e.id === s.activeEnv ? '✓' : '', pick: () => this.setState({ activeEnv: e.id, envMenu: false }) }));
+    const peekVars = curEnv ? curEnv.vars.filter((v) => v.on && v.key).map((v) => ({ key: v.key, shown: v.secret ? '••••••••' : (v.value || '(vazio)') })) : [];
+
+    const vals = {
+      filter: s.filter, onFilter: (e) => this.setState({ filter: e.target.value, section: 'collections' }),
+      goCollections: () => this.setState({ section: 'collections' }),
+      goEnvs: () => this.setState({ section: 'envs' }),
+      goHistory: () => this.setState({ section: 'history' }),
+      railCol: sel(s.section === 'collections'), railEnv: sel(s.section === 'envs'), railHist: sel(s.section === 'history'),
+      secCollections: s.section === 'collections', secEnvs: s.section === 'envs', secHistory: s.section === 'history',
+      sideTitle: { collections: 'Coleções', envs: 'Ambientes', history: 'Histórico' }[s.section],
+      sideAdd: s.section === 'collections' ? () => this.newRequest('Sem pasta') : s.section === 'envs' ? () => this.newEnv() : null,
+      sideAddLabel: s.section === 'envs' ? 'Novo ambiente' : 'Nova requisição na coleção',
+      collOpen: s.collOpen, collRot: s.collOpen ? 'none' : 'rotate(-90deg)', toggleColl: () => this.setState({ collOpen: !s.collOpen }),
+      tree, treeEmpty: tree.length === 0,
+      envList, envHelp: 'O ambiente ativo resolve as variáveis ' + ob('nome') + ' na URL, nos cabeçalhos, no corpo e na autenticação.',
+      history, histEmpty: history.length === 0,
+      tabs, newDraft: () => this.newRequest(null),
+      envLabel: curEnv ? curEnv.name : 'Sem ambiente', envDot: curEnv ? '#5ee3bb' : '#6e7287',
+      toggleEnvMenu: () => this.setState({ envMenu: !s.envMenu, peek: false }), envMenuOpen: s.envMenu,
+      pickNoEnv: () => this.setState({ activeEnv: null, envMenu: false }), noEnvCheck: s.activeEnv ? '' : '✓', envOptions,
+      manageEnvs: () => { this.setState({ section: 'envs', envMenu: false }); if (curEnv) this.openTab('env:' + curEnv.id); },
+      togglePeek: () => this.setState({ peek: !s.peek, envMenu: false }), peekOpen: s.peek, peekColor: s.peek ? '#d6d5ff' : '#9a9db0',
+      peekTitle: curEnv ? curEnv.name : 'Sem ambiente', peekVars, peekEmpty: peekVars.length === 0,
+      peekEmptyText: curEnv ? 'Este ambiente não tem variáveis ativas.' : 'Nenhum ambiente ativo. As variáveis não serão resolvidas.',
+      peekEdit: curEnv ? () => this.openTab('env:' + curEnv.id) : null,
+      noneOpen: !activeKey, envOpen: isEnvTab, reqOpen: !!r,
+      footDot: s.sending ? '#f5b65c' : '#5ee3bb', footText: s.sending ? 'Enviando…' : 'Pronto',
+      layoutLabel: s.layout === 'stack' ? 'Lado a lado' : 'Empilhado',
+      layoutIcon: s.layout === 'stack' ? 'M12 4v16' : 'M3 12h18',
+      toggleLayout: () => this.setState({ layout: s.layout === 'stack' ? 'side' : 'stack' })
+    };
+
+    // Editor de ambiente
+    if (isEnvTab) {
+      const env = s.envs.find((e) => 'env:' + e.id === activeKey);
+      if (env) {
+        const setVars = (vars) => this.updEnv(env.id, (e) => Object.assign({}, e, { vars }));
+        Object.assign(vals, {
+          env, onEnvName: (e) => this.updEnv(env.id, (x) => Object.assign({}, x, { name: e.target.value })),
+          envIsActive: env.id === s.activeEnv,
+          makeActive: env.id === s.activeEnv ? null : () => this.setState({ activeEnv: env.id }),
+          envUsage: 'Use ' + ob('variável') + ' em qualquer campo da requisição. Variáveis desativadas são ignoradas; valores secretos aparecem mascarados e não vão para o histórico.',
+          envVars: env.vars.map((v, i) => {
+            const put = (patch) => setVars(env.vars.map((q, j) => (j === i ? Object.assign({}, q, patch) : q)));
+            return Object.assign({}, v, { inputType: v.secret ? 'password' : 'text',
+              onToggle: (e) => put({ on: e.target.checked }), onKey: (e) => put({ key: e.target.value }),
+              onValue: (e) => put({ value: e.target.value }), onSecret: (e) => put({ secret: e.target.checked }),
+              remove: () => setVars(env.vars.filter((_, j) => j !== i)) });
+          }),
+          addVar: () => setVars(env.vars.concat({ on: true, key: '', value: '', secret: false }))
+        });
+      } else { vals.envOpen = false; vals.noneOpen = true; }
+    }
+
+    // Requisição
+    if (r) {
+      const vars = this.envVars();
+      const segs = [];
+      let last = 0, m;
+      const re = new RegExp(VAR_RE.source, 'g');
+      while ((m = re.exec(r.url))) {
+        if (m.index > last) segs.push({ text: r.url.slice(last, m.index), color: '#e6e7ee', bg: 'transparent' });
+        const ok = m[1] in vars;
+        segs.push({ text: m[0], color: ok ? '#b4b2ff' : '#ff9b9b', bg: ok ? '#252842' : '#3d1d26' });
+        last = re.lastIndex;
+      }
+      if (last < r.url.length) segs.push({ text: r.url.slice(last), color: '#e6e7ee', bg: 'transparent' });
+      const u = this.resolve(r.url);
+      const tab = r.tab || 'params';
+      const setParams = (params) => this.upd((x) => Object.assign({}, x, { params, url: withQuery(x.url, params) }));
+      const setHeaders = (headers) => this.upd((x) => Object.assign({}, x, { headers }));
+      const enabled = (l) => l.filter((p) => p.on && p.key).length;
+      const tabDef = [['params', 'Params', r.params], ['auth', 'Autorização', null], ['headers', 'Cabeçalhos', r.headers], ['body', 'Corpo', null]];
+      const sending = s.sending === r.id;
+      const res = sending ? { kind: 'sending' } : r.res;
+      const http = res && res.kind === 'http';
+      const resTab = r.resTab || 'body', resView = r.resView || 'pretty';
+      const n = http ? res.status : 0;
+      const bodyErr = (() => {
+        const chk = (txt, label) => { if (!txt.trim()) return ''; try { JSON.parse(this.resolve(txt).text); return ''; } catch (e) { return label + ' inválido: ' + e.message; } };
+        if (r.bodyType === 'raw' && r.rawLang === 'json') return chk(r.body, 'JSON');
+        if (r.bodyType === 'graphql') return chk(r.gqlVars, 'JSON das variáveis');
+        return '';
+      })();
+      const CT = { form: 'multipart/form-data', urlencoded: 'application/x-www-form-urlencoded', binary: 'application/octet-stream', graphql: 'application/json',
+        json: 'application/json', text: 'text/plain', xml: 'application/xml', html: 'text/html', javascript: 'application/javascript' };
+      const kvKey = r.bodyType === 'form' ? 'form' : 'urlenc';
+      const setKv = (list) => this.upd((x) => Object.assign({}, x, { [kvKey]: list }));
+      const tokR = this.resolve(r.auth.token);
+      const lines = http && resTab === 'body' && res.text
+        ? (resView === 'pretty' ? res.text.split('\n') : [res.raw]).map((l, i) => ({ n: i + 1, toks: resView === 'pretty' ? tokens(l) : [{ t: l, c: '#c9cbd8' }] }))
+        : [];
+      Object.assign(vals, {
+        req: r, crumb: r.folder ? 'Demo API / ' + r.folder : 'Rascunho',
+        onName: (e) => this.upd((x) => Object.assign({}, x, { name: e.target.value })),
+        saveLabel: r.dirty ? 'Salvar' : 'Salvo', saveColor: r.dirty ? '#e6e7ee' : '#9a9db0',
+        onSave: () => {
+          const isDraft = !r.folder;
+          this.upd((x) => Object.assign({}, x, { dirty: false, folder: x.folder || 'Sem pasta' }), true);
+          if (isDraft) this.setState({ order: this.state.order.concat(r.id) });
+        },
+        methodColor: MC[r.method], onMethod: (e) => this.upd((x) => Object.assign({}, x, { method: e.target.value })),
+        urlSegs: segs, resolvedUrl: u.text, onUrl: (e) => {
+          const url = e.target.value;
+          this.upd((x) => {
+            const parsed = parseQuery(url), on = x.params.filter((p) => p.on), off = x.params.filter((p) => !p.on);
+            return Object.assign({}, x, { url, params: parsed.map((q, i) => P(q.key, q.value, on[i] ? on[i].desc : '')).concat(off) });
+          });
+        },
+        missingVars: u.missing.length ? 'Não definida em "' + (curEnv ? curEnv.name : 'Sem ambiente') + '": ' + u.missing.map(ob).join(', ') : '',
+        onSend: () => this.send(), sendLabel: sending ? 'Cancelar' : 'Enviar',
+        sendBg: sending ? '#2a2e40' : '#9b98f8', sendFg: sending ? '#e6e7ee' : '#12141c',
+        splitDir: s.layout === 'stack' ? 'column' : 'row',
+        reqPane: s.layout === 'stack' ? 'flex: 0 1 auto; max-height: 46%' : 'flex: 0 0 50%; border-right: 1px solid #252936',
+        resBorder: s.layout === 'stack' ? '' : 'border-left: 0',
+        reqTabs: tabDef.map(([k, label, list]) => ({ label, count: list && enabled(list) ? '(' + enabled(list) + ')' : '', on: tab === k,
+          line: tab === k ? '#9b98f8' : 'transparent', fg: tab === k ? '#e6e7ee' : '#9a9db0',
+          select: () => this.upd((x) => Object.assign({}, x, { tab: k }), true) })),
+        tPairs: tab === 'params' || tab === 'headers', tAuth: tab === 'auth', tBody: tab === 'body',
+        pairsTitle: tab === 'params' ? 'Query params' : 'Cabeçalhos',
+        pairsHint: tab === 'params' ? 'Sincronizado com a URL' : 'Aceita ' + ob('variáveis'),
+        pairs: tab === 'params' ? this.pairRows(r.params, setParams) : this.pairRows(r.headers, setHeaders),
+        addPair: tab === 'params' ? () => setParams(r.params.concat(P('', ''))) : () => setHeaders(r.headers.concat(P('', ''))),
+        addPairLabel: tab === 'params' ? '+ Adicionar parâmetro' : '+ Adicionar cabeçalho',
+        onAuthType: (e) => this.upd((x) => Object.assign({}, x, { auth: Object.assign({}, x.auth, { type: e.target.value, token: x.auth.token || ob('token') }) })),
+        authBearer: r.auth.type === 'bearer', authNone: r.auth.type === 'none',
+        onAuthToken: (e) => this.upd((x) => Object.assign({}, x, { auth: Object.assign({}, x.auth, { token: e.target.value }) })),
+        authPreview: tokR.missing.length ? 'Não resolvido: ' + tokR.missing.map(ob).join(', ') + ' não existe no ambiente ativo' : (r.auth.token ? 'Resolve para: Bearer ' + (tokR.text.length > 4 ? tokR.text.slice(0, 4) + '••••' : '••••') : 'Informe um token'),
+        authPreviewColor: tokR.missing.length ? '#ff9b9b' : '#9a9db0',
+        bodyTypes: [['none', 'Nenhum'], ['form', 'form-data'], ['urlencoded', 'x-www-form-urlencoded'], ['raw', 'raw'], ['binary', 'binary'], ['graphql', 'GraphQL']].map(([k, label]) => ({ label,
+          on: r.bodyType === k, fg: r.bodyType === k ? '#e6e7ee' : '#9a9db0',
+          pick: () => this.upd((x) => Object.assign({}, x, { bodyType: k })) })),
+        bodyNone: r.bodyType === 'none', bodyRaw: r.bodyType === 'raw', bodyKv: r.bodyType === 'form' || r.bodyType === 'urlencoded',
+        bodyBinary: r.bodyType === 'binary', bodyGql: r.bodyType === 'graphql', bodyError: bodyErr,
+        contentType: r.bodyType === 'none' ? '' : CT[r.bodyType === 'raw' ? r.rawLang : r.bodyType],
+        onRawLang: (e) => this.upd((x) => Object.assign({}, x, { rawLang: e.target.value })),
+        rawPlaceholder: { json: '{ "chave": "valor" }', text: 'Texto livre', xml: '<raiz></raiz>', html: '<p>Olá</p>', javascript: 'const x = 1;' }[r.rawLang],
+        kvShowKind: r.bodyType === 'form', kvCols: r.bodyType === 'form' ? '40px 1fr 110px 1fr 1.1fr 40px' : '40px 1fr 1fr 1.2fr 40px',
+        kvRows: this.pairRows(r[kvKey] || [], setKv), addKv: () => setKv((r[kvKey] || []).concat(Object.assign(P('', ''), { kind: 'text' }))),
+        binaryTitle: r.binary ? r.binary.name : 'Selecionar arquivo',
+        binaryMeta: r.binary ? r.binary.size + ' · enviado como corpo bruto' : 'O conteúdo do arquivo é enviado sem transformação.',
+        onBinary: (e) => { const f = e.target.files && e.target.files[0]; if (f) this.upd((x) => Object.assign({}, x, { binary: { name: f.name, size: f.size < 1024 ? f.size + ' B' : (f.size / 1024).toFixed(1).replace('.', ',') + ' KB' } })); },
+        onGqlQuery: (e) => this.upd((x) => Object.assign({}, x, { gqlQuery: e.target.value })),
+        onGqlVars: (e) => this.upd((x) => Object.assign({}, x, { gqlVars: e.target.value })),
+        onBody: (e) => this.upd((x) => Object.assign({}, x, { body: e.target.value })),
+        res: res || {}, resHttp: http, resNone: !res, resSending: sending,
+        resMessage: res && (res.kind === 'error' ? res.detail : res.kind === 'cancelled' ? 'O envio foi cancelado antes da resposta.' : ''),
+        resMessageTitle: res && res.kind === 'error' ? res.title : 'Envio cancelado',
+        resMessageColor: res && res.kind === 'error' ? '#ff9b9b' : '#e6e7ee',
+        statusText: http ? res.statusText : '', statusBg: n >= 400 ? '#3d1d26' : '#163a33', statusFg: n >= 400 ? '#ff9b9b' : '#5ee3bb',
+        resShowBody: () => this.upd((x) => Object.assign({}, x, { resTab: 'body' }), true),
+        resShowHeaders: () => this.upd((x) => Object.assign({}, x, { resTab: 'headers' }), true),
+        resBodyLine: resTab === 'body' ? '#9b98f8' : 'transparent', resBodyFg: resTab === 'body' ? '#e6e7ee' : '#9a9db0',
+        resHeadLine: resTab === 'headers' ? '#9b98f8' : 'transparent', resHeadFg: resTab === 'headers' ? '#e6e7ee' : '#9a9db0',
+        resHeadCount: http ? '(' + res.headers.length + ')' : '',
+        resBodyTab: http && resTab === 'body', resHeadersTab: http && resTab === 'headers',
+        resEmptyBody: http && !res.text, lines,
+        resHeaders: http ? res.headers.map(([k, v]) => ({ k, v })) : [],
+        viewPretty: () => this.upd((x) => Object.assign({}, x, { resView: 'pretty' }), true),
+        viewRaw: () => this.upd((x) => Object.assign({}, x, { resView: 'raw' }), true),
+        prettyBg: resView === 'pretty' ? '#2a2e40' : 'transparent', prettyFg: resView === 'pretty' ? '#e6e7ee' : '#9a9db0',
+        rawBg: resView === 'raw' ? '#2a2e40' : 'transparent', rawFg: resView === 'raw' ? '#e6e7ee' : '#9a9db0',
+        show401: http && (n === 401 || n === 403),
+        banner401: http ? 'Enviado com o ambiente "' + res.env + '" usando ' + res.authShown + '.' : '',
+        openActiveEnv: () => { if (curEnv) this.openTab('env:' + curEnv.id); else this.setState({ envMenu: true }); },
+        goAuth: () => this.upd((x) => Object.assign({}, x, { tab: 'auth' }), true)
+      });
+    }
+    return vals;
+  }
+}
+</script>
+</body>
+</html>

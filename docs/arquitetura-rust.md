@@ -2,10 +2,30 @@
 
 O executável `myhttp-engine` valida workspaces v1 e v2 e prepara requisições salvas sem abrir a janela, enviar tráfego ou imprimir credenciais. A preparação inclui escopo de variáveis, autenticação, URL, cabeçalhos e payload. O comando `migrate` cria um backup v1 antes de publicar o arquivo v2 por substituição atômica. Nesta etapa, os formatos compartilham o mesmo modelo de dados.
 
-A interface Rust é uma entrega separada. GPUI via gpui-kit é a referência do mygui e o primeiro candidato para um protótipo com editor, atalhos, bordas divisíveis, acessibilidade e temas. O protótipo deve medir tamanho do binário, tempo de abertura, memória, distribuição e integração com Linux. A avaliação inclui GTK via gtk-rs se a experiência medida em GPUI impedir os requisitos de acessibilidade ou distribuição.
+A interface Rust em `prototypes/desktop` usa GPUI via `gpui-kit`. A decisão é manter GPUI para evoluir a interface e integrar o motor HTTP. A alternativa é comparar um protótipo equivalente em `gtk-rs` se o pacote falhar num ambiente Ubuntu suportado, se houver uma regressão de acessibilidade sem correção viável ou se a comparação de desempenho da #11 indicar que o custo de inicialização e memória compromete a versão distribuída.
 
 O núcleo trata dados serializáveis, regras de preparação e migração. O transporte lida com rede, cancelamento, limites e respostas. A UI cuida de rascunhos, navegação, estado de execução e renderização. A CLI e a UI devem chamar o mesmo núcleo e transporte quando o motor assumir o envio. A migração usa o arquivo de bloqueio `workspace.json.lock`. Operações futuras de gravação em Rust devem adquirir o mesmo bloqueio antes de modificar o workspace.
 
 O novo transporte precisa ser comparado com o curl em HTTP/1.1 e HTTP/2, proxies, certificados do sistema, autenticação, streaming limitado e paridade dos cabeçalhos. A seleção da biblioteca de rede faz parte desse experimento.
 
 A troca do fluxo padrão exige testes de importação e equivalência, execução em servidores controlados, um fluxo de migração ensaiado e pacote de desktop validado.
+
+## Validação do protótipo GPUI no Linux
+
+A verificação usou Ubuntu 26.04.1, GNOME em Wayland, Intel Core i5-13420H, x86-64, kernel 7.0.0-48 e Rust 1.100.1. O binário em perfil `dev`, com `debug = 0`, ocupou 167,6 MiB. Uma cópia do mesmo ELF após `strip --strip-unneeded` ocupou 98,3 MiB. Esses valores são da compilação local.
+
+O caminho Wayland nativo foi confirmado pelo protocolo `xdg_toplevel` e pela confirmação de configuração da superfície. A árvore AT-SPI expôs os controles do editor e os estados da resposta. Foi possível acionar Enviar, cancelar, enviar novamente e abrir os cabeçalhos por AT-SPI. A fala do Orca e uma sessão dedicada do Xorg ficam para a validação de distribuição.
+
+O teste abriu o aplicativo três vezes por configuração, sem limpar o cache do sistema. O tempo foi medido do início do processo até o controle Enviar aparecer na árvore AT-SPI. O RSS foi amostrado nesse ponto em `/proc/<pid>/status`.
+
+| Sessão | Mediana de abertura | Mediana de RSS |
+| --- | ---: | ---: |
+| Wayland nativo | 1,83 s | 232,5 MiB |
+| XWayland a 100% | 2,64 s | 238,0 MiB |
+| XWayland a 200% | 1,62 s | 231,8 MiB |
+
+Para repetir em X11 com 200%, execute o binário com `env -u WAYLAND_DISPLAY GPUI_X11_SCALE_FACTOR=2`. Use `1` para 100%. Nas duas escalas foi possível enviar pelo teclado, receber um 200, abrir um rascunho, digitar no nome, salvar e fechar a aba. A alternância entre lado a lado e empilhado foi exercitada a 100%. A 200%, a janela de teste atingiu o limite de largura lógica para a disposição empilhada.
+
+O tema validado é o escuro do myhttp. Em janela larga, o rodapé alterna a disposição dos painéis. Abaixo de 1180 px lógicos, os painéis ficam empilhados e o trilho abre a navegação lateral. Em ambos os casos, a sessão de teste usa respostas simuladas.
+
+O ELF local vincula `libxcb`, `libxkbcommon` e `libxkbcommon-x11`. A máquina de referência tem o carregador Vulkan e drivers Mesa. A instalação em máquina limpa, as dependências do pacote e as medições de distribuição pertencem à #12.

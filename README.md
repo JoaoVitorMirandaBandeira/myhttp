@@ -37,7 +37,21 @@ A primeira versão cobre HTTP e HTTPS, cabeçalhos, parâmetros, corpo JSON/text
 
 ## Desenvolvimento
 
-O [estudo de mercado](docs/pesquisa-de-mercado.md) reúne as referências de Postman, Insomnia, Bruno e OpenAPI. O [backlog](docs/backlog.md) detalha prioridades, dependências e critérios de aceite. A [arquitetura](docs/arquitetura-rust.md) descreve a migração.
+O [estudo de mercado](docs/pesquisa-de-mercado.md) reúne as referências de Postman, Insomnia, Bruno e OpenAPI. O [backlog](docs/backlog.md) detalha prioridades, dependências e critérios de aceite. A [arquitetura](docs/arquitetura-rust.md) descreve a migração. A [especificação de design](docs/design/workspace.md) define a nova área de trabalho.
+
+### Protótipo de layout em Rust
+
+Abra a janela GPUI em uma sessão gráfica Linux:
+
+```sh
+CARGO_TARGET_DIR=target/desktop-prototype cargo run --locked --manifest-path prototypes/desktop/Cargo.toml
+```
+
+Abra requisições pela árvore de coleções e alterne entre elas pelas abas. Edite parâmetros e cabeçalhos diretamente na tabela ou use **Edição em lote**. Clique em **Enviar** para simular uma resposta e revisite a requisição no **Histórico**. Em uma janela larga, use **Lado a lado** no rodapé. Em janelas estreitas, os painéis ficam empilhados e o trilho abre as coleções.
+
+Em **Consultar conta**, envie com **Local** para ver um 200, com **Produção** para ver um 401 e sem ambiente para ver um erro de variável. Use **Ctrl+Enter** para enviar ou cancelar e **Ctrl+N** para criar um rascunho. O protótipo usa dados de demonstração em memória.
+
+### Núcleo e ferramentas Rust
 
 O workspace Cargo inclui o núcleo de preparação de requisições e o executável `myhttp-engine`. Os comandos `inspect` e `check` leem os formatos v1 e v2 sem gravar nem enviar tráfego. Para testar com uma fixture sintética:
 
