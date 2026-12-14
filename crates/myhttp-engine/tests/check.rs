@@ -1,4 +1,5 @@
-use std::{path::Path, process::Command};
+use std::path::Path;
+use std::process::Command;
 
 #[test]
 fn diagnostic_reports_metadata_without_exposing_values() {
@@ -47,4 +48,95 @@ fn migrate_command_creates_a_backup_and_check_accepts_v2() {
     let output = engine(&["check", "request"]);
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("PATCH · 3 cabeçalho(s)"));
+}
+
+#[test]
+fn send_command_executes_loopback_http_and_redacts_secrets() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0_u8; 2048];
+        let _ = stream.read(&mut buffer);
+        let body = b"{\"ok\":true}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace.json");
+    let secret = "super-segredo-cli-123";
+    let workspace_json = serde_json::json!({
+        "version": 2,
+        "active_environment": "local",
+        "environments": [
+            {
+                "id": "local",
+                "name": "Local",
+                "variables": {
+                    "base": format!("http://{addr}"),
+                    "token": secret
+                }
+            }
+        ],
+        "collections": [
+            {
+                "id": "col-1",
+                "name": "Testes",
+                "variables": {},
+                "requests": [
+                    {
+                        "id": "ping",
+                        "name": "Ping",
+                        "method": "GET",
+                        "url": "{{base}}/ping",
+                        "headers": "",
+                        "params": "",
+                        "body_type": "Nenhum",
+                        "body": "",
+                        "auth_type": "Bearer",
+                        "auth_name": "",
+                        "auth_value": "{{token}}",
+                        "folder": ""
+                    }
+                ]
+            }
+        ]
+    });
+    std::fs::write(
+        &workspace,
+        serde_json::to_vec_pretty(&workspace_json).unwrap(),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["send", "ping", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stdout.contains(secret));
+    assert!(!stderr.contains(secret));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["status"], 200);
+    assert_eq!(parsed["version"], "HTTP/1.1");
+    assert_eq!(parsed["body_bytes"], 11);
+    assert_eq!(parsed["auth_challenge"], false);
 }

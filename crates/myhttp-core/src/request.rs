@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::LazyLock;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -13,11 +14,23 @@ static VARIABLE: LazyLock<Regex> =
 const MAX_FIELD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SUBSTITUTIONS: usize = 4096;
 
+#[derive(Clone)]
 pub struct PreparedRequest {
     pub method: Method,
     pub url: Url,
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for PreparedRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedRequest")
+            .field("method", &self.method)
+            .field("header_count", &self.headers.len())
+            .field("body_bytes", &self.body.as_ref().map_or(0, Vec::len))
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Error)]
