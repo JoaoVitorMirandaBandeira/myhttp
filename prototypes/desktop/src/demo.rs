@@ -1,3 +1,4 @@
+use myhttp_transport::{DEFAULT_PREVIEW_BYTES, HttpResponse};
 use serde_json::{Value, json};
 
 pub const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
@@ -62,11 +63,16 @@ pub const EXAMPLES: [Example; 5] = [
 
 pub struct Exchange {
     pub status: u16,
-    pub status_text: &'static str,
-    pub duration_ms: u16,
+    pub status_text: String,
+    pub duration_ms: u128,
+    pub http_version: Option<&'static str>,
     pub original: String,
     pub formatted: String,
-    pub headers: Vec<(&'static str, String)>,
+    pub headers: Vec<(String, String)>,
+    pub bytes: Option<Vec<u8>>,
+    pub is_binary: bool,
+    pub is_json: bool,
+    pub clipped: bool,
 }
 
 pub struct SendError {
@@ -168,6 +174,52 @@ fn has_id(path: &str, prefix: &str) -> bool {
 }
 
 impl Exchange {
+    pub fn from_http(response: HttpResponse) -> Self {
+        let preview = response.preview(DEFAULT_PREVIEW_BYTES);
+        let original = preview.text.unwrap_or_default();
+        let is_json = preview.pretty_json.is_some();
+        let mut formatted = preview.pretty_json.unwrap_or_else(|| original.clone());
+        let format_clipped = is_json
+            && formatted
+                .match_indices('\n')
+                .nth(1_999)
+                .map(|(offset, _)| offset)
+                .is_some_and(|offset| {
+                    formatted.truncate(offset);
+                    true
+                });
+        let status_text = response
+            .reason
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                http::StatusCode::from_u16(response.status)
+                    .ok()
+                    .and_then(|status| status.canonical_reason())
+                    .map(str::to_owned)
+            })
+            .map_or_else(
+                || response.status.to_string(),
+                |reason| format!("{} {reason}", response.status),
+            );
+        Self {
+            status: response.status,
+            status_text,
+            duration_ms: response.timing.total.as_millis(),
+            http_version: Some(response.version.as_str()),
+            original,
+            formatted,
+            headers: response.headers,
+            bytes: Some(response.body),
+            is_binary: preview.is_binary,
+            is_json,
+            clipped: preview.clipped || format_clipped,
+        }
+    }
+
+    pub fn body_len(&self) -> usize {
+        self.bytes.as_ref().map_or(self.original.len(), Vec::len)
+    }
+
     fn new(status: u16, body: Option<Value>) -> Self {
         let status_text = match status {
             200 => "200 OK",
@@ -203,11 +255,19 @@ impl Exchange {
         }
         Self {
             status,
-            status_text,
-            duration_ms: 80 + (now.timestamp_subsec_micros() % 180) as u16,
+            status_text: status_text.into(),
+            duration_ms: u128::from(80 + now.timestamp_subsec_micros() % 180),
+            http_version: None,
             original,
             formatted,
-            headers,
+            headers: headers
+                .into_iter()
+                .map(|(name, value)| (name.into(), value))
+                .collect(),
+            bytes: None,
+            is_binary: false,
+            is_json: body.is_some(),
+            clipped: false,
         }
     }
 }
@@ -215,6 +275,43 @@ impl Exchange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use myhttp_transport::{HttpVersion, ResponseTiming};
+    use std::time::Duration;
+
+    #[test]
+    fn real_response_keeps_raw_bytes_repeated_headers_and_preview() {
+        let body = br#"{"ready":true}"#.to_vec();
+        let exchange = Exchange::from_http(HttpResponse {
+            status: 202,
+            reason: None,
+            version: HttpVersion::Http11,
+            final_url: "http://localhost/".parse().unwrap(),
+            redirects: Vec::new(),
+            headers: vec![
+                ("x-repeat".into(), "one".into()),
+                ("x-repeat".into(), "two".into()),
+            ],
+            body: body.clone(),
+            content_type: Some("application/json".into()),
+            timing: ResponseTiming {
+                ttfb: Duration::from_millis(5),
+                total: Duration::from_millis(9),
+            },
+        });
+        assert_eq!(exchange.status_text, "202 Accepted");
+        assert_eq!(exchange.http_version, Some("HTTP/1.1"));
+        assert_eq!(exchange.duration_ms, 9);
+        assert_eq!(
+            exchange
+                .headers
+                .iter()
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+        assert!(exchange.formatted.contains("\"ready\": true"));
+        assert_eq!(exchange.bytes, Some(body));
+    }
 
     fn send(method: &str, path: &str, token: &str, payload: Payload) -> Exchange {
         simulate(SimulatedRequest {

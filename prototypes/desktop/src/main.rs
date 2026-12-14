@@ -1,6 +1,7 @@
 mod body;
 mod demo;
 mod environments;
+mod live_http;
 mod pairs;
 mod response;
 mod theme;
@@ -280,6 +281,7 @@ struct Workbench {
     collection_open: bool,
     folders_open: [bool; 3],
     side_by_side: bool,
+    live_http: bool,
     stacked_panels: [StackedPanel; 4],
     history: VecDeque<HistoryEntry>,
     _filter_subscription: Subscription,
@@ -336,6 +338,7 @@ impl Workbench {
             collection_open: true,
             folders_open: [true; 3],
             side_by_side: false,
+            live_http: false,
             stacked_panels: std::array::from_fn(|_| StackedPanel {
                 state: cx.new(|_| ResizableState::default()),
                 preferred: None,
@@ -439,7 +442,7 @@ impl Workbench {
         });
     }
 
-    fn toolbar(&self) -> Div {
+    fn toolbar(&self, cx: &Context<Self>) -> Div {
         div()
             .flex()
             .items_center()
@@ -504,7 +507,29 @@ impl Workbench {
                             .child("Ctrl K"),
                     ),
             )
-            .child(div().w(px(300.)).min_w(px(175.)))
+            .child(
+                div()
+                    .w(px(300.))
+                    .min_w(px(150.))
+                    .flex()
+                    .justify_end()
+                    .child(
+                        control(
+                            "toggle-http-mode",
+                            if self.live_http {
+                                "Modo: HTTP real"
+                            } else {
+                                "Modo: simulação"
+                            },
+                            false,
+                        )
+                        .h(px(29.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_http = !this.live_http;
+                            cx.notify();
+                        })),
+                    ),
+            )
     }
 
     fn footer(&self, narrow: bool, side_by_side: bool, cx: &Context<Self>) -> impl IntoElement {
@@ -1318,7 +1343,7 @@ impl Render for Workbench {
             .bg(rgb(BG_APP))
             .text_color(rgb(TEXT))
             .text_size(px(BASE_SIZE))
-            .child(self.toolbar())
+            .child(self.toolbar(cx))
             .child(
                 div()
                     .flex()
