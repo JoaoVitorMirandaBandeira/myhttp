@@ -93,3 +93,49 @@ fn conflicting_backup_and_unknown_version_leave_existing_files_intact() {
     assert_eq!(fs::read(&path).unwrap(), unknown);
     assert_eq!(fs::read(&backup).unwrap(), b"outro backup");
 }
+
+#[test]
+fn save_and_migrate_share_lock_and_preserve_drafts() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("workspace.json");
+    let mut document: serde_json::Value = serde_json::from_slice(V1).unwrap();
+    document["drafts"] = serde_json::json!([{"id": "draft-1", "title": "Rascunho"}]);
+    fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+    let Migration::Migrated { .. } = migrate_workspace(&path).unwrap() else {
+        panic!("deveria migrar v1 para v2");
+    };
+    let mut workspace = Workspace::load(&path).unwrap();
+    assert_eq!(workspace.extra["drafts"], document["drafts"]);
+
+    workspace.collections[0].name = "Editada após migração".into();
+    workspace.save(&path).unwrap();
+
+    assert_eq!(migrate_workspace(&path).unwrap(), Migration::AlreadyCurrent);
+    let reloaded = Workspace::load(&path).unwrap();
+    assert_eq!(reloaded, workspace);
+    assert_eq!(reloaded.extra["drafts"], document["drafts"]);
+}
+
+#[test]
+fn saving_an_existing_legacy_workspace_keeps_the_backup_and_nested_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let original = serde_json::json!({
+        "version": 1,
+        "collections": [{"id": "c", "name": "C", "variables": {}, "requests": [], "color": "blue"}],
+        "environments": [],
+        "drafts": [{"name": "draft"}]
+    });
+    fs::write(&path, original.to_string()).unwrap();
+    Workspace::load(&path).unwrap().save(&path).unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(result["version"], 2);
+    assert_eq!(result["drafts"], original["drafts"]);
+    assert_eq!(result["collections"][0]["color"], "blue");
+    let backup = fs::read(dir.path().join("workspace.json.v1.bak")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&backup).unwrap(),
+        original
+    );
+}
