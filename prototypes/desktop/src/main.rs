@@ -18,11 +18,12 @@ use gpui_kit::{
 use gpui_kit::{
     base::Button,
     component::{
-        IndexPath,
+        IndexPath, TITLE_BAR_HEIGHT, TitleBar,
         input::{Input, InputEvent, InputState},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         select::{Select, SelectEvent, SelectState},
         tooltip::Tooltip,
+        window_paddings,
     },
     prelude::*,
     *,
@@ -1258,7 +1259,10 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = window.viewport_size().width;
+        let client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
+        let padding = window_paddings(window);
+        let viewport = window.viewport_size();
+        let width = viewport.width - padding.left - padding.right;
         let narrow = width < px(NARROW_WIDTH);
         let side_by_side = self.side_by_side && !narrow;
         let missing_url = self.current_request().is_some_and(|id| {
@@ -1267,7 +1271,14 @@ impl Render for Workbench {
                 .is_empty()
         });
         let extra = if missing_url { px(24.) } else { px(0.) };
-        let height = (window.viewport_size().height - px(216.) - extra).max(px(230.));
+        let title_height = if client_decorated {
+            TITLE_BAR_HEIGHT
+        } else {
+            px(0.)
+        };
+        let height =
+            (viewport.height - padding.top - padding.bottom - title_height - px(216.) - extra)
+                .max(px(230.));
         let max_request = (height * 0.46).max(px(110.));
         let panels = self.current_request().map(|id| {
             if side_by_side {
@@ -1343,6 +1354,14 @@ impl Render for Workbench {
             .bg(rgb(BG_APP))
             .text_color(rgb(TEXT))
             .text_size(px(BASE_SIZE))
+            .when(client_decorated, |workspace| {
+                workspace.child(
+                    TitleBar::new()
+                        .bg(rgb(BG_CHROME))
+                        .border_color(rgb(BORDER))
+                        .child(div().text_color(rgb(TEXT_SECONDARY)).child("myhttp")),
+                )
+            })
             .child(self.toolbar(cx))
             .child(
                 div()
@@ -1562,12 +1581,13 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("myhttp · Protótipo".into()),
-                    ..Default::default()
+                    title: Some("myhttp".into()),
+                    ..TitleBar::title_bar_options()
                 }),
                 app_id: Some("io.github.myhttp.Prototype".into()),
                 window_min_size: Some(size(px(640.), px(440.))),
-                ..Default::default()
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..TitleBar::window_options()
             },
             cx,
             |window, cx| {
