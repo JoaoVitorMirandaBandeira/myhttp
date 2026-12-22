@@ -7,7 +7,7 @@ use gpui_kit::{prelude::*, *};
 use crate::{
     Workbench, action,
     pairs::{flexible_cell, header_cell, table, table_header, table_row},
-    store::{EffectiveAuth, FROM_VAULT, Inspected, Scopes, Screen, auth_label},
+    store::{EffectiveAuth, FROM_VAULT, Inspected, Scopes, Screen, auth_label, fake_examples},
     theme::*,
     upload::render_upload_preview,
 };
@@ -42,15 +42,20 @@ impl Workbench {
             .ok()
     }
 
-    /// Valor final das variáveis da requisição, com a precedência do núcleo.
+    /// Valor final das variáveis da requisição, com a precedência do núcleo. Os dados falsos
+    /// entram com o exemplo, para não aparecer como ausentes; o envio gera outro valor.
     pub fn effective_values(&self, id: usize, cx: &App) -> HashMap<SharedString, SharedString> {
         self.request_scopes(id, cx)
             .map(|scopes| {
-                scopes
+                let mut values: HashMap<SharedString, SharedString> = scopes
                     .values(false, None)
                     .into_iter()
                     .map(|(name, value)| (name.into(), value.into()))
-                    .collect()
+                    .collect();
+                for (name, example) in fake_examples() {
+                    values.entry(name.into()).or_insert_with(|| example.into());
+                }
+                values
             })
             .unwrap_or_default()
     }

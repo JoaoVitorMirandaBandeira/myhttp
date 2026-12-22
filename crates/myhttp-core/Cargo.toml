@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+fake.workspace = true
 http.workspace = true
 regex.workspace = true
 serde.workspace = true
