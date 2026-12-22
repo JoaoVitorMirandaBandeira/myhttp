@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::{base::Button, prelude::*, *};
 
 use crate::{
-    HttpMethod, NARROW_WIDTH, Section, TabKey, Workbench, action,
+    HttpMethod, NARROW_WIDTH, Section, TabKey, Workbench, action, adjacent_index,
     dialog::{CHOICES_CONTEXT, Dialog, NameTarget, PickConfirm, PickNext, PickPrevious},
     dot, method_label,
     store::{Change, Destination, Direction, MovedFolder, Node, NodeRef},
@@ -16,14 +16,18 @@ actions!(arvore, [RenameNode, DeleteNode, OpenNodeMenu]);
 
 const TREE_CONTEXT: &str = "MyhttpTree";
 
-pub fn bind_keys(cx: &mut App) {
+pub fn bindings() -> [KeyBinding; 4] {
     let context = Some(TREE_CONTEXT);
-    cx.bind_keys([
+    [
         KeyBinding::new("f2", RenameNode, context),
         KeyBinding::new("delete", DeleteNode, context),
         KeyBinding::new("menu", OpenNodeMenu, context),
         KeyBinding::new("shift-f10", OpenNodeMenu, context),
-    ]);
+    ]
+}
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(bindings());
 }
 
 struct Menu {
@@ -73,6 +77,7 @@ pub struct TreeState {
     menu: Option<Menu>,
     menu_focus: FocusHandle,
     menu_scroll: ScrollHandle,
+    scroll: ScrollHandle,
     /// Coleções e pastas recolhidas, pelo ID da coleção; caminho vazio é a própria.
     closed: HashSet<(String, String)>,
 }
@@ -85,12 +90,18 @@ impl TreeState {
             menu: None,
             menu_focus: cx.focus_handle(),
             menu_scroll: ScrollHandle::new(),
+            scroll: ScrollHandle::new(),
             closed: HashSet::new(),
         }
     }
 
     pub fn close_menu(&mut self) -> bool {
         self.menu.take().is_some()
+    }
+
+    pub fn reset_search(&mut self) {
+        self.selected = None;
+        self.scroll.scroll_to_top_of_item(0);
     }
 
     pub fn folder_moved(&mut self, moved: &MovedFolder) {
@@ -115,6 +126,34 @@ impl TreeState {
         if created.is_some() {
             self.selected = created;
         }
+    }
+}
+
+enum TreeRow<'a> {
+    Folder { node: &'a Node, open: bool },
+    Request { index: usize, draft: Option<usize> },
+}
+
+fn matches_request(filter: &str, name: &str, method: &str, folder: &str, url: &str) -> bool {
+    let filter = filter.trim().to_lowercase();
+    if filter.is_empty() {
+        return true;
+    }
+    let compact_folder = folder.replace(" / ", "/");
+    [name, method, folder, &compact_folder, url]
+        .iter()
+        .any(|field| field.to_lowercase().contains(&filter))
+}
+
+fn search_target(
+    current: Option<usize>,
+    len: usize,
+    forward: Option<bool>,
+    searching: bool,
+) -> Option<usize> {
+    match forward {
+        Some(forward) => adjacent_index(current, len, forward),
+        None => current.or((searching && len > 0).then_some(0)),
     }
 }
 
@@ -340,14 +379,16 @@ impl Workbench {
 
     pub fn collection_tree(&self, cx: &Context<Self>) -> Stateful<Div> {
         let filter = self.filter.read(cx).value().trim().to_lowercase();
-        let open = open_drafts(self.drafts.iter().map(|draft| (draft.slot, draft.removed)));
-        let mut rows = Vec::new();
-        for (collection, node) in self.store.tree().iter().enumerate() {
-            rows.extend(self.folder_rows(collection, node, 0, &filter, &open, cx));
-        }
+        let rows = self.tree_rows(&filter, cx);
         let empty = rows.is_empty();
         div()
             .id("collection-tree")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.tree.scroll)
+            .px(px(6.))
+            .pb_3()
             .key_context(TREE_CONTEXT)
             .track_focus(&self.tree.focus)
             // Com o foco na própria árvore, os atalhos valem para o item selecionado.
@@ -368,7 +409,14 @@ impl Workbench {
             }))
             .flex()
             .flex_col()
-            .children(rows)
+            .children(rows.into_iter().map(|(collection, depth, row)| match row {
+                TreeRow::Folder { node, open } => {
+                    self.folder_line(collection, node, depth, open, cx)
+                }
+                TreeRow::Request { index, draft } => {
+                    self.request_line(collection, index, depth, draft, cx)
+                }
+            }))
             .when(empty, |tree| {
                 tree.child(
                     div()
@@ -383,30 +431,114 @@ impl Workbench {
             })
     }
 
-    /// Linhas de uma coleção ou pasta. Na busca, some o que não tem resultado.
-    fn folder_rows(
+    pub fn navigate_search(
+        &mut self,
+        forward: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let filter = self.filter.read(cx).value().trim().to_lowercase();
+        let results: Vec<_> = self
+            .tree_rows(&filter, cx)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row_index, (collection, _, row))| match row {
+                TreeRow::Request { index, .. } => Some((row_index, collection, index)),
+                TreeRow::Folder { .. } => None,
+            })
+            .collect();
+        let id_of = |c: usize, i: usize| &self.store.workspace().collections[c].requests[i].id;
+        let current = match self.tree.selected.as_ref() {
+            Some(NodeRef::Request(id)) => results.iter().position(|&(_, c, i)| id_of(c, i) == id),
+            _ => None,
+        };
+        let Some(&(row_index, collection, index)) =
+            search_target(current, results.len(), forward, !filter.is_empty())
+                .and_then(|next| results.get(next))
+        else {
+            return;
+        };
+        self.tree.selected = Some(NodeRef::Request(id_of(collection, index).clone()));
+        self.tree.scroll.scroll_to_item(row_index);
+        if forward.is_none() {
+            self.open_request(collection, index, window, cx);
+            self.focus.focus(window, cx);
+        } else {
+            self.section = Section::Collections;
+            self.narrow_sidebar = window.viewport_size().width < px(NARROW_WIDTH);
+        }
+        cx.notify();
+    }
+
+    fn tree_rows(&self, filter: &str, cx: &App) -> Vec<(usize, usize, TreeRow<'_>)> {
+        let drafts = open_drafts(self.drafts.iter().map(|draft| (draft.slot, draft.removed)));
+        let mut rows = Vec::new();
+        for (collection, node) in self.store.tree().iter().enumerate() {
+            self.folder_rows(collection, node, 0, (filter, &drafts), cx, &mut rows);
+        }
+        rows
+    }
+
+    /// A busca abre as pastas que contêm resultados e mantém a ordem da árvore.
+    fn folder_rows<'a>(
+        &'a self,
+        collection: usize,
+        node: &'a Node,
+        depth: usize,
+        (filter, drafts): (&str, &HashMap<(usize, usize), usize>),
+        cx: &App,
+        rows: &mut Vec<(usize, usize, TreeRow<'a>)>,
+    ) {
+        let searching = !filter.is_empty();
+        let source = &self.store.workspace().collections[collection];
+        let open = searching
+            || !self
+                .tree
+                .closed
+                .contains(&(source.id.clone(), node.path.clone()));
+        let start = rows.len();
+        rows.push((collection, depth, TreeRow::Folder { node, open }));
+        if !open {
+            return;
+        }
+        for folder in &node.folders {
+            self.folder_rows(collection, folder, depth + 1, (filter, drafts), cx, rows);
+        }
+        for &index in &node.requests {
+            let draft = drafts.get(&(collection, index)).copied();
+            let matches = !searching
+                || match draft {
+                    Some(id) => matches_request(
+                        filter,
+                        &self.drafts[id].name.read(cx).value(),
+                        self.drafts[id].method.as_str(),
+                        &node.path,
+                        &self.drafts[id].url.read(cx).value(),
+                    ),
+                    None => {
+                        let req = &source.requests[index];
+                        matches_request(filter, &req.name, &req.method, &node.path, &req.url)
+                    }
+                };
+            if matches {
+                rows.push((collection, depth + 1, TreeRow::Request { index, draft }));
+            }
+        }
+        if searching && rows.len() == start + 1 {
+            rows.pop();
+        }
+    }
+
+    fn folder_line(
         &self,
         collection: usize,
         node: &Node,
         depth: usize,
-        filter: &str,
-        open: &HashMap<(usize, usize), usize>,
+        open: bool,
         cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
-        let searching = !filter.is_empty();
+    ) -> AnyElement {
         let collection_id = &self.store.workspace().collections[collection].id;
-        let mut children = Vec::new();
-        for folder in &node.folders {
-            children.extend(self.folder_rows(collection, folder, depth + 1, filter, open, cx));
-        }
-        for &index in &node.requests {
-            children.extend(self.request_line(collection, index, depth + 1, filter, open, cx));
-        }
-        if searching && children.is_empty() {
-            return Vec::new();
-        }
         let key = (collection_id.clone(), node.path.clone());
-        let open = searching || !self.tree.closed.contains(&key);
         let item = if depth == 0 {
             NodeRef::Collection(collection_id.clone())
         } else {
@@ -431,11 +563,7 @@ impl Workbench {
             this.keep_tree_focus(window, cx);
             cx.notify();
         }));
-        let mut rows = vec![self.node_row(item, header, cx)];
-        if open {
-            rows.extend(children);
-        }
-        rows
+        self.node_row(item, header, cx)
     }
 
     fn request_line(
@@ -443,12 +571,10 @@ impl Workbench {
         collection: usize,
         index: usize,
         depth: usize,
-        filter: &str,
-        open: &HashMap<(usize, usize), usize>,
+        open: Option<usize>,
         cx: &Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> AnyElement {
         let request = &self.store.workspace().collections[collection].requests[index];
-        let open = open.get(&(collection, index)).copied();
         let (name, method, dirty) = match open {
             Some(id) => {
                 let draft = &self.drafts[id];
@@ -465,9 +591,6 @@ impl Workbench {
                 false,
             ),
         };
-        if !name.to_lowercase().contains(filter) {
-            return None;
-        }
         let item = NodeRef::Request(request.id.clone());
         let active = open.is_some_and(|id| self.active == Some(TabKey::Request(id)));
         let clicked = item.clone();
@@ -484,7 +607,7 @@ impl Workbench {
             this.tree.selected = Some(clicked.clone());
             this.keep_tree_focus(window, cx);
         }));
-        Some(self.node_row(item, button, cx))
+        self.node_row(item, button, cx)
     }
 
     /// A linha com o que o teclado e o botão direito alcançam nela.
@@ -496,6 +619,7 @@ impl Workbench {
         div()
             .flex()
             .flex_col()
+            .flex_none()
             .rounded(px(6.))
             .when(selected, |row| row.bg(rgb(BG_ROW_HOVER)))
             .on_action(cx.listener(move |this, _: &RenameNode, window, cx| {
@@ -649,7 +773,7 @@ fn tree_button(id: impl Into<ElementId>, expanded: bool, label: impl Into<Shared
 
 #[cfg(test)]
 mod tests {
-    use super::open_drafts;
+    use super::{matches_request, open_drafts, search_target};
 
     #[test]
     fn open_drafts_indexes_the_first_open_tab_of_each_slot() {
@@ -663,5 +787,42 @@ mod tests {
         assert_eq!(open.get(&(0, 1)), Some(&0));
         assert_eq!(open.get(&(1, 0)), Some(&3));
         assert_eq!(open.get(&(1, 1)), None);
+    }
+
+    #[test]
+    fn busca_encontra_nome_metodo_caminho_e_url() {
+        let matches = |filter| {
+            matches_request(
+                filter,
+                "Catálogo",
+                "PATCH",
+                "Operações / Estoque",
+                "https://example.test/v2/itens",
+            )
+        };
+        for filter in [
+            "catálogo",
+            "PATCH",
+            "pat",
+            "operações / estoque",
+            "operações/estoque",
+            "example.test/v2",
+            "itens",
+        ] {
+            assert!(matches(filter), "{filter}");
+        }
+        assert!(!matches("clientes"));
+    }
+
+    #[test]
+    fn selecao_na_busca_usa_setas_e_enter() {
+        assert_eq!(search_target(None, 3, Some(true), true), Some(0));
+        assert_eq!(search_target(Some(0), 3, Some(true), true), Some(1));
+        assert_eq!(search_target(None, 3, Some(false), false), Some(2));
+        assert_eq!(search_target(None, 3, None, true), Some(0));
+        assert_eq!(search_target(Some(1), 3, None, true), Some(1));
+        assert_eq!(search_target(None, 3, None, false), None);
+        assert_eq!(search_target(Some(1), 3, None, false), Some(1));
+        assert_eq!(search_target(None, 0, None, true), None);
     }
 }

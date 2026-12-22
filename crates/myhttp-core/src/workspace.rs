@@ -78,6 +78,8 @@ pub struct Request {
     pub params: String,
     pub body_type: BodyType,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<Upload>,
     pub auth_type: AuthType,
     pub auth_name: String,
     pub auth_value: String,
@@ -86,6 +88,74 @@ pub struct Request {
     pub variables: Variables,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Corpo enviado por streaming a partir de arquivo único ou formulário `multipart/form-data`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Upload {
+    File {
+        path: String,
+    },
+    Multipart {
+        #[serde(default)]
+        fields: Vec<UploadField>,
+    },
+}
+
+/// Campo ordenado de um formulário multipart persistido no workspace.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UploadField {
+    Text {
+        name: String,
+        #[serde(default)]
+        value: String,
+    },
+    File {
+        name: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_type: Option<String>,
+    },
+}
+
+impl fmt::Debug for Upload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File { path } => formatter.debug_struct("File").field("path", path).finish(),
+            Self::Multipart { fields } => formatter
+                .debug_struct("Multipart")
+                .field("fields", fields)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for UploadField {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text { name, .. } => formatter
+                .debug_struct("Text")
+                .field("name", name)
+                .field("value", &"[REDACTED]")
+                .finish(),
+            Self::File {
+                name,
+                path,
+                file_name,
+                content_type,
+            } => formatter
+                .debug_struct("File")
+                .field("name", name)
+                .field("path", path)
+                .field("file_name", file_name)
+                .field("content_type", content_type)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +219,8 @@ pub enum WorkspaceError {
     Read(#[from] std::io::Error),
     #[error("O workspace contém JSON inválido ou campos incompatíveis.")]
     Invalid,
+    #[error("Campo desconhecido em upload: {0}.")]
+    UnknownUploadField(String),
     #[error("Versão do workspace incompatível: {0}. Versões aceitas: 1 e 2.")]
     Version(u64),
 }
@@ -175,10 +247,19 @@ pub(crate) fn parse_workspace(
     if !matches!(version, LEGACY_VERSION | CURRENT_VERSION) {
         return Err(WorkspaceError::Version(version));
     }
-    let mut workspace: Workspace =
-        serde_json::from_slice(bytes).map_err(|_| WorkspaceError::Invalid)?;
+    let mut workspace: Workspace = serde_json::from_slice(bytes).map_err(parse_error)?;
     workspace.extra.remove("version");
     Ok((workspace, version, document))
+}
+
+fn parse_error(error: serde_json::Error) -> WorkspaceError {
+    let message = error.to_string();
+    if let Some(rest) = message.strip_prefix("unknown field `")
+        && let Some((field, _)) = rest.split_once('`')
+    {
+        return WorkspaceError::UnknownUploadField(field.to_owned());
+    }
+    WorkspaceError::Invalid
 }
 
 #[derive(Serialize)]

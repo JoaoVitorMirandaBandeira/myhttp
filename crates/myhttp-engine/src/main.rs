@@ -1,3 +1,6 @@
+mod collection;
+mod junit;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
@@ -8,16 +11,16 @@ use std::time::Duration;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use myhttp_core::{
     ImportNote, ImportedItem, MAX_OPENAPI_BYTES, Migration, OpenApiError, OperationStatus,
-    PrepareError, PreparedRequest, SaveError, Workspace, export_insomnia, import_insomnia,
-    import_openapi, import_postman, migrate_workspace,
+    PrepareError, PreparedField, PreparedRequest, PreparedUpload, SaveError, Workspace,
+    export_insomnia, import_insomnia, import_openapi, import_postman, migrate_workspace,
 };
 use myhttp_secrets::{
     LinuxKeyringStore, Redactor, SECRET_REF_PREFIX, SanitizedExport, SecretRef, SecretResolver,
     SecretStore, VaultStatus, plan_workspace_migration, sanitize_workspace_for_export,
 };
 use myhttp_transport::{
-    CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, RedirectPolicy, TransportClient,
-    TransportError, TransportOptions,
+    CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, MultipartField, RedirectPolicy,
+    TransportClient, TransportError, TransportOptions, UploadBody, is_valid_mime,
 };
 use serde::Serialize;
 
@@ -82,7 +85,16 @@ fn command() -> Command {
         .subcommand(Command::new("export-insomnia").about(
             "Escreve no stdout o JSON v4 do Insomnia, sem credenciais, e as perdas no stderr.",
         ))
-        .subcommand(Command::new("inspect").about("Valida o formato sem gravar ou enviar tráfego."))
+        .subcommand(
+            Command::new("inspect")
+                .about("Valida o formato sem gravar ou enviar tráfego.")
+                .arg(
+                    Arg::new("list")
+                        .long("list")
+                        .help("Lista IDs e nomes de requisições e ambientes.")
+                        .action(ArgAction::SetTrue),
+                ),
+        )
         .subcommand(
             Command::new("migrate").about("Migra do formato v1 para v2 e guarda um backup."),
         )
@@ -95,36 +107,47 @@ fn command() -> Command {
             Command::new("send")
                 .about("Envia a requisição preparada usando o motor HTTP em Rust.")
                 .arg(Arg::new("request-id").required(true))
-                .arg(
-                    Arg::new("timeout-ms")
-                        .long("timeout-ms")
-                        .value_name("MS")
-                        .value_parser(value_parser!(u64)),
-                )
-                .arg(
-                    Arg::new("connect-timeout-ms")
-                        .long("connect-timeout-ms")
-                        .value_name("MS")
-                        .value_parser(value_parser!(u64)),
-                )
-                .arg(
-                    Arg::new("max-body-bytes")
-                        .long("max-body-bytes")
-                        .value_name("BYTES")
-                        .value_parser(value_parser!(usize)),
-                )
-                .arg(
-                    Arg::new("follow-redirects")
-                        .long("follow-redirects")
-                        .action(ArgAction::SetTrue),
-                )
-                .arg(
-                    Arg::new("max-redirects")
-                        .long("max-redirects")
-                        .value_name("N")
-                        .value_parser(value_parser!(usize)),
-                )
+                .arg(environment_arg())
+                .args(transport_args())
                 .arg(Arg::new("json").long("json").action(ArgAction::SetTrue)),
+        )
+        .subcommand(
+            Command::new("run")
+                .about("Executa um plano de coleção, com asserções e relatórios para CI.")
+                .arg(
+                    Arg::new("plan")
+                        .value_name("PLANO_JSON")
+                        .value_parser(value_parser!(PathBuf))
+                        .required(true),
+                )
+                .arg(
+                    Arg::new("data")
+                        .long("data")
+                        .value_name("CSV_OU_JSON")
+                        .help("Dados de teste; cada linha é uma iteração.")
+                        .value_parser(value_parser!(PathBuf)),
+                )
+                .arg(environment_arg())
+                .arg(
+                    Arg::new("review")
+                        .long("review")
+                        .help("Mostra o que seria executado, sem enviar nada.")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with_all(["report-json", "report-junit"]),
+                )
+                .arg(
+                    Arg::new("report-json")
+                        .long("report-json")
+                        .value_name("ARQUIVO")
+                        .value_parser(value_parser!(PathBuf)),
+                )
+                .arg(
+                    Arg::new("report-junit")
+                        .long("report-junit")
+                        .value_name("ARQUIVO")
+                        .value_parser(value_parser!(PathBuf)),
+                )
+                .args(transport_args()),
         )
         .subcommand(
             Command::new("secrets")
@@ -145,6 +168,88 @@ fn command() -> Command {
                         .about("Exporta o JSON do workspace removendo valores sensíveis que não sejam referências."),
                 ),
         )
+}
+
+fn environment_arg() -> Arg {
+    Arg::new("environment")
+        .long("environment")
+        .value_name("NOME_OU_ID")
+        .help("Ambiente a usar, por ID ou nome.")
+}
+
+/// Opções lidas por `build_transport_options`.
+fn transport_args() -> [Arg; 5] {
+    [
+        Arg::new("timeout-ms")
+            .long("timeout-ms")
+            .value_name("MS")
+            .value_parser(value_parser!(u64)),
+        Arg::new("connect-timeout-ms")
+            .long("connect-timeout-ms")
+            .value_name("MS")
+            .value_parser(value_parser!(u64)),
+        Arg::new("max-body-bytes")
+            .long("max-body-bytes")
+            .value_name("BYTES")
+            .value_parser(value_parser!(usize)),
+        Arg::new("follow-redirects")
+            .long("follow-redirects")
+            .action(ArgAction::SetTrue),
+        Arg::new("max-redirects")
+            .long("max-redirects")
+            .value_name("N")
+            .value_parser(value_parser!(usize)),
+    ]
+}
+
+/// ID do ambiente indicado pelo ID ou, na falta dele, pelo nome.
+fn find_environment(workspace: &Workspace, wanted: &str) -> Result<String, String> {
+    // Uma variável de CI não definida não pode virar execução sem ambiente.
+    if wanted.is_empty() {
+        return Err("O valor de `--environment` está vazio.".into());
+    }
+    let environments = &workspace.environments;
+    if let Some(found) = environments.iter().find(|item| item.id == wanted) {
+        return Ok(found.id.clone());
+    }
+    let mut named = environments.iter().filter(|item| item.name == wanted);
+    match (named.next(), named.next()) {
+        (Some(found), None) => Ok(found.id.clone()),
+        (None, _) => Err("Ambiente não encontrado pelo ID nem pelo nome.".into()),
+        _ => Err("Mais de um ambiente tem esse nome; use o ID.".into()),
+    }
+}
+
+/// Impede que um texto do workspace ou de uma resposta quebre linhas ou controle o terminal.
+fn one_line(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
+fn list(workspace: &Workspace) {
+    for collection in &workspace.collections {
+        println!("Coleção {}", one_line(&collection.name));
+        for request in &collection.requests {
+            let folder = if request.folder.is_empty() {
+                String::new()
+            } else {
+                format!("{} / ", request.folder)
+            };
+            println!(
+                "  {}\t{}\t{}",
+                one_line(&request.id),
+                one_line(&request.method),
+                one_line(&format!("{folder}{}", request.name))
+            );
+        }
+    }
+    println!("Ambientes");
+    for environment in &workspace.environments {
+        println!(
+            "  {}\t{}",
+            one_line(&environment.id),
+            one_line(&environment.name)
+        );
+    }
 }
 
 fn require_workspace_path(args: &ArgMatches) -> Result<&Path, String> {
@@ -181,11 +286,11 @@ fn format_transport_error(error: &TransportError) -> String {
 fn prepare_with_secrets(
     workspace: &Workspace,
     id: &str,
-) -> Result<(PreparedRequest, Redactor), String> {
+) -> Result<(PreparedRequest, Option<PreparedUpload>, Redactor), String> {
     let mut resolver = None;
     let mut secrets = BTreeMap::new();
-    let mut request = workspace
-        .prepare_with_secrets(id, |value| {
+    let (mut request, upload) = workspace
+        .prepare_upload_with_secrets(id, |value| {
             let (scheme, reference) = match value.split_once(' ') {
                 Some((scheme, rest))
                     if (scheme.eq_ignore_ascii_case("bearer")
@@ -245,21 +350,50 @@ fn prepare_with_secrets(
             value.set_sensitive(true);
         }
     }
-    Ok((request, redactor))
+    Ok((request, upload, redactor))
+}
+
+fn to_upload_body(upload: PreparedUpload) -> UploadBody {
+    match upload {
+        PreparedUpload::File(path) => UploadBody::File(path),
+        PreparedUpload::Multipart(fields) => UploadBody::Multipart(
+            fields
+                .into_iter()
+                .map(|field| match field {
+                    PreparedField::Text { name, value } => MultipartField::Text { name, value },
+                    PreparedField::File {
+                        name,
+                        path,
+                        file_name,
+                        content_type,
+                    } => MultipartField::File {
+                        name,
+                        path,
+                        file_name,
+                        content_type,
+                    },
+                })
+                .collect(),
+        ),
+    }
 }
 
 fn run_send(workspace: &Workspace, options: &ArgMatches) -> Result<(), String> {
     let id = options
         .get_one::<String>("request-id")
         .expect("ID é obrigatório");
-    let (prepared, redactor) = prepare_with_secrets(workspace, id)?;
+    let (prepared, upload, redactor) = prepare_with_secrets(workspace, id)?;
     let transport_options = build_transport_options(options);
     let client =
         TransportClient::new(transport_options).map_err(|err| format_transport_error(&err))?;
     let runtime = HttpRuntime::new().map_err(|err| format_transport_error(&err))?;
-    let response = runtime
-        .send_blocking(&client, &prepared, CancelHandle::new())
-        .map_err(|err| redactor.redact_text(&format_transport_error(&err)))?;
+    let response = match upload.map(to_upload_body) {
+        Some(upload_body) => {
+            runtime.send_upload_blocking(&client, &prepared, &upload_body, CancelHandle::new())
+        }
+        None => runtime.send_blocking(&client, &prepared, CancelHandle::new()),
+    }
+    .map_err(|err| redactor.redact_text(&format_transport_error(&err)))?;
 
     let elapsed_ms = u64::try_from(response.timing.total.as_millis()).unwrap_or(u64::MAX);
     let ttfb_ms = u64::try_from(response.timing.ttfb.as_millis()).unwrap_or(u64::MAX);
@@ -429,21 +563,49 @@ fn run(args: ArgMatches) -> Result<(), String> {
         }
         return Ok(());
     }
-    let workspace = Workspace::load(path).map_err(|err| err.to_string())?;
+    let mut workspace = Workspace::load(path).map_err(|err| err.to_string())?;
     match args.subcommand() {
         Some(("check", options)) => {
             let id = options
                 .get_one::<String>("request-id")
                 .expect("ID é obrigatório");
-            let (request, _) = prepare_with_secrets(&workspace, id)?;
-            let body_size = request.body.as_ref().map_or(0, Vec::len);
-            println!(
-                "{} · {} cabeçalho(s) · {body_size} bytes no corpo · pronta.",
-                request.method,
-                request.headers.len()
-            );
+            let (request, upload, _) = prepare_with_secrets(&workspace, id)?;
+            if let Some(upload) = &upload {
+                validate_upload(upload)?;
+            }
+            match upload {
+                Some(PreparedUpload::File(_)) => {
+                    println!(
+                        "{} · {} cabeçalho(s) · arquivo de upload · pronta.",
+                        request.method,
+                        request.headers.len()
+                    );
+                }
+                Some(PreparedUpload::Multipart(fields)) => {
+                    println!(
+                        "{} · {} cabeçalho(s) · {} campo(s) multipart · pronta.",
+                        request.method,
+                        request.headers.len(),
+                        fields.len()
+                    );
+                }
+                None => {
+                    let body_size = request.body.as_ref().map_or(0, Vec::len);
+                    println!(
+                        "{} · {} cabeçalho(s) · {body_size} bytes no corpo · pronta.",
+                        request.method,
+                        request.headers.len()
+                    );
+                }
+            }
         }
-        Some(("send", options)) => run_send(&workspace, options)?,
+        Some(("send", options)) => {
+            if let Some(wanted) = options.get_one::<String>("environment") {
+                workspace.active_environment = find_environment(&workspace, wanted)?;
+            }
+            run_send(&workspace, options)?;
+        }
+        Some(("inspect", options)) if options.get_flag("list") => list(&workspace),
         _ => {
             let requests: usize = workspace
                 .collections
@@ -456,6 +618,46 @@ fn run(args: ArgMatches) -> Result<(), String> {
                 workspace.environments.len()
             );
         }
+    }
+    Ok(())
+}
+
+fn validate_upload(upload: &PreparedUpload) -> Result<(), String> {
+    match upload {
+        PreparedUpload::File(path) => check_upload_file(path),
+        PreparedUpload::Multipart(fields) => {
+            for field in fields {
+                if let PreparedField::File {
+                    content_type: Some(mime),
+                    ..
+                } = field
+                    && !is_valid_mime(mime)
+                {
+                    return Err(
+                        "MIME inválido em um campo de upload; use o formato tipo/subtipo.".into(),
+                    );
+                }
+            }
+            for field in fields {
+                if let PreparedField::File { path, .. } = field {
+                    check_upload_file(path)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_upload_file(path: &Path) -> Result<(), String> {
+    let metadata = std::fs::metadata(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => "Arquivo de upload não encontrado.".to_owned(),
+        std::io::ErrorKind::PermissionDenied => {
+            "Sem permissão para acessar um arquivo de upload.".to_owned()
+        }
+        _ => "Não foi possível acessar um arquivo de upload.".to_owned(),
+    })?;
+    if !metadata.is_file() {
+        return Err("O caminho de um upload não é um arquivo regular.".into());
     }
     Ok(())
 }
@@ -585,7 +787,12 @@ fn save_new(workspace: &Workspace, destination: &Path) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    if let Err(error) = run(command().get_matches()) {
+    let args = command().get_matches();
+    // `run` tem códigos de saída próprios.
+    if let Some(("run", options)) = args.subcommand() {
+        return collection::execute(&args, options);
+    }
+    if let Err(error) = run(args) {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }
