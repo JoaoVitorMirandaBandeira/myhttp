@@ -25,6 +25,12 @@ pub enum SecretLocation {
         request_name: String,
         auth_type: String,
     },
+    DraftRequestAuth {
+        draft_id: String,
+        request_id: String,
+        request_name: String,
+        auth_type: String,
+    },
     EnvironmentVariable {
         environment_id: String,
         environment_name: String,
@@ -81,6 +87,9 @@ enum TargetSlot {
     RequestAuth {
         collection_index: usize,
         request_index: usize,
+    },
+    DraftRequestAuth {
+        draft_index: usize,
     },
     EnvironmentVar {
         environment_index: usize,
@@ -296,6 +305,58 @@ fn scan_workspace(document: &Value) -> Result<(Vec<FoundSecret>, usize), SecretE
         }
     }
 
+    if let Some(drafts) = document.get("drafts").and_then(Value::as_array) {
+        for (draft_idx, draft) in drafts.iter().enumerate() {
+            let Some(draft_obj) = draft.as_object() else {
+                continue;
+            };
+            let Some(request) = draft_obj.get("request").and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(draft_id) = draft_obj.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let req_id = str_or(request.get("id"), &format!("draft-{draft_idx}"));
+            let req_name = str_or(request.get("name"), &req_id);
+            let auth_type = str_or(request.get("auth_type"), "Nenhuma");
+            if auth_type == "Nenhuma" {
+                continue;
+            }
+            let Some(raw) = request.get("auth_value").and_then(Value::as_str) else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            if SecretRef::parse(raw).is_ok() {
+                already_migrated += 1;
+                continue;
+            }
+            let id = format!("draft:{draft_id}:auth");
+            let suggested_ref = unique_keyring_ref(&id, &mut used_ref_ids)?;
+            found.push(FoundSecret {
+                candidate: MigrationCandidate {
+                    id,
+                    location: SecretLocation::DraftRequestAuth {
+                        draft_id: draft_id.to_owned(),
+                        request_id: req_id,
+                        request_name: req_name.clone(),
+                        auth_type: auth_type.clone(),
+                    },
+                    suggested_ref,
+                    masked_preview: mask_secret_str(raw),
+                    reason: format!(
+                        "Credencial `{auth_type}` em texto claro no rascunho `{draft_id}`."
+                    ),
+                },
+                plaintext: SecretValue::new(raw),
+                target: TargetSlot::DraftRequestAuth {
+                    draft_index: draft_idx,
+                },
+            });
+        }
+    }
+
     if let Some(environments) = document.get("environments").and_then(Value::as_array) {
         for (env_idx, environment) in environments.iter().enumerate() {
             let env_id = str_or(environment.get("id"), &format!("env-{env_idx}"));
@@ -388,6 +449,15 @@ fn apply_reference(
                 .and_then(Value::as_object_mut)
                 .ok_or(SecretError::InvalidWorkspace)?;
             vars.insert(key.clone(), ref_value);
+        }
+        TargetSlot::DraftRequestAuth { draft_index } => {
+            let slot = document
+                .get_mut("drafts")
+                .and_then(|v| v.get_mut(*draft_index))
+                .and_then(|v| v.get_mut("request"))
+                .and_then(|v| v.get_mut("auth_value"))
+                .ok_or(SecretError::InvalidWorkspace)?;
+            *slot = ref_value;
         }
     }
     Ok(())

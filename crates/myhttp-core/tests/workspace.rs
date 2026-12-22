@@ -146,6 +146,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                 extra: Default::default(),
                 id: "col-1".into(),
                 name: "Principal".into(),
+                folders: Vec::new(),
                 variables: BTreeMap::from([
                     ("host".into(), "https://col.invalid".into()),
                     ("shared".into(), "from-col".into()),
@@ -231,6 +232,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
             Collection {
                 id: "col-2".into(),
                 name: "Vazia".into(),
+                folders: Vec::new(),
                 variables: BTreeMap::new(),
                 extra: Default::default(),
                 requests: Vec::new(),
@@ -305,6 +307,7 @@ fn matches_python_core_preparation_equivalence() {
         collections: vec![Collection {
             id: "c1".into(),
             name: "Equivalence".into(),
+            folders: Vec::new(),
             variables: BTreeMap::new(),
             extra: Default::default(),
             requests: vec![

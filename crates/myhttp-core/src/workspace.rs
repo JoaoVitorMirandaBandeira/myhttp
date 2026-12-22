@@ -29,8 +29,18 @@ pub struct Workspace {
 pub struct Collection {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Folder>,
     pub requests: Vec<Request>,
     pub variables: Variables,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: String,
+    pub path: String,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }

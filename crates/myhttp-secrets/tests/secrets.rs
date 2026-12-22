@@ -309,3 +309,60 @@ fn reviewable_migration_plans_applies_selectively_and_preserves_on_vault_failure
     let third = apply_workspace_migration(&workspace_path, None, &store).unwrap();
     assert_eq!(third.migrated_count, 0);
 }
+
+#[test]
+fn migration_and_sanitization_cover_recognized_drafts_list_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_path = dir.path().join("workspace.json");
+
+    let doc = json!({
+        "version": 2,
+        "active_environment": "",
+        "environments": [],
+        "collections": [],
+        "drafts": [
+            {
+                "id": "d1",
+                "collection_id": "c1",
+                "request": {
+                    "id": "r1",
+                    "name": "Req",
+                    "method": "GET",
+                    "url": "https://example.invalid",
+                    "headers": "",
+                    "params": "",
+                    "body_type": "Nenhum",
+                    "body": "",
+                    "auth_type": "Bearer",
+                    "auth_name": "",
+                    "auth_value": "draft-secret-token-1234",
+                    "folder": ""
+                }
+            },
+            {"unknown": true}
+        ]
+    });
+    let bytes = serde_json::to_vec_pretty(&doc).unwrap();
+    std::fs::write(&workspace_path, &bytes).unwrap();
+
+    let plan = plan_workspace_migration(&bytes, Some(&workspace_path)).unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(plan.candidates[0].id, "draft:d1:auth");
+
+    let store = MemorySecretStore::new();
+    let outcome = apply_workspace_migration(&workspace_path, None, &store).unwrap();
+    assert_eq!(outcome.migrated_count, 1);
+
+    let updated: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&workspace_path).unwrap()).unwrap();
+    let reference = updated["drafts"][0]["request"]["auth_value"]
+        .as_str()
+        .unwrap();
+    assert!(reference.starts_with("myhttp-secret://keyring/"));
+    assert_eq!(updated["drafts"][1]["unknown"], true);
+
+    let sanitized = sanitize_workspace_for_export(&updated);
+    let exported = serde_json::to_string(&sanitized.document).unwrap();
+    assert!(!exported.contains("draft-secret-token-1234"));
+    assert!(exported.contains("myhttp-secret://keyring/"));
+}

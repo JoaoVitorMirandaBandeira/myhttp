@@ -83,6 +83,7 @@ pub fn import_postman_value(data: &Value) -> Result<PostmanImport, ImportError> 
         item: ImportedItem::Collection(Collection {
             id: new_id(),
             name: collection_name,
+            folders: Vec::new(),
             requests,
             variables,
             extra: Default::default(),
