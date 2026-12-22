@@ -55,7 +55,7 @@ O pacote não tem scripts de instalação nem de remoção e não apaga nada da 
 
 A janela Rust grava o workspace em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/desktop.json`. Para usar outro arquivo, passe o caminho como primeiro argumento: `myhttp-desktop caminho.json`. Se o arquivo ainda não existe, a janela mostra exemplos em memória e o cria no primeiro salvamento, já com os exemplos.
 
-A gravação acontece quando você usa **Salvar** ou Ctrl+S. São gravados a requisição ou o ambiente da aba atual e a troca de ambiente ativo, se houver. Sem aba aberta, Ctrl+S grava só essa troca. Não há salvamento automático: o que não foi salvo se perde ao fechar. O histórico dos envios reais é gravado à parte, um arquivo por caminho de workspace, em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/history/`. **Salvar corpo** grava a resposta à parte, no caminho que você escolher.
+A gravação acontece quando você usa **Salvar** ou Ctrl+S. São gravados a requisição ou o ambiente da aba atual e a troca de ambiente ativo, se houver. Sem aba aberta, Ctrl+S grava só essa troca. Requisições têm rascunho automático, gravado 2 s após a última edição. Edições em ambientes, coleções e pastas não têm rascunho: sem **Salvar** ou Ctrl+S, se perdem ao fechar. O histórico dos envios reais é gravado à parte, um arquivo por caminho de workspace, em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/history/`. **Salvar corpo** grava a resposta à parte, no caminho que você escolher.
 
 A janela mostra um erro e não grava se não conseguiu ler o arquivo, se ele mudou no disco depois de aberto ou se a edição tem algo que o formato não representa.
 

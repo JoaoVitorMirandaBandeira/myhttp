@@ -1,0 +1,127 @@
+# Guia de uso da janela Rust
+
+Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python nem a linha de comando do motor.
+
+**A janela abre em simulação.** Nesse modo as respostas são fictícias e nada sai do computador. Para enviar de verdade, clique no botão **Modo: simulação**, na barra superior, até ele mostrar **Modo: HTTP real**. O modo não é guardado: ao reabrir, a janela volta à simulação. Rede e OAuth 2 só valem em HTTP real; o cofre só é lido nele, e o histórico só guarda envios reais.
+
+## Começar
+
+- Para instalar e abrir pelo menu, veja [instalação no Linux](instalacao-linux.md). Para rodar do código, instale antes as bibliotecas do workflow (`build-essential`, `pkg-config`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxcb1-dev`, `libx11-dev`, `libwayland-dev`, `libfontconfig-dev`, `libfreetype-dev` e `libvulkan-dev`) e, na raiz do projeto, rode `CARGO_TARGET_DIR=target/desktop-prototype cargo run --locked --manifest-path prototypes/desktop/Cargo.toml`.
+- O workspace fica em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/desktop.json`. Sem esse arquivo, a janela abre com **Demo API** e os ambientes **Local** e **Produção**, e cria o arquivo no primeiro salvamento.
+- Sem diretório de dados, o salvamento fica bloqueado e a janela mostra um erro.
+- Em **Coleções**, **+ Coleção** cria uma coleção e **+** cria uma requisição. O menu de contexto (botão direito, `Menu` ou `Shift+F10`) tem **Nova requisição**, **Nova pasta**, **Variáveis e autenticação**, **Renomear (F2)**, **Duplicar**, **Mover para cima**, **Mover para baixo**, **Mover para…** e **Excluir (Delete)**, que pede confirmação. Nome de pasta não pode conter ` / `.
+- A busca no topo filtra requisições por nome, método, pasta ou URL, sem diferenciar maiúsculas.
+
+## Enviar
+
+- Escolha o método no seletor: GET, POST, PUT, PATCH, DELETE ou **Personalizado…**, para outro verbo válido, como HEAD ou OPTIONS. Ele vira maiúsculas e recusa caracteres inválidos.
+- **Ctrl+Enter** ou **Enter** na URL envia. Com um envio em curso, Ctrl+Enter o cancela.
+- Em janela estreita (menos de 1180 px), o botão **Enviar** vai para a linha abaixo da URL, alinhado à direita.
+- Use `{{nome}}` na URL, nos parâmetros, nos cabeçalhos, no corpo e na autenticação. A ordem de valor é: requisição, ambiente ativo, pastas da mais interna para a externa, coleção.
+- Uma variável que não existe fica em vermelho na URL, e o envio mostra **Variável não definida**, com o nome do ambiente usado.
+- Linhas desativadas em parâmetros, cabeçalhos e formulários (x-www-form-urlencoded) não são enviadas e ficam no arquivo.
+
+## Corpo e arquivos
+
+- Tipos de corpo: **Nenhum**, **raw** (**JSON** ou **Texto**), **x-www-form-urlencoded**, **Multipart** (campos de texto e campos **Arquivo**), **Arquivo** (um arquivo inteiro, pelo caminho) e **GraphQL**.
+- Multipart e Arquivo são salvos normalmente, mas só são enviados em HTTP real. Na simulação, o envio para com **Simulação não envia arquivos**.
+- Não são salvos nem enviados: **GraphQL** e raw **XML**, **HTML** ou **JavaScript**. A janela recusa a gravação e pede outro formato.
+- Requisição HEAD com corpo ou arquivo é recusada. Troque o corpo para **Nenhum**.
+
+## Autorização
+
+- Os tipos na aba **Autorização** da requisição, e em **Variáveis e autenticação** de coleções e pastas (menu de contexto da árvore), são **Herdar**, **Sem autenticação**, **Bearer token**, **Basic**, **API key no header** e **API key na URL**. Token, senha e valor ficam mascarados, com **Mostrar** e **Ocultar**.
+- Vale a primeira regra que não seja **Herdar**, na ordem requisição, pastas (da mais interna para a externa) e coleção. Se tudo herdar, a requisição sai sem autenticação.
+- Bearer envia `Authorization: Bearer <valor>` e sugere `{{token}}`. Basic envia usuário e senha em Base64. API key no header usa o nome informado; API key na URL troca o parâmetro de mesmo nome. A regra substitui o cabeçalho ou parâmetro de mesmo nome escrito na requisição.
+- A aba **Autorização** mostra a regra em vigor e a origem. **Prévia** lista variáveis, origens, sobreposições e erros.
+- **Cofre.** Em HTTP real, uma referência `myhttp-secret://…` é lida do cofre do sistema. Ela pode ser o valor inteiro, vir depois de `Bearer ` ou `Basic `, ou estar numa variável. Dentro de outro texto, o envio é recusado. Se o cofre falhar, o erro é **Credencial indisponível**. A simulação e a **Prévia** não leem o cofre; a prévia mostra **•••• (do cofre)**.
+- **Guardar no cofre** aparece abaixo do campo secreto (token, senha ou chave) na autorização de requisições, coleções e pastas, e na coluna **Secreto** de variáveis marcadas como secretas em ambientes. Não aparece com campo vazio, com `{{variável}}` ou com referência. Ele grava o valor no cofre e troca o campo pela referência; o valor literal sai do arquivo só ao **Salvar**.
+- Se **Guardar no cofre** falhar com o cofre bloqueado ou indisponível, aparece **Usar só nesta sessão**, que guarda o valor em memória. O rótulo **só nesta sessão** fica no lugar do botão, e ao reabrir é preciso informar de novo.
+- Com regra, o painel de 401 e 403 mostra a regra e a origem, como **Bearer token (origem: Pasta Contas)**. Se o token veio do cofre, mostra **Bearer •••• (do cofre) (origem: …)**. Sem regra, mas com o cabeçalho escrito à mão, mostra **Bearer informado na requisição** ou, se o esquema não for conhecido, **Cabeçalho Authorization informado na requisição**.
+- **OAuth 2…** (botão na aba **Autorização**) abre a tela **OAuth 2**, no lugar das abas. **Voltar (Esc)** fecha.
+  - Fluxos: **Authorization Code com PKCE** e **Client Credentials**. No primeiro, **Obter token** prepara a espera e mostra **Abrir navegador** e **Copiar endereço**: o navegador não abre sozinho. O endereço de retorno (porta e caminho) aparece na tela e precisa ser cadastrado no provedor.
+  - Ações: **Salvar configuração**, **Obter token**, **Renovar**, **Cancelar** (encerra a espera), **Esquecer tokens** (apaga só do cofre local; o provedor não é avisado), **Remover segredo** e **Usar na requisição atual** (põe `Bearer` com a referência do token na aba).
+  - Tokens e o segredo do cliente ficam no cofre, não no arquivo. Obter, renovar, esquecer e mudar o segredo do cliente exigem HTTP real. Na simulação, salve sem digitar segredo novo.
+  - O envio não renova o token sozinho: use **Renovar**. Trocar fluxo, endpoints ou ID do cliente apaga os tokens. Essa troca é recusada, e a configuração salva não muda, em HTTP real com o cofre bloqueado ou na simulação com tokens guardados. Não há como excluir uma configuração.
+
+## Ambientes e segredos
+
+- O seletor à direita das abas escolhe **Sem ambiente** ou um ambiente. O menu tem **Gerenciar ambientes**. O botão de olho mostra as variáveis ativas: secretas aparecem como `••••••••`, vazias como `(vazio)`, e o link **Editar** abre o ambiente.
+- Na seção **Ambientes**, **+** cria um **Novo ambiente** com `baseUrl` vazia. O editor tem nome, **Ambiente ativo** ou **Usar este ambiente**, e a tabela de variáveis (Ativar, Variável, Valor, Secreto e remover).
+- Variáveis desativadas são ignoradas. A janela recusa nomes ativos repetidos, nomes inválidos (vazio, com espaço nas pontas, aspas, chaves ou quebra de linha) e variável com valor e sem nome.
+- Ambientes não têm rascunho nem gravação automática. Edições valem na hora para prévia e envio, mas só são gravadas com **Salvar** ou Ctrl+S. Trocar o ambiente ativo mostra **Ambiente ativo não salvo (Ctrl+S)** no rodapé até a gravação.
+- Fechar a aba de um ambiente com alterações pergunta **Salvar**, **Descartar** ou **Cancelar**. **Descartar** volta ao que está no arquivo. Um ambiente novo, nunca salvo, sai da lista.
+- **Fechar a janela** tenta gravar os rascunhos. Se ainda sobrar alteração sem rascunho (requisição, pasta, coleção, ambiente ou troca de ambiente ativo), a janela avisa uma vez, listando o que se perderia, e fecha no segundo pedido. Editar ou salvar algo no meio faz o aviso voltar. A aba **Rede** e a tela **OAuth 2** ficam fora desse aviso (veja **Limites**).
+- Rascunho de requisição: 2 s depois da última digitação, a aba guarda um rascunho no mesmo arquivo e volta ao reabrir. Salvar a requisição remove o rascunho. Coleções e pastas não têm rascunho.
+- Token, senha ou cabeçalho de autorização digitado e ainda não salvo não entra no rascunho: a aba avisa, e é preciso informar de novo. O que já está salvo, `{{variável}}` e referência do cofre ficam. Ao salvar a aba recuperada sem informá-lo, o valor que já estava no arquivo é mantido; para apagá-lo, mude o tipo de autenticação ou remova o cabeçalho.
+- O que é salvo sem **Guardar no cofre** fica em texto claro no arquivo (tokens, senhas, valores de ambiente), exceto o valor de **Usar só nesta sessão**, que fica só na memória. Marcar uma variável como secreta só esconde na tela.
+- O arquivo é JSON v2, gravado de forma atômica, com permissão `0600` e um `.lock` ao lado. Um arquivo v1 vira v2 no primeiro salvamento, e o original fica como `<arquivo>.v1.bak`. A janela recusa gravar se o arquivo mudou no disco depois de aberto.
+
+## Histórico
+
+- O **Histórico** fica no trilho à esquerda. Ele guarda só envios reais; a simulação não entra.
+- Os registros ficam em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/history/`, um arquivo por workspace, com permissão `0600`. Sobrevivem ao fechar a janela. Sem diretório de dados, a seção avisa e nada é guardado.
+- Cada item mostra método, nome, status (ou a falha: DNS, conexão, proxy, TLS, tempo, redirecionamentos, tamanho, protocolo, requisição, envio ou cancelado), URL, hora, duração e ambiente.
+- Filtros por **Coleção**, **Método** e **Status** (**2xx**, **3xx**, **4xx**, **5xx** ou **Falha**). Eles se combinam.
+- **Guardar até**: 100, 500 (padrão) ou 2000 envios. **Por**: 7, 30 (padrão) ou 90 dias. Reduzir qualquer um pede confirmação, porque apaga o que passar do limite. Os botões esperam a primeira leitura do histórico.
+- **Apagar tudo** pede confirmação. O **×** ao lado de um item apaga só ele.
+- Clicar em um item abre uma **cópia** da requisição em aba nova, para revisar. Nada é enviado nem salvo. A aba avisa **Cópia do histórico: revise antes de enviar.** e diz se o ambiente ativo é outro.
+- Corpos e respostas não são guardados. Credenciais com nome conhecido, como token ou senha, são retiradas antes de gravar. Um valor literal sob nome comum pode ficar gravado, se a janela não o conhecer como segredo.
+
+## Resposta
+
+- Abas da resposta: **Corpo**, **Cabeçalhos** e **Detalhes** (a troca).
+- No **Corpo**, **Formatado**, **Original** e **Árvore** (só para JSON válido de até 512 KiB) mudam a forma de ver. Texto longo vem em blocos, com **Bloco anterior** e **Próximo bloco**. Corpo binário mostra hexadecimal.
+- **Quebrar linhas** liga e desliga a quebra de linha. **Buscar** abre a busca no corpo. Enter vai à próxima ocorrência; os botões ↑ e ↓ andam pelas ocorrências, e **×** fecha.
+- Quando o texto está cortado, a tela avisa. Em JSON, o Formatado é que é cortado: use **Original** para o texto inteiro. Em texto, a busca cobre só a prévia: use **Salvar corpo…**.
+- **Copiar corpo** copia o texto inteiro do modo escolhido, com todos os blocos; em **Árvore**, copia o Formatado. Fica desligado em corpo binário. **Salvar corpo…** grava a resposta inteira, como foi recebida, com nome sugerido `resposta.json`, `resposta.txt` ou `resposta.bin`.
+- **Detalhes** mostra status, tamanho, versão HTTP e tempos. Em HTTP real, mostra também a URL final. Os cabeçalhos repetidos aparecem sempre. A **Requisição enviada** vem com segredos mascarados e JSON formatado. O que o transporte acrescenta (Host, Content-Length, cookies, proxy) não aparece.
+- Em 401 e 403, um painel aparece acima do corpo: a regra em vigor, com origem, o ambiente usado, as linhas `WWW-Authenticate` e a mensagem do servidor, de até 240 caracteres. Credenciais reconhecidas viram `••••`. **Abrir ambiente** leva ao ambiente usado (ou ao menu de ambientes, se ele foi descartado ou não havia ambiente), e **Ver autorização** leva à origem.
+
+## Rede
+
+- Na barra lateral, **Rede** abre a aba **Rede** (item **Proxy e cookies**). Ela vale para os envios em HTTP real deste workspace.
+- As preferências ficam em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/rede/`, fora do workspace e das exportações, com permissão `0600`.
+- **Proxy HTTP**: **Endereço** (`http://host:porta`; vazio é sem proxy) e **Sem proxy para**. Endereço com usuário e senha é recusado. Variáveis como `HTTP_PROXY` não são lidas.
+- **Certificados**: **CA adicional**, **Certificado do cliente** e **Chave do cliente**, em PEM ou DER, com **Escolher…** e **Remover**. A chave não pode ter senha. Só os caminhos são guardados, e os arquivos são relidos a cada envio. Certificado e chave têm de vir juntos.
+- **Salvar** (ou Ctrl+S, com a aba Rede aberta) grava proxy e certificados. Se der erro, a tela mostra o motivo e nada muda.
+- **Cookies**: **Usar cookies** liga e desliga na hora. Desligado, nada é enviado nem guardado. A lista mostra domínio, caminho, nome, um trecho do valor e validade. O trecho são os 4 primeiros caracteres, se o valor tiver mais de 12; senão, aparece só `••••`. O tamanho vem junto. **×** apaga um cookie, e **Apagar todos** apaga tudo. Cookies de sessão somem ao fechar o myhttp.
+
+## Importar e exportar
+
+- **Importar…** fica no cabeçalho da seção **Coleções**. Aceita Postman (coleção ou ambiente), Insomnia (exportação JSON v4) e OpenAPI 3.0 ou 3.1, em JSON ou YAML. O YAML do Insomnia é recusado.
+- Antes de gravar, a janela mostra o que entra e pede **Importar** ou **Cancelar**.
+- O que entra vira cópia, numa única gravação. Nada existente é substituído, e o ambiente ativo não muda.
+- Duplicatas: requisições que parecem já existir (mesmo método, URL, pasta e nome) e ambientes com o mesmo nome aparecem desmarcados. Marque cada uma, ou use **Marcar todas** e **Desmarcar todas**. Só as marcadas entram, como cópias.
+- A janela não exporta coleções nem ambientes. Para levar uma requisição para fora, use **Copiar como cURL**.
+- **Copiar como cURL**, no cabeçalho da requisição, copia a requisição como está na tela, mesmo sem salvar, para a área de transferência. Credenciais saem como `[REDACTED]`. A autenticação herdada e os corpos **Multipart**, **Arquivo** e **GraphQL** ficam de fora, e a janela avisa. Um corpo que não pôde ser analisado sai sem máscara: confira antes de compartilhar.
+- **Colar cURL**: cole um comando que começa por `curl`, ou por um caminho que termina em `/curl`, como `/usr/bin/curl`, no campo de URL (Ctrl+V). Comentários `#` antes do comando são pulados. Se a aba estiver vazia, ela é preenchida; se não, abre outra aba. Opções desconhecidas são listadas como avisos. Nada é executado nem lido do disco.
+
+## Atalhos
+
+- **Ctrl+Enter**: envia, ou cancela o envio em curso. Não vale com a busca focada.
+- **Enter** na URL: envia.
+- **Ctrl+S**: salva a aba atual (requisição, ambiente, coleção, pasta ou Rede). Com requisição, ambiente ou Rede aberto, também grava a troca de ambiente ativo; sem aba aberta, grava só essa troca.
+- **Ctrl+N**: cria rascunho de requisição e foca o nome.
+- **Ctrl+W**: fecha a aba ativa. Pergunta se há alterações, exceto na aba **Rede**, que fecha sem perguntar.
+- **Ctrl+Tab** e **Ctrl+Shift+Tab**: próxima e anterior aba.
+- **Ctrl+K**: foca a busca. Com ela focada, ↑ e ↓ selecionam o resultado anterior ou seguinte na árvore, e **Enter** abre o selecionado.
+- **Esc**: fecha diálogo, menu ou popover; cancela verbo personalizado; volta da tela OAuth 2.
+- **F2** renomeia e **Delete** exclui na árvore; **Menu** ou **Shift+F10** abre o menu.
+- Com a tela OAuth 2 aberta, os atalhos das abas não valem. Use **Salvar configuração**.
+- Em menus e diálogos, setas, **Tab** e **Shift+Tab** percorrem opções; **Enter** ou **Espaço** confirmam.
+
+## Limites conhecidos
+
+- Na simulação, nada sai do computador, e histórico e rede não são usados. O cofre também não é lido.
+- Redirecionamentos não são seguidos: um 3xx aparece como recebido. Tempo limite total de 30 s e de 10 s para conectar; em **Multipart** e **Arquivo**, o total não vale e só o de conexão (10 s) conta. Resposta completa até 16 MiB; prévia na tela até 512 KiB.
+- Proxy com usuário e senha e chave protegida por senha não são suportados.
+- Fechar a janela avisa só sobre requisições, pastas, coleções, ambientes e troca de ambiente ativo. A aba **Rede** e a tela **OAuth 2** não avisam: o que não foi salvo nelas se perde. Na tela **OAuth 2**, trocar de configuração também perde o que foi digitado.
+- Depois do primeiro aviso, o segundo pedido fecha sem perguntar de novo, se nada for editado ou salvo no meio.
+- Fora da tela OAuth 2, segredos novos no cofre só são criados por **Guardar no cofre**, inclusive na simulação.
+- Respostas mostram credenciais como vieram; só o painel de 401 e 403 as mascara.
+- Não há exportação de coleções. Corpos GraphQL, raw XML, HTML e JavaScript não são salvos nem enviados.
+- Mover o workspace deixa as preferências de rede para trás. Com duas janelas no mesmo workspace, a última gravação dessas preferências vence.
+- Fechar a janela durante um pedido OAuth pode deixar um token no cofre cujos dados não foram gravados no arquivo.
+- Se o cofre não gravar o token ou o segredo do cliente, ele fica só na memória até fechar o myhttp.
+- Se o arquivo de preferências de rede não puder ser lido (por exemplo, JSON quebrado), a aba **Rede** avisa ao abrir, e o envio real e a gravação ficam bloqueados. Um arquivo válido com configuração que não envia (por exemplo, proxy inválido editado à mão) também é avisado ao abrir; o envio real não sai, mas a gravação continua liberada.

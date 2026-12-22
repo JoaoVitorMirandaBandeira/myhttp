@@ -67,6 +67,9 @@ actions!(
 );
 
 const NARROW_WIDTH: f32 = 1180.;
+// A barra da requisição cresce de uma linha para duas no modo estreito.
+const CHROME_HEIGHT: f32 = 216.;
+const NARROW_CHROME_HEIGHT: f32 = 294.;
 
 fn workspace_bindings() -> [KeyBinding; 3] {
     // O contexto do editor tem prioridade para indentar, recuar e fechar painéis internos.
@@ -1643,9 +1646,30 @@ impl Workbench {
         )
     }
 
-    fn request_bar(&self, window: &Window, narrow: bool, cx: &mut Context<Self>) -> Div {
+    fn request_bar(
+        &self,
+        window: &Window,
+        narrow: bool,
+        available: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let request_id = self.current_request().expect("aba de requisição");
         let draft = &self.drafts[request_id];
+        let compact_actions = narrow && available < px(300.);
+        let action_padding = if compact_actions { px(5.) } else { px(14.) };
+        let actions_gap = if compact_actions { px(4.) } else { px(8.) };
+        let crumb_min_width = px(320.).min(available);
+        let name_width = if narrow {
+            px(280.).min((available - px(100.)).max(px(0.)))
+        } else {
+            px(280.)
+        };
+        let name_min_width = if narrow {
+            px(250.).min(name_width)
+        } else {
+            px(0.)
+        };
+        let url_min_width = px(360.).min(available);
         let method_width = if draft.editing_custom_method {
             190.
         } else {
@@ -1686,7 +1710,7 @@ impl Workbench {
         let copy_button = action("copy-curl")
             .accessibility_label("Copiar como cURL")
             .h(px(30.))
-            .px(px(14.))
+            .px(action_padding)
             .gap(px(6.))
             .flex_none()
             .border_1()
@@ -1699,7 +1723,7 @@ impl Workbench {
         let save_button = action("save-request")
             .accessibility_label(save_label)
             .h(px(30.))
-            .px(px(14.))
+            .px(action_padding)
             .gap(px(6.))
             .flex_none()
             .border_1()
@@ -1726,7 +1750,7 @@ impl Workbench {
                             .items_center()
                             .gap_2()
                             .min_w_0()
-                            .when(narrow, |row| row.flex_1().min_w(px(320.)))
+                            .when(narrow, |row| row.flex_1().min_w(crumb_min_width))
                             .child(
                                 div()
                                     .text_color(rgb(TEXT_MUTED))
@@ -1737,8 +1761,8 @@ impl Workbench {
                             .child(div().flex_none().text_color(rgb(TEXT_SUBTLE)).child("/"))
                             .child(
                                 div()
-                                    .w(px(280.))
-                                    .when(narrow, |name| name.min_w(px(250.)).flex_none())
+                                    .w(name_width)
+                                    .when(narrow, |name| name.min_w(name_min_width).flex_none())
                                     .when(!narrow, |name| name.min_w_0())
                                     .child(
                                         Input::new(&draft.name)
@@ -1754,7 +1778,7 @@ impl Workbench {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(actions_gap)
                             .when(narrow, |actions| actions.flex_none().ml_auto())
                             .when(!narrow, |actions| actions.flex_none())
                             .child(copy_button)
@@ -1774,7 +1798,7 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .h(px(40.))
-                            .when(narrow, |field| field.w_full().min_w(px(360.)))
+                            .when(narrow, |field| field.w_full().min_w(url_min_width))
                             .when(!narrow, |field| field.flex_1().min_w_0())
                             .rounded(px(8.))
                             .bg(rgb(BG_FIELD))
@@ -2072,7 +2096,7 @@ impl Workbench {
             .border_t_1()
             .border_color(rgb(BORDER))
             .px_5()
-            .gap_5()
+            .gap_x_5()
             .children(RequestTab::ALL.into_iter().enumerate().map(|(index, tab)| {
                 let count = match tab {
                     RequestTab::Params => draft.parameters.count(cx),
@@ -2138,6 +2162,9 @@ impl Render for Workbench {
         let width = viewport.width - padding.left - padding.right;
         let narrow = width < px(NARROW_WIDTH);
         let side_by_side = self.side_by_side && !narrow;
+        let sidebar_open = !narrow || self.narrow_sidebar;
+        let available =
+            (width - px(72.) - if sidebar_open { px(272.) } else { px(0.) } - px(40.)).max(px(0.));
         let missing_url = self.current_request().is_some_and(|id| {
             let url = self.drafts[id].url.read(cx).value();
             !resolve(&url, &self.effective_values(id, cx))
@@ -2179,10 +2206,19 @@ impl Render for Workbench {
         } else {
             px(0.)
         };
+        let reserved = if narrow {
+            px(NARROW_CHROME_HEIGHT)
+        } else {
+            px(CHROME_HEIGHT)
+        };
+        let panel_floor = if narrow { px(470.) } else { px(230.) };
         let height =
-            (viewport.height - padding.top - padding.bottom - title_height - px(216.) - extra)
-                .max(px(230.));
-        let max_request = (height * 0.46).max(px(110.));
+            (viewport.height - padding.top - padding.bottom - title_height - reserved - extra)
+                .max(panel_floor);
+        let request_floor = if narrow { px(190.) } else { px(110.) };
+        let max_request = (height * 0.46).max(request_floor);
+        let response_floor = if narrow { px(280.) } else { px(110.) };
+        let panels_floor = if narrow { px(470.) } else { px(220.) };
         let panels = self.current_request().map(|id| {
             if side_by_side {
                 h_resizable("horizontal")
@@ -2234,7 +2270,7 @@ impl Render for Workbench {
                     .child(
                         resizable_panel()
                             .size(height - initial)
-                            .size_range(px(110.)..Pixels::MAX)
+                            .size_range(response_floor..Pixels::MAX)
                             .child(self.response_panel(cx)),
                     )
                     .into_any_element()
@@ -2301,9 +2337,7 @@ impl Render for Workbench {
                     .overflow_hidden()
                     .relative()
                     .child(self.rail(narrow, cx))
-                    .when(!narrow || self.narrow_sidebar, |row| {
-                        row.child(self.sidebar(cx))
-                    })
+                    .when(sidebar_open, |row| row.child(self.sidebar(cx)))
                     .child(
                         div()
                             .flex()
@@ -2349,11 +2383,11 @@ impl Render for Workbench {
                                     .min_w_0()
                                     .min_h_0()
                                     .overflow_y_scroll()
-                                    .child(self.request_bar(window, narrow, cx))
+                                    .child(self.request_bar(window, narrow, available, cx))
                                     .child(
                                         div()
                                             .flex_1()
-                                            .min_h(px(220.))
+                                            .min_h(panels_floor)
                                             .flex()
                                             .flex_col()
                                             .children(panels),
