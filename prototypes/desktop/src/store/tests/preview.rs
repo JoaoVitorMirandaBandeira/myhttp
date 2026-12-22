@@ -1380,3 +1380,144 @@ fn fake_data_stays_fake_when_only_a_sibling_folder_defines_its_name() {
     let inspected = store.inspect(&edit, &screen).unwrap();
     assert_eq!(used(&inspected, "faker.nome").origin, FAKE_ORIGIN);
 }
+
+fn diagnose_scopes(scopes: &Scopes, template: &str) -> Option<String> {
+    let variables: std::collections::HashMap<gpui_kit::SharedString, gpui_kit::SharedString> =
+        scopes
+            .raw_definitions()
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect();
+    crate::json_format::diagnose_json("JSON", template, &variables, "Local")
+}
+
+#[test]
+fn json_warning_resolves_raw_winning_definitions_through_scopes() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(Variable {
+            name: "x".into(),
+            value: "{{faker.nome}}".into(),
+            enabled: true,
+            secret: false,
+        });
+    let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+    assert_eq!(scopes.raw_definitions()["x"], "{{faker.nome}}");
+    assert_eq!(diagnose_scopes(&scopes, r#"{"n": {{x}}}"#), None);
+
+    // A variável do usuário que sobrescreve `faker.nome` não some do aviso.
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(Variable {
+            name: "faker.nome".into(),
+            value: "{{nao_existe}}".into(),
+            enabled: true,
+            secret: false,
+        });
+    let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+    assert_eq!(scopes.raw_definitions()["faker.nome"], "{{nao_existe}}");
+    let diagnostic = diagnose_scopes(&scopes, r#"{"nome": {{faker.nome}}}"#).unwrap();
+    assert!(diagnostic.contains("variável não definida"), "{diagnostic}");
+    assert!(diagnostic.contains("{{nao_existe}}"), "{diagnostic}");
+    assert!(!diagnostic.contains("JSON inválido"), "{diagnostic}");
+}
+
+#[test]
+fn json_warning_reports_a_variable_cycle_in_raw_definitions() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    let variables = &mut screen.environment.as_mut().unwrap().variables;
+    variables.push(Variable {
+        name: "faker.nome".into(),
+        value: "{{ciclo}}".into(),
+        enabled: true,
+        secret: false,
+    });
+    variables.push(Variable {
+        name: "ciclo".into(),
+        value: "{{faker.nome}}".into(),
+        enabled: true,
+        secret: false,
+    });
+    let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+    let raw = scopes.raw_definitions();
+    assert_eq!(raw["faker.nome"], "{{ciclo}}");
+    assert_eq!(raw["ciclo"], "{{faker.nome}}");
+    let diagnostic = diagnose_scopes(&scopes, r#"{"nome": {{faker.nome}}}"#).unwrap();
+    assert!(diagnostic.contains("circular"), "{diagnostic}");
+    assert!(!diagnostic.contains("JSON inválido"), "{diagnostic}");
+}
+
+#[test]
+fn json_warning_uses_the_core_precedence_for_raw_definitions() {
+    let (_dir, mut store) = scoped();
+    let mut next = store.workspace().clone();
+    next.collections[0]
+        .variables
+        .insert("escolha".into(), "{{ausente_colecao}}".into());
+    next.environments[0]
+        .variables
+        .insert("escolha".into(), "{{ausente_ambiente}}".into());
+    next.collections[0].requests[0]
+        .variables
+        .insert("escolha".into(), "{{ausente_requisicao}}".into());
+    store.write(next).unwrap();
+
+    let current = screen(&store);
+    let scopes = store.scopes(Some((0, 0)), None, None, &current).unwrap();
+    assert_eq!(
+        scopes.raw_definitions()["escolha"],
+        "{{ausente_requisicao}}"
+    );
+    let diagnostic = diagnose_scopes(&scopes, r#"{"v": {{escolha}}}"#).unwrap();
+    assert!(diagnostic.contains("ausente_requisicao"), "{diagnostic}");
+
+    let mut next = store.workspace().clone();
+    next.collections[0].requests[0].variables.remove("escolha");
+    store.write(next).unwrap();
+    let current = screen(&store);
+    let scopes = store.scopes(Some((0, 0)), None, None, &current).unwrap();
+    assert_eq!(scopes.raw_definitions()["escolha"], "{{ausente_ambiente}}");
+    let diagnostic = diagnose_scopes(&scopes, r#"{"v": {{escolha}}}"#).unwrap();
+    assert!(diagnostic.contains("ausente_ambiente"), "{diagnostic}");
+
+    let mut next = store.workspace().clone();
+    next.environments[0].variables.remove("escolha");
+    store.write(next).unwrap();
+    let current = screen(&store);
+    let scopes = store.scopes(Some((0, 0)), None, None, &current).unwrap();
+    assert_eq!(scopes.raw_definitions()["escolha"], "{{ausente_colecao}}");
+    let diagnostic = diagnose_scopes(&scopes, r#"{"v": {{escolha}}}"#).unwrap();
+    assert!(diagnostic.contains("ausente_colecao"), "{diagnostic}");
+}
+
+#[test]
+fn raw_definitions_keep_vault_values_hidden() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(Variable {
+            name: "cofre".into(),
+            value: "myhttp-secret://env/SEGREDO".into(),
+            enabled: true,
+            secret: false,
+        });
+    let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+    let raw = scopes.raw_definitions();
+    assert_eq!(raw["cofre"], FROM_VAULT);
+    let diagnostic = diagnose_scopes(&scopes, r#"{"v": {{cofre}}}"#).unwrap();
+    assert!(!diagnostic.contains("myhttp-secret"), "{diagnostic}");
+    assert!(!diagnostic.contains("SEGREDO"), "{diagnostic}");
+}

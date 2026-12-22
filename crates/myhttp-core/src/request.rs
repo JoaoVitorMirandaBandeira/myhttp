@@ -432,37 +432,6 @@ fn json_fake(key: &FakeKey, value: &str, in_string: bool) -> String {
     }
 }
 
-/// Troca cada `{{faker.<chave>}}` sem variável do usuário pelo exemplo fixo, com a regra JSON do
-/// envio. A variável do usuário, quando `lookup` a acha, fica como está; o estado de aspas segue
-/// o valor dela, porque ele entra cru. Serve à análise da janela, que não gera valores.
-pub fn json_fake_examples<'a>(text: &str, lookup: impl Fn(&str) -> Option<&'a str>) -> String {
-    let mut state = JsonState::default();
-    let mut out = String::with_capacity(text.len());
-    let mut end = 0;
-    for captures in VARIABLE.captures_iter(text) {
-        let found = captures.get(0).expect("captura completa");
-        let key = captures.get(1).expect("nome da variável").as_str().trim();
-        let before = &text[end..found.start()];
-        before.chars().for_each(|ch| state.step(ch));
-        out.push_str(before);
-        end = found.end();
-        match (lookup(key), fake_key(key)) {
-            (Some(value), _) => {
-                value.chars().for_each(|ch| state.step(ch));
-                out.push_str(found.as_str());
-            }
-            (None, Some(fake)) => out.push_str(&json_fake(fake, fake.example, state.in_string)),
-            // Não é variável nem faker: o texto fica como está, e as aspas que ele tem contam.
-            (None, None) => {
-                found.as_str().chars().for_each(|ch| state.step(ch));
-                out.push_str(found.as_str());
-            }
-        }
-    }
-    out.push_str(&text[end..]);
-    out
-}
-
 fn expand<'a>(
     text: &str,
     field: &str,

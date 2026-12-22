@@ -795,6 +795,64 @@ impl Scopes {
             .collect()
     }
 
+    /// Definições cruas vencedoras de cada variável, com a precedência do núcleo, para o aviso
+    /// de JSON resolver as referências. Quem vem do cofre fica trocado por `FROM_VAULT`.
+    pub fn raw_definitions(&self) -> HashMap<String, String> {
+        let names: BTreeSet<&str> = self
+            .definitions()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| !name.is_empty())
+            .collect();
+        if names.is_empty() {
+            return HashMap::new();
+        }
+        // Neutraliza os valores para que ausência ou ciclo não escondam quem vence cada nome.
+        let mut scopes = self.clone();
+        for variables in scopes.variable_maps() {
+            for value in variables.values_mut() {
+                *value = "x".to_owned();
+            }
+        }
+        let mut probe = blank(&scopes.request);
+        probe.url = "http://localhost/".to_owned();
+        probe.body_type = BodyType::Text;
+        probe.body = names.iter().map(|name| format!("{{{{{name}}}}}")).collect();
+        let workspace = scopes.with(probe);
+        let Ok(inspection) = workspace.inspect(PREVIEW_ID) else {
+            return HashMap::new();
+        };
+        inspection
+            .variables
+            .into_iter()
+            .filter_map(|(name, definitions)| {
+                let winner = *definitions.first()?;
+                let value = match winner {
+                    Scope::Collection(_) => self.workspace.collections[0].variables.get(name)?,
+                    Scope::Folder(folder) => self.workspace.collections[0]
+                        .folders
+                        .iter()
+                        .find(|item| item.path == folder.path)?
+                        .variables
+                        .get(name)?,
+                    Scope::Environment(environment) => self
+                        .workspace
+                        .environments
+                        .iter()
+                        .find(|item| item.id == environment.id)?
+                        .variables
+                        .get(name)?,
+                    Scope::Request(_) => self.request.variables.get(name)?,
+                };
+                let value = if from_vault(value) {
+                    FROM_VAULT.to_owned()
+                } else {
+                    value.clone()
+                };
+                Some((name.to_owned(), value))
+            })
+            .collect()
+    }
+
     fn label(&self, scope: Scope<'_>) -> (String, Option<NodeRef>) {
         let id = self.workspace.collections[0].id.clone();
         match scope {

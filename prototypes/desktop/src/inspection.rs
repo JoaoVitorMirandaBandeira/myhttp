@@ -42,10 +42,18 @@ impl Workbench {
             .ok()
     }
 
-    /// Valor final das variáveis que o usuário definiu, com a precedência do núcleo. Sem os
-    /// dados falsos: a análise do corpo precisa saber o que foi definido de fato.
+    /// Definições cruas vencedoras das variáveis que o usuário definiu, com a precedência do
+    /// núcleo, para o aviso de JSON. Valores do cofre ficam trocados por `FROM_VAULT`.
     pub fn user_values(&self, id: usize, cx: &App) -> HashMap<SharedString, SharedString> {
-        self.scope_values(id, cx).unwrap_or_default()
+        self.request_scopes(id, cx)
+            .map(|scopes| {
+                scopes
+                    .raw_definitions()
+                    .into_iter()
+                    .map(|(name, value)| (name.into(), value.into()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Valor final das variáveis da requisição, com a precedência do núcleo. Os dados falsos
