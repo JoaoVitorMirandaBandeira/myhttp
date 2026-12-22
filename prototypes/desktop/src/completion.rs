@@ -125,6 +125,26 @@ fn editor_closer_is_reference(text: &str, start: usize, close_end: usize) -> boo
     false
 }
 
+/// Diz se a posição está dentro de uma string JSON, respeitando escapes.
+fn editor_in_string_at(text: &str, index: usize) -> bool {
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in &text.as_bytes()[..index] {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        }
+    }
+    in_string
+}
+
 fn variable_fragment_with(text: &str, cursor: usize, editor: bool) -> Option<VariableFragment> {
     if cursor > text.len() || !text.is_char_boundary(cursor) {
         return None;
@@ -138,21 +158,27 @@ fn variable_fragment_with(text: &str, cursor: usize, editor: bool) -> Option<Var
     let tail = &text[cursor..];
     let end = match tail.find("}}") {
         Some(close) => {
+            let close_start = cursor + close;
+            // Dentro de uma string, o `}}` antes das aspas faz parte do texto e
+            // fecha a referência em vez de um objeto JSON.
+            let inside_string = editor
+                && editor_in_string_at(text, start)
+                && editor_in_string_at(text, close_start);
             // Nome vazio ou só com espaços (`{{|}}`) também é absorvido: escolher põe `{{nome}}`.
             let candidate = format!("{}{}", typed, &tail[..close]);
             let candidate = candidate.trim();
-            let closes_reference = if editor {
-                editor_closer_is_reference(text, start, cursor + close + 2)
+            let closes_reference = if editor && !inside_string {
+                editor_closer_is_reference(text, start, close_start + 2)
             } else {
                 true
             };
-            let named = if editor {
+            let named = if editor && !inside_string {
                 candidate.is_empty() || editor_variable_name(candidate)
             } else {
                 candidate.is_empty() || is_variable_name(candidate)
             };
             if named && closes_reference {
-                cursor + close + 2
+                close_start + 2
             } else {
                 cursor
             }
@@ -1083,6 +1109,45 @@ mod tests {
                 "{text}"
             );
             let edit = apply_variable_in_editor(text, cursor, "nome").unwrap();
+            assert_eq!(edit.text, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn editor_variable_inside_json_string_reuses_its_close_braces() {
+        let cases = [
+            (
+                r#"{"url": "{{host}}""#,
+                "ho",
+                "host",
+                r#"{"url": "{{host}}""#,
+            ),
+            (
+                r#"{"a":"{{api:url}}"}"#,
+                "ap",
+                "nome",
+                r#"{"a":"{{nome}}"}"#,
+            ),
+            (
+                r#"{"texto": "disse \"oi\" {{host}}""#,
+                "ho",
+                "host",
+                r#"{"texto": "disse \"oi\" {{host}}""#,
+            ),
+            (
+                r#"{"a":{"b":"{{"}}"#,
+                "",
+                "nome",
+                r#"{"a":{"b":"{{nome}}"}}"#,
+            ),
+        ];
+        for (text, typed, name, expected) in cases {
+            let cursor = if typed.is_empty() {
+                text.find("{{").unwrap() + 2
+            } else {
+                text.find(typed).unwrap() + typed.len()
+            };
+            let edit = apply_variable_in_editor(text, cursor, name).unwrap();
             assert_eq!(edit.text, expected, "{text}");
         }
     }
