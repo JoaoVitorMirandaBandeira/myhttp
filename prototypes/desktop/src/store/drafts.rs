@@ -1,12 +1,12 @@
 //! Edições ainda não salvas: guardadas em `drafts` do próprio arquivo, recuperadas ao
 //! reabrir e descartadas ao salvar.
 
-use myhttp_core::{Draft, OrganizeError, Request, Workspace};
+use myhttp_core::{Draft, OrganizeError, PairLine, Request, Workspace, read_pair_lines};
+use myhttp_secrets::SECRET_REF_PREFIX;
 use serde_json::{Value, json};
 
 use super::{
-    Active, Form, REDACTED_DRAFT, Store, apply_form, fresh_id, new_request,
-    preview::{REFERENCE, SECRET_REF_PREFIX},
+    Active, Form, REDACTED_DRAFT, Store, apply_form, fresh_id, new_request, preview::REFERENCE,
     sensitive_name,
 };
 
@@ -44,16 +44,9 @@ fn auth_is_saved(request: &Request, saved: Option<&Request>) -> bool {
     saved.is_some_and(|saved| saved.auth_value == request.auth_value)
 }
 
-/// Valores de um cabeçalho, na ordem das linhas.
-fn header_values<'a>(headers: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
-    headers.split('\n').filter_map(move |line| {
-        let (key, value) = line.split_once(':')?;
-        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
-    })
-}
-
-fn saved_header<'a>(saved: Option<&'a Request>, name: &str) -> Option<&'a str> {
-    header_values(&saved?.headers, name).next()
+/// Cabeçalhos com este nome, ativos ou desativados.
+fn headers_named<'a>(headers: &'a str, name: &'a str) -> impl Iterator<Item = PairLine<'a>> {
+    read_pair_lines(headers, ':').filter(move |line| line.name.eq_ignore_ascii_case(name))
 }
 
 /// Campos retirados de um rascunho que ainda faltam informar.
@@ -90,14 +83,10 @@ impl Missing {
     fn keep_unfilled(&mut self, previous: Self, request: &Request) {
         self.auth |= previous.auth && request.auth_value.trim().is_empty();
         for name in previous.headers {
-            let mut values = request
-                .headers
-                .split('\n')
-                .filter_map(|line| line.split_once(':'))
-                .filter(|(key, _)| key.trim().eq_ignore_ascii_case(&name))
-                .map(|(_, value)| value.trim())
-                .peekable();
-            let filled = values.peek().is_some() && values.all(|value| !value.is_empty());
+            let values: Vec<&str> = headers_named(&request.headers, &name)
+                .map(|line| line.value.trim())
+                .collect();
+            let filled = !values.is_empty() && values.iter().all(|value| !value.is_empty());
             let listed = self
                 .headers
                 .iter()
@@ -124,16 +113,21 @@ fn redact_unsaved(request: &mut Request, saved: Option<&Request>) -> Missing {
             headers.push('\n');
         }
         first = false;
-        let Some((name, value)) = line.split_once(':') else {
+        // `written` mantém o `# ` de uma linha desativada; `pair.name` vem sem ele.
+        let Some(((written, _), pair)) =
+            line.split_once(':').zip(read_pair_lines(line, ':').next())
+        else {
             headers.push_str(line);
             continue;
         };
-        let same_as_saved =
-            saved_header(saved, name.trim()).is_some_and(|saved_value| saved_value == value.trim());
-        if sensitive_name(name.trim()) && is_literal_secret(value) && !same_as_saved {
-            headers.push_str(name);
+        let value = pair.value.trim();
+        let same_as_saved = saved.is_some_and(|saved| {
+            headers_named(&saved.headers, pair.name).any(|other| other.value.trim() == value)
+        });
+        if sensitive_name(pair.name) && is_literal_secret(value) && !same_as_saved {
+            headers.push_str(written);
             headers.push(':');
-            missing.headers.push(name.trim().to_owned());
+            missing.headers.push(pair.name.to_owned());
         } else {
             headers.push_str(line);
         }
@@ -159,15 +153,17 @@ fn keep_saved(request: &mut Request, saved: &Request, missing: &Missing) -> bool
     }
     for name in &missing.headers {
         // A n-ésima linha do cabeçalho recebe o n-ésimo valor do arquivo.
-        let mut old = header_values(&saved.headers, name);
+        let mut old = headers_named(&saved.headers, name).map(|line| line.value.trim());
         let lines: Vec<String> = request
             .headers
             .split('\n')
             .map(|line| {
-                if let Some((key, value)) = line.split_once(':')
-                    && key.trim().eq_ignore_ascii_case(name)
+                // `key` mantém o `# ` de uma linha desativada.
+                if let Some((key, _)) = line.split_once(':')
+                    && let Some(pair) = read_pair_lines(line, ':').next()
+                    && pair.name.eq_ignore_ascii_case(name)
                     && let Some(old) = old.next()
-                    && value.trim().is_empty()
+                    && pair.value.trim().is_empty()
                     && !old.is_empty()
                 {
                     kept = true;
