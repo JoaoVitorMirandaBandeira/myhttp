@@ -351,7 +351,7 @@ impl Workbench {
                         .child(format!("Content-Type: {mime}")),
                 )
             });
-        // A análise precisa saber o que o usuário definiu, então recebe os valores sem exemplos.
+        // A análise recebe as definições cruas vencedoras e resolve cada referência como o envio.
         let user_variables = self.user_values(request, cx);
         let validation = |editor: &Entity<EditorState>, label: &str| {
             diagnose_json(

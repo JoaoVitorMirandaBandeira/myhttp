@@ -302,6 +302,9 @@ impl Workspace {
 struct Output {
     text: String,
     json: Option<JsonState>,
+    /// Resolução de exemplo para o aviso da janela: usa valores fixos e anota ausências.
+    preview: bool,
+    missing: Vec<String>,
 }
 
 #[derive(Default)]
@@ -331,6 +334,17 @@ impl Output {
         Self {
             text: String::new(),
             json: json.then(JsonState::default),
+            preview: false,
+            missing: Vec::new(),
+        }
+    }
+
+    fn preview() -> Self {
+        Self {
+            text: String::new(),
+            json: Some(JsonState::default()),
+            preview: true,
+            missing: Vec::new(),
         }
     }
 
@@ -371,9 +385,34 @@ fn resolve<'a>(
     Ok(output.text)
 }
 
+/// Resolve um corpo JSON para o aviso da janela: usa os exemplos fixos de `faker`, segue a mesma
+/// regra de aspas do envio e devolve as referências não definidas encontradas.
+pub fn resolve_json_preview<'a>(
+    text: &str,
+    mut lookup: impl FnMut(&str) -> Option<(&'a str, &'a str)>,
+) -> Result<(String, Vec<String>), PrepareError> {
+    let mut output = Output::preview();
+    let mut remaining = MAX_SUBSTITUTIONS;
+    let mut secret = |_: &str| Ok(None);
+    expand(
+        text,
+        "corpo",
+        &mut lookup,
+        &mut output,
+        &mut Vec::new(),
+        &mut remaining,
+        &mut secret,
+    )?;
+    Ok((output.text, output.missing))
+}
+
 /// Gera um valor de `faker`. Fora do JSON sai o texto puro; no JSON, a regra de `json_fake`.
 fn append_fake(output: &mut Output, key: &FakeKey) -> Result<(), PrepareError> {
-    let value = key.generate();
+    let value = if output.preview {
+        key.example.to_owned()
+    } else {
+        key.generate()
+    };
     if output.json.is_none() {
         return output.push(&value);
     }
@@ -391,37 +430,6 @@ fn json_fake(key: &FakeKey, value: &str, in_string: bool) -> String {
         FakeKind::Text => quoted,
         FakeKind::Number | FakeKind::Boolean => value.to_owned(),
     }
-}
-
-/// Troca cada `{{faker.<chave>}}` sem variável do usuário pelo exemplo fixo, com a regra JSON do
-/// envio. A variável do usuário, quando `lookup` a acha, fica como está; o estado de aspas segue
-/// o valor dela, porque ele entra cru. Serve à análise da janela, que não gera valores.
-pub fn json_fake_examples<'a>(text: &str, lookup: impl Fn(&str) -> Option<&'a str>) -> String {
-    let mut state = JsonState::default();
-    let mut out = String::with_capacity(text.len());
-    let mut end = 0;
-    for captures in VARIABLE.captures_iter(text) {
-        let found = captures.get(0).expect("captura completa");
-        let key = captures.get(1).expect("nome da variável").as_str().trim();
-        let before = &text[end..found.start()];
-        before.chars().for_each(|ch| state.step(ch));
-        out.push_str(before);
-        end = found.end();
-        match (lookup(key), fake_key(key)) {
-            (Some(value), _) => {
-                value.chars().for_each(|ch| state.step(ch));
-                out.push_str(found.as_str());
-            }
-            (None, Some(fake)) => out.push_str(&json_fake(fake, fake.example, state.in_string)),
-            // Não é variável nem faker: o texto fica como está, e as aspas que ele tem contam.
-            (None, None) => {
-                found.as_str().chars().for_each(|ch| state.step(ch));
-                out.push_str(found.as_str());
-            }
-        }
-    }
-    out.push_str(&text[end..]);
-    out
 }
 
 fn expand<'a>(
@@ -445,8 +453,24 @@ fn expand<'a>(
         let found = captures.get(0).expect("captura completa");
         output.push(&text[end..found.start()])?;
         end = found.end();
+        if output.preview && !is_variable_name(key) {
+            output.push(found.as_str())?;
+            continue;
+        }
         let Some((key, value)) = lookup(key) else {
             // A variável definida pelo usuário vence; sem ela, `faker.<chave>` gera um valor.
+            if output.preview {
+                if let Some(fake) = fake_key(key) {
+                    append_fake(output, fake)?;
+                    continue;
+                }
+                let reference = format!("{{{{{key}}}}}");
+                if !output.missing.contains(&reference) {
+                    output.missing.push(reference);
+                }
+                output.push(found.as_str())?;
+                continue;
+            }
             let fake = fake_key(key).ok_or_else(|| PrepareError::Undefined {
                 field: field.into(),
                 name: key.into(),

@@ -293,17 +293,38 @@ fn inspection_does_not_report_faker_as_missing() {
 }
 
 #[test]
-fn json_examples_follow_the_quotes_of_the_text_around_them() {
+fn json_preview_follows_the_quotes_of_the_text_around_fake_data() {
     // `{{"}}` não é variável: as aspas dele contam, e o `faker` depois dele está fora de aspas.
     let text = r#"{"b":"{{"}}, "n": {{faker.nome}}, "t": "{{faker.nome}}"}"#;
-    let filled = myhttp_core::json_fake_examples(text, |_| None);
+    let (filled, missing) = myhttp_core::resolve_json_preview(text, |_| None).unwrap();
     assert_eq!(
         filled,
         r#"{"b":"{{"}}, "n": "Maria Silva", "t": "Maria Silva"}"#
     );
-    // Variável do usuário fica como está, e o estado segue o valor dela.
-    let user = myhttp_core::json_fake_examples(r#"{"n": {{x}}, "m": {{faker.inteiro}}}"#, |name| {
-        (name == "x").then_some("\"ok\"")
-    });
-    assert_eq!(user, r#"{"n": {{x}}, "m": 42}"#);
+    assert!(missing.is_empty());
+    // Variável do usuário é resolvida como o envio, e o estado segue o valor dela.
+    let lookup = |name: &str| (name == "x").then_some(("x", "\"ok\""));
+    let (user, missing) =
+        myhttp_core::resolve_json_preview(r#"{"n": {{x}}, "m": {{faker.inteiro}}}"#, lookup)
+            .unwrap();
+    assert_eq!(user, r#"{"n": "ok", "m": 42}"#);
+    assert!(missing.is_empty());
+}
+
+#[test]
+fn json_preview_resolves_user_variables_recursively_with_the_send_rule() {
+    let lookup = |name: &str| match name {
+        "x" => Some(("x", "{{faker.nome}}")),
+        "y" => Some(("y", "{{faker.inteiro}}")),
+        _ => None,
+    };
+    let (text, missing) =
+        myhttp_core::resolve_json_preview(r#"{"n": {{x}}, "s": "{{y}}"}"#, lookup).unwrap();
+    assert_eq!(text, r#"{"n": "Maria Silva", "s": "42"}"#);
+    assert!(missing.is_empty());
+
+    let lookup = |name: &str| (name == "faker.nome").then_some(("faker.nome", "{{nao_existe}}"));
+    let (_, missing) =
+        myhttp_core::resolve_json_preview(r#"{"n": {{faker.nome}}}"#, lookup).unwrap();
+    assert_eq!(missing, vec!["{{nao_existe}}".to_owned()]);
 }
