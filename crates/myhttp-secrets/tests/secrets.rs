@@ -396,6 +396,73 @@ fn export_removes_sensitive_query_values_from_params_and_url() {
 }
 
 #[test]
+fn export_removes_presigned_url_signature_parameters() {
+    let names = [
+        "X-Amz-Signature",
+        "X-Amz-Security-Token",
+        "X-Amz-Credential",
+        "X-Goog-Signature",
+        "X-Goog-Credential",
+        "sig",
+        "Signature",
+    ];
+    let pairs = |names: &[&str]| {
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| format!("{name}=sintetico-{index}"))
+            .chain(["design=visivel".to_owned(), "page=2".to_owned()])
+            .collect::<Vec<_>>()
+    };
+    let cleared = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| format!("{name}="))
+            .chain(["design=visivel".to_owned(), "page=2".to_owned()])
+            .collect::<Vec<_>>()
+    };
+    let doc = json!({
+        "collections": [{
+            "id": "c",
+            "requests": [{
+                "id": "r1",
+                "url": format!("https://example.invalid/p?{}", pairs(&names).join("&")),
+                "params": pairs(&names).join("\n")
+            }],
+            "variables": {
+                "baseUrl": format!("https://example.invalid/p?{}", pairs(&names).join("&"))
+            }
+        }]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let expected_url = format!("https://example.invalid/p?{}", cleared(&names).join("&"));
+    let request = &export.document["collections"][0]["requests"][0];
+    assert_eq!(request["url"], expected_url);
+    assert_eq!(request["params"], cleared(&names).join("\n"));
+    assert_eq!(
+        export.document["collections"][0]["variables"]["baseUrl"],
+        expected_url
+    );
+    assert_eq!(export.stripped_count, names.len() * 3);
+
+    // A comparação não diferencia maiúsculas, mas exige o nome inteiro: `design` fica.
+    let lowercase = ["x-amz-signature", "x-goog-credential", "signature"];
+    let doc = json!({
+        "url": format!("https://example.invalid/p?{}", pairs(&lowercase).join("&"))
+    });
+    let export = sanitize_workspace_for_export(&doc);
+    assert_eq!(
+        export.document["url"],
+        format!(
+            "https://example.invalid/p?{}",
+            cleared(&lowercase).join("&")
+        )
+    );
+    assert_eq!(export.stripped_count, lowercase.len());
+}
+
+#[test]
 fn export_keeps_query_text_that_is_not_a_credential() {
     let urls = [
         "https://example.invalid/#/authors?page=2",

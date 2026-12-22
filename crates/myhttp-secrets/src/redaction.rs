@@ -536,10 +536,29 @@ fn is_sensitive_query_name(raw: &str, auth_names: &[String]) -> bool {
     [name, decoded.trim()].into_iter().any(|name| {
         is_sensitive_variable_name(name)
             || is_sensitive_header_name(name)
+            || is_presigned_query_name(name)
             || auth_names
                 .iter()
                 .any(|custom| !custom.is_empty() && name.eq_ignore_ascii_case(custom))
     })
+}
+
+/// Nomes de parâmetros de URLs pré-assinadas que carregam assinatura ou credencial.
+const PRESIGNED_QUERY_NAMES: [&str; 7] = [
+    "X-Amz-Signature",
+    "X-Amz-Security-Token",
+    "X-Amz-Credential",
+    "X-Goog-Signature",
+    "X-Goog-Credential",
+    "sig",
+    "Signature",
+];
+
+/// Compara o nome inteiro, sem diferenciar maiúsculas, para `sig` não atingir `design`.
+fn is_presigned_query_name(name: &str) -> bool {
+    PRESIGNED_QUERY_NAMES
+        .iter()
+        .any(|presigned| name.eq_ignore_ascii_case(presigned))
 }
 
 /// Decodifica `%XX` e `+` só para comparar; o texto exportado continua como foi escrito.
