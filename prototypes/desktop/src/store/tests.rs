@@ -578,7 +578,7 @@ fn variable_names_that_references_cannot_use_are_not_saved() {
     write(&dir.file(), &document());
     let mut store = open(&dir.file());
     let before = fs::read(dir.file()).unwrap();
-    for name in ["a\"b", "a{b", "a}b", "a\nb"] {
+    for name in ["a\"b", "a{b", "a}b", "a\nb", " a", "a ", "\ta"] {
         let form = EnvForm {
             name: "Local".into(),
             variables: vec![Variable {
@@ -601,11 +601,13 @@ fn variable_names_that_references_cannot_use_are_not_saved() {
         path: "Contas".into(),
     };
     for node in [collection, folder] {
-        let mut form = store.scope_form(&node).unwrap();
-        form.variables = vec![("a\"b".into(), "x".into())];
-        let error = store.save_scope(&node, &form, Active::Keep).unwrap_err();
-        assert!(error.contains("Nome de variável inválido"), "{error}");
-        assert_eq!(fs::read(dir.file()).unwrap(), before);
+        for name in ["a\"b", " a", "a ", "\ta"] {
+            let mut form = store.scope_form(&node).unwrap();
+            form.variables = vec![(name.into(), "x".into())];
+            let error = store.save_scope(&node, &form, Active::Keep).unwrap_err();
+            assert!(error.contains("Nome de variável inválido"), "{error}");
+            assert_eq!(fs::read(dir.file()).unwrap(), before);
+        }
     }
 
     assert!(variable_name_error("nome do cliente").is_none());

@@ -580,13 +580,15 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
     Ok(request)
 }
 
-/// A mesma regra dos nomes que `{{nome}}` reconhece: não pode ficar vazio nem conter
-/// aspas duplas, chaves ou quebra de linha.
+/// A mesma regra dos nomes que `{{nome}}` reconhece: não pode ficar vazio, ter espaço nas
+/// pontas nem conter aspas duplas, chaves ou quebra de linha.
 pub fn variable_name_error(name: &str) -> Option<String> {
     let reason = if name.trim().is_empty() {
         "não pode ficar vazio"
     } else if name.contains(['{', '}', '"', '\n', '\r']) {
         "não pode conter aspas duplas, chaves nem quebra de linha"
+    } else if name.trim() != name {
+        "não pode começar nem terminar com espaço"
     } else {
         return None;
     };

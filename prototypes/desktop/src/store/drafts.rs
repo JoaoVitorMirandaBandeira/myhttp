@@ -2,6 +2,7 @@
 //! reabrir e descartadas ao salvar.
 
 use myhttp_core::{Draft, OrganizeError, Request, Workspace};
+use serde_json::{Value, json};
 
 use super::{
     Active, Form, REDACTED_DRAFT, Store, apply_form, fresh_id, new_request, sensitive_name,
@@ -22,12 +23,9 @@ fn is_literal_secret(value: &str) -> bool {
     !value.is_empty() && !is_reference(value)
 }
 
+/// O valor já está no arquivo, mesmo que o tipo ou o nome da autenticação tenham mudado.
 fn auth_is_saved(request: &Request, saved: Option<&Request>) -> bool {
-    saved.is_some_and(|saved| {
-        saved.auth_type == request.auth_type
-            && saved.auth_name == request.auth_name
-            && saved.auth_value == request.auth_value
-    })
+    saved.is_some_and(|saved| saved.auth_value == request.auth_value)
 }
 
 fn saved_header<'a>(saved: Option<&'a Request>, name: &str) -> Option<&'a str> {
@@ -37,17 +35,69 @@ fn saved_header<'a>(saved: Option<&'a Request>, name: &str) -> Option<&'a str> {
     })
 }
 
+/// Campos retirados de um rascunho que ainda faltam informar.
+#[derive(Default)]
+struct Missing {
+    auth: bool,
+    headers: Vec<String>,
+}
+
+impl Missing {
+    fn read(request: &Request) -> Self {
+        let marker = request.extra.get(REDACTED_DRAFT);
+        let field = |name| marker.and_then(|marker| marker.get(name));
+        Self {
+            auth: field("auth").and_then(Value::as_bool) == Some(true),
+            headers: field("headers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect(),
+        }
+    }
+
+    fn marker(&self) -> Value {
+        json!({ "auth": self.auth, "headers": self.headers })
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.auth && self.headers.is_empty()
+    }
+
+    /// Soma o que faltava no rascunho anterior e continua sem preencher.
+    fn keep_unfilled(&mut self, previous: Self, request: &Request) {
+        self.auth |= previous.auth && request.auth_value.trim().is_empty();
+        for name in previous.headers {
+            let mut values = request
+                .headers
+                .split('\n')
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(key, _)| key.trim().eq_ignore_ascii_case(&name))
+                .map(|(_, value)| value.trim())
+                .peekable();
+            let filled = values.peek().is_some() && values.all(|value| !value.is_empty());
+            let listed = self
+                .headers
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(&name));
+            if !filled && !listed {
+                self.headers.push(name);
+            }
+        }
+    }
+}
+
 /// Tira do rascunho os segredos literais que o arquivo ainda não tem. Referências
 /// `{{variável}}` e `myhttp-secret://` ficam, e o que já está salvo também.
-fn redact_unsaved(request: &mut Request, saved: Option<&Request>) -> bool {
-    let mut redacted = false;
+fn redact_unsaved(request: &mut Request, saved: Option<&Request>) -> Missing {
+    let mut missing = Missing::default();
     if !auth_is_saved(request, saved) && is_literal_secret(&request.auth_value) {
         request.auth_value.clear();
-        redacted = true;
+        missing.auth = true;
     }
     let mut headers = String::with_capacity(request.headers.len());
     let mut first = true;
-    let mut headers_redacted = false;
     for line in request.headers.split('\n') {
         if !first {
             headers.push('\n');
@@ -62,16 +112,15 @@ fn redact_unsaved(request: &mut Request, saved: Option<&Request>) -> bool {
         if sensitive_name(name.trim()) && is_literal_secret(value) && !same_as_saved {
             headers.push_str(name);
             headers.push(':');
-            headers_redacted = true;
+            missing.headers.push(name.trim().to_owned());
         } else {
             headers.push_str(line);
         }
     }
-    if headers_redacted {
+    if !missing.headers.is_empty() {
         request.headers = headers;
-        redacted = true;
     }
-    redacted
+    missing
 }
 
 /// O que uma aba de requisição tem na tela.
@@ -216,14 +265,9 @@ impl Store {
                 continue;
             }
             // Um ID de rascunho repetido impede só esta aba, não as outras.
-            let ambiguous = next.list_drafts().is_ok_and(|drafts| {
-                drafts
-                    .iter()
-                    .filter(|draft| draft.id == edit.draft_id)
-                    .count()
-                    > 1
-            });
-            if ambiguous {
+            let mut previous = next.list_drafts().unwrap_or_default();
+            previous.retain(|draft| draft.id == edit.draft_id);
+            if previous.len() > 1 {
                 states.push(DraftState::Blocked(
                     OrganizeError::AmbiguousDraft.to_string(),
                 ));
@@ -236,9 +280,18 @@ impl Store {
                     continue;
                 }
             };
-            let redacted = redact_unsaved(&mut request, saved);
-            if redacted {
-                request.extra.insert(REDACTED_DRAFT.to_owned(), true.into());
+            let mut missing = redact_unsaved(&mut request, saved);
+            let redacted = !missing.is_empty();
+            // A aba recuperada voltou sem o que foi retirado; o aviso vale até preencher.
+            if edit.base.is_some()
+                && let Some(previous) = previous.first()
+            {
+                missing.keep_unfilled(Missing::read(&previous.request), &request);
+            }
+            if !missing.is_empty() {
+                request
+                    .extra
+                    .insert(REDACTED_DRAFT.to_owned(), missing.marker());
             } else if saved == Some(&request) {
                 discard_in(&mut next, &edit.draft_id)?;
                 states.push(DraftState::Clean);
@@ -312,15 +365,8 @@ impl Store {
                 continue;
             }
             let mut request = draft.request;
-            let redacted = request
-                .extra
-                .get(REDACTED_DRAFT)
-                .and_then(|value| value.as_bool())
-                == Some(true);
-            if redacted {
-                request.extra.remove(REDACTED_DRAFT);
-                any_redacted = true;
-            }
+            // O marcador fica só no arquivo, para não chegar à requisição salva.
+            any_redacted |= request.extra.remove(REDACTED_DRAFT).is_some();
             recovered.push(Recovered {
                 draft_id: draft.id,
                 slot,

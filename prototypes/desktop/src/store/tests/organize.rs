@@ -559,6 +559,116 @@ fn a_draft_redacts_an_unsaved_literal_secret_and_warns_on_recovery() {
     );
 }
 
+/// Reabre o arquivo e monta a aba do primeiro rascunho, como a janela faz.
+fn recovered_tab(dir: &TempDir) -> (Store, Edit, Option<String>) {
+    let store = open(&dir.file());
+    let (mut recovered, notice) = store.recover_drafts();
+    let item = recovered.remove(0);
+    let mut form = form_from_request(&item.request);
+    if let Some((collection, index)) = item.slot {
+        recall_auth(
+            &mut form,
+            &store.workspace().collections[collection].requests[index],
+        );
+    }
+    let mut tab = edit(item.slot, form);
+    tab.draft_id = item.draft_id;
+    tab.request_id = item.request.id.clone();
+    tab.base = Some(item.request);
+    (store, tab, notice)
+}
+
+#[test]
+fn a_recovered_draft_keeps_the_saved_value_when_only_the_type_or_name_changes() {
+    let cases = [
+        (AuthType::Basic, AuthType::Basic),
+        (AuthType::Bearer, AuthType::None),
+        (AuthType::Bearer, AuthType::Inherit),
+    ];
+    for (saved_kind, kind) in cases {
+        let (dir, mut store) = opened();
+        let mut next = store.workspace().clone();
+        next.collections[0].requests[1].auth_type = saved_kind;
+        next.collections[0].requests[1].auth_name = "ana".into();
+        next.collections[0].requests[1].auth_value = "salvo".into();
+        store.write(next).unwrap();
+
+        let mut tab = changed(&store, (0, 1));
+        tab.form.auth = kind;
+        if kind == AuthType::Basic {
+            tab.form.auth_name = "bia".into();
+        }
+        let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+        assert_eq!(states, [DraftState::Stored], "{kind:?}");
+
+        let (mut store, tab, notice) = recovered_tab(&dir);
+        assert_eq!(notice, None);
+        store.save_edit(&tab, Active::Keep).unwrap();
+        let saved = &store.workspace().collections[0].requests[1];
+        assert_eq!(saved.auth_type, kind);
+        assert_eq!(saved.auth_value, "salvo", "{kind:?}");
+    }
+}
+
+#[test]
+fn the_redaction_warning_stays_until_the_field_is_filled_or_the_tab_saved() {
+    // O token salvo vazio deixa o rascunho sem o segredo igual à requisição.
+    for header in [false, true] {
+        let (dir, mut store) = opened();
+        let mut next = store.workspace().clone();
+        next.collections[0].requests[1].auth_type = AuthType::Bearer;
+        store.write(next).unwrap();
+
+        let mut tab = edit(Some((0, 1)), form_at(&store, 0, 1));
+        if header {
+            tab.form.headers = vec![Row::new("Authorization", "Bearer novo")];
+        } else {
+            tab.form.token = "novo-token".into();
+        }
+        let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+        assert!(matches!(states[0], DraftState::Redacted(_)), "{states:?}");
+
+        for _ in 0..2 {
+            let (mut store, tab, notice) = recovered_tab(&dir);
+            assert!(notice.unwrap().contains("não voltou no rascunho"));
+            // Nada na tela se perderia, então o fechamento não é segurado.
+            let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+            assert_eq!(states, [DraftState::Stored]);
+        }
+
+        let (mut store, mut tab, _) = recovered_tab(&dir);
+        if header {
+            tab.form.headers[0].value = "Bearer {{token}}".into();
+        } else {
+            tab.form.token = "{{token}}".into();
+        }
+        store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+        let (mut store, tab, notice) = recovered_tab(&dir);
+        assert_eq!(notice, None, "cabeçalho: {header}");
+
+        store.save_edit(&tab, Active::Keep).unwrap();
+        let saved = &store.workspace().collections[0].requests[1];
+        assert!(!saved.extra.contains_key(REDACTED_DRAFT));
+        assert!(open(&dir.file()).recover_drafts().0.is_empty());
+    }
+}
+
+#[test]
+fn saving_a_tab_recovered_without_the_secret_ends_the_warning() {
+    let (dir, mut store) = opened();
+    let mut tab = changed(&store, (0, 1));
+    tab.form.auth = AuthType::Bearer;
+    tab.form.token = "novo-token".into();
+    store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+
+    let (mut store, tab, notice) = recovered_tab(&dir);
+    assert!(notice.is_some());
+    store.save_edit(&tab, Active::Keep).unwrap();
+    let saved = &store.workspace().collections[0].requests[1];
+    assert!(!saved.extra.contains_key(REDACTED_DRAFT));
+    assert!(open(&dir.file()).recover_drafts().0.is_empty());
+}
+
 #[test]
 fn a_draft_keeps_references_and_the_authentication_already_saved() {
     let (_dir, mut store) = opened();
