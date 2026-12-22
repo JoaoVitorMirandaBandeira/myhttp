@@ -187,6 +187,44 @@ fn inherited_authentication_is_reported_only_when_there_is_a_rule() {
 }
 
 #[test]
+fn an_unreadable_scope_still_reports_the_inherited_authentication() {
+    let (_dir, store) = plain();
+    let mut form = form_at(&store, 0, 0);
+    form.auth = AuthType::Inherit;
+    // Duas variáveis com o mesmo nome: o ambiente não pode ser lido.
+    let mut bad = screen(&store);
+    let environment = bad.environment.as_mut().expect("ambiente");
+    let variable = environment.variables[0].clone();
+    environment.variables.push(variable);
+    let copied = store
+        .copy_curl(&edit(Some((0, 0)), form.clone()), &bad)
+        .expect("cópia");
+    assert!(
+        !copied.command.contains("Authorization"),
+        "{}",
+        copied.command
+    );
+    assert!(
+        has(&copied.warnings, "não foram conferidas"),
+        "{:?}",
+        copied.warnings
+    );
+    assert!(has(&copied.warnings, "herdada"), "{:?}", copied.warnings);
+
+    // Sem herança, o aviso sobre ela não aparece.
+    form.auth = AuthType::None;
+    let copied = store
+        .copy_curl(&edit(Some((0, 0)), form), &bad)
+        .expect("cópia");
+    assert!(
+        has(&copied.warnings, "não foram conferidas"),
+        "{:?}",
+        copied.warnings
+    );
+    assert!(!has(&copied.warnings, "herdada"), "{:?}", copied.warnings);
+}
+
+#[test]
 fn what_the_form_cannot_represent_is_refused_without_a_command() {
     let (_dir, store) = plain();
     let mut form = form_at(&store, 0, 0);
