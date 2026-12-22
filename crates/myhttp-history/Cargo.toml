@@ -1,0 +1,13 @@
+[package]
+name = "myhttp-history"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+myhttp-core = { path = "../myhttp-core" }
+myhttp-secrets = { path = "../myhttp-secrets" }
+myhttp-transport = { path = "../myhttp-transport" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
