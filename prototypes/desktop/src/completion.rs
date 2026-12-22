@@ -2,7 +2,7 @@
 //! cabeçalho e valores comuns de `Accept` e `Content-Type`.
 
 use gpui_kit::{
-    component::input::{Enter, Escape, IndentInline, InputState, MoveDown, MoveUp},
+    component::input::{EditorState, Enter, Escape, IndentInline, InputState, MoveDown, MoveUp},
     prelude::*,
     *,
 };
@@ -63,9 +63,89 @@ pub struct VariableFragment {
     pub query: String,
 }
 
-/// Acha o `{{` aberto mais próximo antes do cursor. Um `}}` entre ele e o cursor já
-/// fechou a referência.
-pub fn variable_fragment(text: &str, cursor: usize) -> Option<VariableFragment> {
+fn editor_variable_name(name: &str) -> bool {
+    is_variable_name(name) && !name.contains([',', '[', ']', ':'])
+}
+
+/// O `}}` só pode ser reaproveitado se as chaves de objetos/arrays antes da referência
+/// ainda tiverem fechamento suficiente depois dele; senão ele fecha o JSON, não a variável.
+fn editor_closer_is_reference(text: &str, start: usize, close_end: usize) -> bool {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut pending = Vec::new();
+    let bytes = text.as_bytes();
+    for &byte in &bytes[..start] {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => pending.push(b'}'),
+            b'[' => pending.push(b']'),
+            b'}' | b']' if pending.last() == Some(&byte) => {
+                pending.pop();
+            }
+            _ => {}
+        }
+    }
+    if pending.is_empty() {
+        return true;
+    }
+    for &byte in &bytes[close_end..] {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => pending.push(b'}'),
+            b'[' => pending.push(b']'),
+            b'}' | b']' if pending.last() == Some(&byte) => {
+                pending.pop();
+                if pending.is_empty() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Diz se a posição está dentro de uma string JSON, respeitando escapes.
+fn editor_in_string_at(text: &str, index: usize) -> bool {
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in &text.as_bytes()[..index] {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        }
+    }
+    in_string
+}
+
+fn variable_fragment_with(text: &str, cursor: usize, editor: bool) -> Option<VariableFragment> {
     if cursor > text.len() || !text.is_char_boundary(cursor) {
         return None;
     }
@@ -78,11 +158,27 @@ pub fn variable_fragment(text: &str, cursor: usize) -> Option<VariableFragment> 
     let tail = &text[cursor..];
     let end = match tail.find("}}") {
         Some(close) => {
+            let close_start = cursor + close;
+            // Dentro de uma string, o `}}` antes das aspas faz parte do texto e
+            // fecha a referência em vez de um objeto JSON.
+            let inside_string = editor
+                && editor_in_string_at(text, start)
+                && editor_in_string_at(text, close_start);
             // Nome vazio ou só com espaços (`{{|}}`) também é absorvido: escolher põe `{{nome}}`.
             let candidate = format!("{}{}", typed, &tail[..close]);
             let candidate = candidate.trim();
-            if candidate.is_empty() || is_variable_name(candidate) {
-                cursor + close + 2
+            let closes_reference = if editor && !inside_string {
+                editor_closer_is_reference(text, start, close_start + 2)
+            } else {
+                true
+            };
+            let named = if editor && !inside_string {
+                candidate.is_empty() || editor_variable_name(candidate)
+            } else {
+                candidate.is_empty() || is_variable_name(candidate)
+            };
+            if named && closes_reference {
+                close_start + 2
             } else {
                 cursor
             }
@@ -94,6 +190,17 @@ pub fn variable_fragment(text: &str, cursor: usize) -> Option<VariableFragment> 
         end,
         query: typed.trim().to_owned(),
     })
+}
+
+/// Acha o `{{` aberto mais próximo antes do cursor em campos de uma linha. Um `}}` entre
+/// ele e o cursor já fechou a referência, e um `}}` depois pode ser reaproveitado.
+pub fn variable_fragment(text: &str, cursor: usize) -> Option<VariableFragment> {
+    variable_fragment_with(text, cursor, false)
+}
+
+/// No editor de várias linhas, só reaproveita o `}}` que de fato fecha a referência.
+pub fn variable_fragment_in_editor(text: &str, cursor: usize) -> Option<VariableFragment> {
+    variable_fragment_with(text, cursor, true)
 }
 
 /// Filtra sem diferenciar maiúsculas nem minúsculas.
@@ -126,8 +233,13 @@ pub struct VariableEdit {
     pub cursor: usize,
 }
 
-pub fn apply_variable(text: &str, cursor: usize, name: &str) -> Option<VariableEdit> {
-    let fragment = variable_fragment(text, cursor)?;
+fn apply_variable_with(
+    text: &str,
+    cursor: usize,
+    name: &str,
+    editor: bool,
+) -> Option<VariableEdit> {
+    let fragment = variable_fragment_with(text, cursor, editor)?;
     let inserted = format!("{}{}{}", "{{", name, "}}");
     let mut out = String::with_capacity(text.len() + inserted.len());
     out.push_str(&text[..fragment.start]);
@@ -138,6 +250,14 @@ pub fn apply_variable(text: &str, cursor: usize, name: &str) -> Option<VariableE
         text: out,
         cursor: fragment.start + inserted.len(),
     })
+}
+
+pub fn apply_variable(text: &str, cursor: usize, name: &str) -> Option<VariableEdit> {
+    apply_variable_with(text, cursor, name, false)
+}
+
+pub fn apply_variable_in_editor(text: &str, cursor: usize, name: &str) -> Option<VariableEdit> {
+    apply_variable_with(text, cursor, name, true)
 }
 
 /// Valores comuns para o cabeçalho informado, sem diferenciar maiúsculas.
@@ -184,8 +304,75 @@ enum CompletionKind {
     Text,
 }
 
+#[derive(Clone)]
+enum CompletionTarget {
+    Input(Entity<InputState>),
+    Editor(Entity<EditorState>),
+}
+
+impl CompletionTarget {
+    fn entity_id(&self) -> EntityId {
+        match self {
+            Self::Input(input) => input.entity_id(),
+            Self::Editor(editor) => editor.entity_id(),
+        }
+    }
+
+    fn value(&self, cx: &App) -> String {
+        match self {
+            Self::Input(input) => input.read(cx).value().to_string(),
+            Self::Editor(editor) => editor.read(cx).value().to_string(),
+        }
+    }
+
+    fn cursor(&self, cx: &App) -> usize {
+        match self {
+            Self::Input(input) => input.read(cx).cursor(),
+            Self::Editor(editor) => editor.read(cx).cursor(),
+        }
+    }
+
+    fn selected_range(&self, cx: &App) -> std::ops::Range<usize> {
+        match self {
+            Self::Input(input) => input.read(cx).selected_range(),
+            Self::Editor(editor) => editor.read(cx).selected_range(),
+        }
+    }
+
+    fn bounds(&self, cx: &App) -> Bounds<Pixels> {
+        match self {
+            Self::Input(input) => input.read(cx).input_bounds(),
+            Self::Editor(editor) => {
+                let state = editor.read(cx);
+                let cursor = state.cursor();
+                let bounds = state
+                    .prepaint_caret_geometry()
+                    .map(|geometry| {
+                        let caret = geometry.cursor_bounds();
+                        Bounds::new(
+                            point(caret.left(), caret.top() + geometry.scroll_offset().y),
+                            size(
+                                caret.size.width.max(px(1.)),
+                                geometry.line_height().max(px(1.)),
+                            ),
+                        )
+                    })
+                    .or_else(|| state.range_to_bounds(&(cursor..cursor)))
+                    .unwrap_or_else(|| state.input_bounds());
+                Bounds::new(
+                    bounds.origin,
+                    size(
+                        bounds.size.width.max(px(1.)),
+                        bounds.size.height.max(px(1.)),
+                    ),
+                )
+            }
+        }
+    }
+}
+
 struct OpenCompletion {
-    input: Entity<InputState>,
+    target: CompletionTarget,
     kind: CompletionKind,
     suggestions: Vec<Suggestion>,
     selected: usize,
@@ -196,8 +383,7 @@ impl OpenCompletion {
     /// A lista só vale enquanto o cursor é o de quando abriu e nada está selecionado; qualquer
     /// movimento ou seleção a esconde, inclusive Shift+setas.
     fn current(&self, cx: &App) -> bool {
-        let state = self.input.read(cx);
-        state.cursor() == self.cursor && state.selected_range().is_empty()
+        self.target.cursor(cx) == self.cursor && self.target.selected_range(cx).is_empty()
     }
 }
 
@@ -211,7 +397,7 @@ impl CompletionState {
     fn is_open_for(&self, id: EntityId) -> bool {
         self.open
             .as_ref()
-            .is_some_and(|open| open.input.entity_id() == id)
+            .is_some_and(|open| open.target.entity_id() == id)
     }
 
     pub fn dismiss(&mut self) {
@@ -230,7 +416,23 @@ pub fn input_with_completion<E: IntoElement + 'static>(
     cx: &Context<Workbench>,
     child: E,
 ) -> Div {
-    let id = state.entity_id();
+    with_completion_actions(state.entity_id(), cx, child)
+}
+
+/// Envolve um editor de várias linhas com os atalhos da lista de variáveis.
+pub fn editor_with_completion<E: IntoElement + 'static>(
+    state: &Entity<EditorState>,
+    cx: &Context<Workbench>,
+    child: E,
+) -> Div {
+    with_completion_actions(state.entity_id(), cx, child)
+}
+
+fn with_completion_actions<E: IntoElement + 'static>(
+    id: EntityId,
+    cx: &Context<Workbench>,
+    child: E,
+) -> Div {
     div()
         .relative()
         .w_full()
@@ -327,21 +529,21 @@ impl Workbench {
 
     fn set_completion(
         &mut self,
-        input: &Entity<InputState>,
+        target: CompletionTarget,
         kind: CompletionKind,
         suggestions: Vec<Suggestion>,
         cx: &mut Context<Self>,
     ) {
         if suggestions.is_empty() {
-            if self.completion.is_open_for(input.entity_id()) {
+            if self.completion.is_open_for(target.entity_id()) {
                 self.completion.open = None;
                 cx.notify();
             }
             return;
         }
-        let cursor = input.read(cx).cursor();
+        let cursor = target.cursor(cx);
         self.completion.open = Some(OpenCompletion {
-            input: input.clone(),
+            target,
             kind,
             suggestions,
             selected: 0,
@@ -351,10 +553,35 @@ impl Workbench {
         cx.notify();
     }
 
-    pub fn completion_blurred(&mut self, input: &Entity<InputState>, cx: &mut Context<Self>) {
-        if self.completion.is_open_for(input.entity_id()) {
+    fn completion_blurred_for(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        if self.completion.is_open_for(id) {
             self.completion.open = None;
             cx.notify();
+        }
+    }
+
+    pub fn completion_blurred(&mut self, input: &Entity<InputState>, cx: &mut Context<Self>) {
+        self.completion_blurred_for(input.entity_id(), cx);
+    }
+
+    pub fn completion_editor_blurred(
+        &mut self,
+        editor: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.completion_blurred_for(editor.entity_id(), cx);
+    }
+
+    /// O editor ainda não pintou o cursor novo neste quadro; pede mais um
+    /// desenho para a lista usar a geometria atualizada do cursor.
+    pub fn completion_refresh_anchor_after_paint(
+        &self,
+        editor: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.completion.is_open_for(editor.entity_id()) {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
     }
 
@@ -377,7 +604,7 @@ impl Workbench {
         let Some(open) = self.completion.open.as_mut() else {
             return false;
         };
-        if open.input.entity_id() != id {
+        if open.target.entity_id() != id {
             return false;
         }
         if !open.current(cx) {
@@ -409,10 +636,10 @@ impl Workbench {
         let Some(open) = self.completion.open.as_ref() else {
             return false;
         };
-        if open.input.entity_id() != id {
+        if open.target.entity_id() != id {
             return false;
         }
-        let input = open.input.clone();
+        let target = open.target.clone();
         let kind = open.kind;
         let current = open.current(cx);
         let Some(suggestion) = open.suggestions.get(open.selected).cloned() else {
@@ -420,32 +647,48 @@ impl Workbench {
             cx.notify();
             return false;
         };
-        let text = input.read(cx).value().to_string();
-        let cursor = input.read(cx).cursor();
         if !current {
             self.completion.open = None;
             cx.notify();
             return false;
         }
-        match kind {
-            CompletionKind::Variable => {
-                let Some(edit) = apply_variable(&text, cursor, &suggestion.label) else {
-                    self.completion.open = None;
-                    cx.notify();
-                    return false;
-                };
+        let text = target.value(cx);
+        let cursor = target.cursor(cx);
+        if kind == CompletionKind::Variable {
+            let edit = match &target {
+                CompletionTarget::Input(_) => apply_variable(&text, cursor, &suggestion.label),
+                CompletionTarget::Editor(_) => {
+                    apply_variable_in_editor(&text, cursor, &suggestion.label)
+                }
+            };
+            let Some(edit) = edit else {
                 self.completion.open = None;
-                let inserted = format!("{}{}{}", "{{", suggestion.label, "}}");
-                input.update(cx, |state, cx| {
-                    state.set_selected_range(edit.range.clone(), cx);
-                    state.replace(inserted, window, cx);
-                    state.set_selected_range(edit.cursor..edit.cursor, cx);
-                });
+                cx.notify();
+                return false;
+            };
+            self.completion.open = None;
+            let inserted = format!("{}{}{}", "{{", suggestion.label, "}}");
+            match &target {
+                CompletionTarget::Input(input) => {
+                    input.update(cx, |state, cx| {
+                        state.set_selected_range(edit.range.clone(), cx);
+                        state.replace(inserted, window, cx);
+                        state.set_selected_range(edit.cursor..edit.cursor, cx);
+                    });
+                }
+                CompletionTarget::Editor(editor) => {
+                    editor.update(cx, |state, cx| {
+                        state.set_selected_range(edit.range.clone(), cx);
+                        state.replace(inserted, window, cx);
+                        state.set_selected_range(edit.cursor..edit.cursor, cx);
+                    });
+                }
             }
-            CompletionKind::Text => {
-                let len = text.len();
-                let label = suggestion.label.clone();
-                self.completion.open = None;
+        } else {
+            let len = text.len();
+            let label = suggestion.label.clone();
+            self.completion.open = None;
+            if let CompletionTarget::Input(input) = &target {
                 input.update(cx, |state, cx| {
                     state.set_selected_range(0..len, cx);
                     state.replace(label.clone(), window, cx);
@@ -469,7 +712,7 @@ impl Workbench {
         let Some(open) = self.completion.open.as_mut() else {
             return;
         };
-        if open.input.entity_id() != id || index >= open.suggestions.len() {
+        if open.target.entity_id() != id || index >= open.suggestions.len() {
             return;
         }
         open.selected = index;
@@ -484,23 +727,24 @@ impl Workbench {
 
     fn completion_variables_from(
         &mut self,
-        target: VariableTarget,
-        input: &Entity<InputState>,
+        scope: VariableTarget,
+        target: CompletionTarget,
         cx: &mut Context<Self>,
     ) {
-        let (text, cursor) = {
-            let state = input.read(cx);
-            (state.value().to_string(), state.cursor())
+        let (text, cursor) = (target.value(cx), target.cursor(cx));
+        let fragment = match &target {
+            CompletionTarget::Input(_) => variable_fragment(&text, cursor),
+            CompletionTarget::Editor(_) => variable_fragment_in_editor(&text, cursor),
         };
-        let Some(fragment) = variable_fragment(&text, cursor) else {
-            if self.completion.is_open_for(input.entity_id()) {
+        let Some(fragment) = fragment else {
+            if self.completion.is_open_for(target.entity_id()) {
                 self.completion.open = None;
                 cx.notify();
             }
             return;
         };
-        let suggestions = self.variable_suggestions(target, &fragment.query, cx);
-        self.set_completion(input, CompletionKind::Variable, suggestions, cx);
+        let suggestions = self.variable_suggestions(scope, &fragment.query, cx);
+        self.set_completion(target, CompletionKind::Variable, suggestions, cx);
     }
 
     pub fn completion_variables_changed(
@@ -509,7 +753,24 @@ impl Workbench {
         input: &Entity<InputState>,
         cx: &mut Context<Self>,
     ) {
-        self.completion_variables_from(VariableTarget::Request(request), input, cx);
+        self.completion_variables_from(
+            VariableTarget::Request(request),
+            CompletionTarget::Input(input.clone()),
+            cx,
+        );
+    }
+
+    pub fn completion_editor_variables_changed(
+        &mut self,
+        request: usize,
+        editor: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.completion_variables_from(
+            VariableTarget::Request(request),
+            CompletionTarget::Editor(editor.clone()),
+            cx,
+        );
     }
 
     pub fn completion_auth_changed(
@@ -518,12 +779,12 @@ impl Workbench {
         input: &Entity<InputState>,
         cx: &mut Context<Self>,
     ) {
-        let target = match target {
+        let scope = match target {
             TabKey::Request(id) => VariableTarget::Request(id),
             TabKey::Scope(id) => VariableTarget::Scope(id),
             TabKey::Environment(_) | TabKey::Network => return,
         };
-        self.completion_variables_from(target, input, cx);
+        self.completion_variables_from(scope, CompletionTarget::Input(input.clone()), cx);
     }
 
     pub fn completion_header_key_changed(
@@ -539,11 +800,21 @@ impl Workbench {
         if let Some(fragment) = variable_fragment(&text, cursor) {
             let suggestions =
                 self.variable_suggestions(VariableTarget::Request(request), &fragment.query, cx);
-            self.set_completion(input, CompletionKind::Variable, suggestions, cx);
+            self.set_completion(
+                CompletionTarget::Input(input.clone()),
+                CompletionKind::Variable,
+                suggestions,
+                cx,
+            );
             return;
         }
         let suggestions = header_suggestions(&HEADER_NAMES, &text);
-        self.set_completion(input, CompletionKind::Text, suggestions, cx);
+        self.set_completion(
+            CompletionTarget::Input(input.clone()),
+            CompletionKind::Text,
+            suggestions,
+            cx,
+        );
     }
 
     pub fn completion_header_value_changed(
@@ -560,13 +831,23 @@ impl Workbench {
         if let Some(fragment) = variable_fragment(&text, cursor) {
             let suggestions =
                 self.variable_suggestions(VariableTarget::Request(request), &fragment.query, cx);
-            self.set_completion(input, CompletionKind::Variable, suggestions, cx);
+            self.set_completion(
+                CompletionTarget::Input(input.clone()),
+                CompletionKind::Variable,
+                suggestions,
+                cx,
+            );
             return;
         }
         let key_text = key.read(cx).value().to_string();
         let options = header_options(&key_text);
         let suggestions = header_suggestions(options, &text);
-        self.set_completion(input, CompletionKind::Text, suggestions, cx);
+        self.set_completion(
+            CompletionTarget::Input(input.clone()),
+            CompletionKind::Text,
+            suggestions,
+            cx,
+        );
     }
 
     pub fn completion_view(&self, window: &Window, cx: &Context<Self>) -> Option<Deferred> {
@@ -574,7 +855,7 @@ impl Workbench {
         if !open.current(cx) {
             return None;
         }
-        let bounds = open.input.read(cx).input_bounds();
+        let bounds = open.target.bounds(cx);
         if bounds.size.width <= px(0.) {
             return None;
         }
@@ -596,7 +877,7 @@ impl Workbench {
                     max_height.min(available_above.max(px(0.))),
                 )
             };
-        let input_id = open.input.entity_id();
+        let input_id = open.target.entity_id();
         let rows = open
             .suggestions
             .iter()
@@ -694,8 +975,8 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCEPT_VALUES, apply_variable, filter_items, filter_strs, header_options, matches_query,
-        variable_fragment,
+        ACCEPT_VALUES, apply_variable, apply_variable_in_editor, filter_items, filter_strs,
+        header_options, matches_query, variable_fragment, variable_fragment_in_editor,
     };
 
     #[test]
@@ -796,6 +1077,95 @@ mod tests {
         let cursor = tail.find("ba").unwrap() + 2;
         let edit = apply_variable(tail, cursor, "baseUrl").unwrap();
         assert_eq!(edit.text, "{{baseUrl}} e {{outra}}/contas");
+    }
+
+    #[test]
+    fn editor_variable_selection_preserves_json_closers() {
+        let cases = [
+            (r#"{"a":{"b":{{}}"#, r#"{"a":{"b":{{nome}}}}"#),
+            (r#"{"a":{"b":[{{,2]}}"#, r#"{"a":{"b":[{{nome}},2]}}"#),
+            (
+                r#"{"nome": {{, "idade": 42}"#,
+                r#"{"nome": {{nome}}, "idade": 42}"#,
+            ),
+            (
+                r#"{"nome": {{}}, "idade": 42}"#,
+                r#"{"nome": {{nome}}, "idade": 42}"#,
+            ),
+            (r#"{"a":{"b":{{}}}}"#, r#"{"a":{"b":{{nome}}}}"#),
+            ("{{}}", "{{nome}}"),
+            ("{{nome}}", "{{nome}}"),
+        ];
+        for (text, expected) in cases {
+            let cursor = if text == "{{nome}}" {
+                text.find("no").unwrap() + 2
+            } else {
+                text.find("{{").unwrap() + 2
+            };
+            let fragment = variable_fragment_in_editor(text, cursor).unwrap();
+            assert_eq!(
+                fragment.query,
+                if text == "{{nome}}" { "no" } else { "" },
+                "{text}"
+            );
+            let edit = apply_variable_in_editor(text, cursor, "nome").unwrap();
+            assert_eq!(edit.text, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn editor_variable_inside_json_string_reuses_its_close_braces() {
+        let cases = [
+            (
+                r#"{"url": "{{host}}""#,
+                "ho",
+                "host",
+                r#"{"url": "{{host}}""#,
+            ),
+            (
+                r#"{"a":"{{api:url}}"}"#,
+                "ap",
+                "nome",
+                r#"{"a":"{{nome}}"}"#,
+            ),
+            (
+                r#"{"texto": "disse \"oi\" {{host}}""#,
+                "ho",
+                "host",
+                r#"{"texto": "disse \"oi\" {{host}}""#,
+            ),
+            (
+                r#"{"a":{"b":"{{"}}"#,
+                "",
+                "nome",
+                r#"{"a":{"b":"{{nome}}"}}"#,
+            ),
+        ];
+        for (text, typed, name, expected) in cases {
+            let cursor = if typed.is_empty() {
+                text.find("{{").unwrap() + 2
+            } else {
+                text.find(typed).unwrap() + typed.len()
+            };
+            let edit = apply_variable_in_editor(text, cursor, name).unwrap();
+            assert_eq!(edit.text, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn one_line_fields_keep_reusing_the_closing_braces() {
+        // Fora do editor de corpo, nada muda: o próximo `}}` ainda é reaproveitado.
+        let text = r#"{"a":{"b":{{}}"#;
+        let cursor = text.find("{{").unwrap() + 2;
+        let edit = apply_variable(text, cursor, "nome").unwrap();
+        assert_eq!(edit.text, r#"{"a":{"b":{{nome}}"#);
+
+        let footer = "{{nome}}";
+        let cursor = footer.find("no").unwrap() + 2;
+        let edit = apply_variable(footer, cursor, "nome").unwrap();
+        assert_eq!(edit.text, "{{nome}}");
+        let fragment = variable_fragment(footer, cursor).unwrap();
+        assert_eq!(fragment.end, footer.len());
     }
 
     #[test]
