@@ -246,6 +246,7 @@ fn missing_paths_are_reported_in_preview_and_refused_before_sending() {
     );
 
     let mut screen = Screen {
+        environment_slot: Some(0),
         environment: store.workspace().environments.first().map(env_form),
         scopes: Vec::new(),
     };
@@ -325,6 +326,7 @@ fn sends_multipart_and_files_to_local_server_with_streaming() {
     let (base_url, server) = spawn_recording_server(3);
 
     let screen = Screen {
+        environment_slot: Some(0),
         environment: store.workspace().environments.first().map(env_form),
         scopes: Vec::new(),
     };
@@ -499,6 +501,7 @@ fn preview_masks_secret_variables_in_paths_file_names_and_mime() {
     let store = open(&dir.file());
 
     let mut screen = Screen {
+        environment_slot: Some(0),
         environment: store.workspace().environments.first().map(env_form),
         scopes: Vec::new(),
     };

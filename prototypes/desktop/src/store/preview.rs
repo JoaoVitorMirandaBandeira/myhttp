@@ -38,6 +38,8 @@ pub const MASK: &str = "••••";
 pub struct Screen {
     /// Ambiente ativo, como o editor o mostra.
     pub environment: Option<EnvForm>,
+    /// Posição desse ambiente no arquivo; ausente se ele ainda não foi salvo.
+    pub environment_slot: Option<usize>,
     /// Abas de coleção e pasta com alterações.
     pub scopes: Vec<(NodeRef, ScopeForm)>,
 }
@@ -187,11 +189,13 @@ impl Store {
         let mut invalid = HashSet::new();
         if let Some(form) = &screen.environment {
             let enabled = || form.variables.iter().filter(|variable| variable.enabled);
-            let saved_names: HashSet<String> = self
-                .workspace()
-                .environments
-                .iter()
-                .flat_map(|environment| env_form(environment).variables)
+            // Só o ambiente que a tela mostra: o mesmo nome salvo em outro não o libera.
+            let saved_names: HashSet<String> = screen
+                .environment_slot
+                .and_then(|slot| self.workspace().environments.get(slot))
+                .map(|environment| env_form(environment).variables)
+                .unwrap_or_default()
+                .into_iter()
                 .map(|variable| variable.name)
                 .collect();
             // Um nome inválido ainda não salvo continua recusado logo aqui.
