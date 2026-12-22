@@ -14,6 +14,7 @@ use crate::{HttpMethod, body::BodyKind, demo::EXAMPLES};
 
 mod drafts;
 mod history;
+mod import;
 mod preview;
 mod scopes;
 mod structure;
@@ -22,6 +23,7 @@ pub use drafts::{DraftState, Edit, new_id};
 pub use history::{
     Dispatch, Listing, Recording, Snapshot, environment_warning, load_history, prune_history,
 };
+pub use import::{Import, Summary, read_import};
 pub use preview::{
     EffectiveAuth, Inspected, PreparedSend, Screen, sensitive_header, sensitive_name,
 };
@@ -351,6 +353,7 @@ pub fn new_request() -> Request {
         params: String::new(),
         body_type: BodyType::None,
         body: String::new(),
+        upload: None,
         auth_type: AuthType::None,
         auth_name: String::new(),
         auth_value: String::new(),

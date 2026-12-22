@@ -14,7 +14,7 @@ use rustls::server::ParsedCertificate;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use url::Url;
 
-use crate::alert::AlertConnector;
+use crate::alert::{AlertConnector, OpenedConnection};
 use crate::config::{CancelHandle, RedirectPolicy, TlsOptions, TransportOptions};
 use crate::error::{TransportError, classify_client_error, classify_hyper_error};
 use crate::proxy::{CompiledProxy, TransportConnector};
@@ -177,13 +177,14 @@ impl TransportClient {
                 payload,
                 self.proxy.as_deref(),
             )?;
+            let opened = OpenedConnection::default();
             let response = tokio::select! {
                 biased;
                 error = failure.wait() => return Err(error),
-                response = self.client.request(hyper_req) => response.map_err(|err| {
+                response = opened.watch(self.client.request(hyper_req)) => response.map_err(|err| {
                     failure
                         .error()
-                        .unwrap_or_else(|| classify_client_error(&err, via_http_proxy))
+                        .unwrap_or_else(|| classify_client_error(&err, &opened, via_http_proxy))
                 })?,
             };
 

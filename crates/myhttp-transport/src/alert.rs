@@ -3,11 +3,14 @@
 //! No TLS 1.3 o certificado de cliente só é avaliado depois de o cliente concluir o handshake.
 //! Um servidor que o recusa envia o alerta e fecha; se a escrita da requisição falhar primeiro
 //! (*reset* ou *broken pipe*), o motivo se perderia e a falha pareceria de conexão.
+//!
+//! Se a conexão cair antes de o `hyper` considerá-la pronta (visto no HTTP/2), o erro da
+//! requisição não a referencia; por isso a requisição também guarda a conexão que abriu.
 
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 
 use http::Uri;
@@ -22,6 +25,30 @@ pub(crate) fn received_alert(connected: &Connected) -> Option<String> {
     let mut extras = http::Extensions::new();
     connected.get_extras(&mut extras);
     extras.get::<TlsAlert>()?.get().cloned()
+}
+
+tokio::task_local! {
+    static OPENED: OpenedConnection;
+}
+
+/// Conexão mais recente aberta por uma requisição.
+#[derive(Clone, Default)]
+pub(crate) struct OpenedConnection(Arc<Mutex<TlsAlert>>);
+
+impl OpenedConnection {
+    /// Executa `request` registrando a conexão que ela abrir.
+    pub(crate) fn watch<F: Future>(&self, request: F) -> impl Future<Output = F::Output> {
+        OPENED.scope(self.clone(), request)
+    }
+
+    pub(crate) fn received_alert(&self) -> Option<String> {
+        let alert = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        alert.get().cloned()
+    }
+
+    fn replace(&self, alert: TlsAlert) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = alert;
+    }
 }
 
 /// Conector que envolve os fluxos produzidos pelo conector TLS.
@@ -42,12 +69,15 @@ where
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
+        let alert = TlsAlert::default();
+        // O `hyper-util` chama o conector de dentro do futuro da requisição.
+        let _ = OPENED.try_with(|opened| opened.replace(Arc::clone(&alert)));
         let connecting = self.0.call(dst);
         Box::pin(async move {
             connecting.await.map(|inner| AlertStream {
                 inner,
                 write_error: None,
-                alert: TlsAlert::default(),
+                alert,
             })
         })
     }

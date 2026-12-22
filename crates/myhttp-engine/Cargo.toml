@@ -5,11 +5,13 @@ edition.workspace = true
 
 [dependencies]
 myhttp-core = { path = "../myhttp-core" }
+myhttp-runner = { path = "../myhttp-runner" }
 myhttp-secrets = { path = "../myhttp-secrets" }
 myhttp-transport = { path = "../myhttp-transport" }
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context"] }
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 tempfile.workspace = true

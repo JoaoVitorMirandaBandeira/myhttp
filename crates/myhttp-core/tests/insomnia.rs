@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use myhttp_core::{
     AuthType, BodyType, Collection, Environment, ExportLoss, Folder, ImportIssue, ImportNote,
-    ImportedItem, InsomniaError, InsomniaImport, NoteScope, PreparedRequest, Request, Workspace,
-    export_insomnia, import_insomnia,
+    ImportedItem, InsomniaError, InsomniaImport, NoteScope, PreparedRequest, Request, Upload,
+    UploadField, Workspace, export_insomnia, import_insomnia,
 };
 use serde_json::{Value, json};
 
@@ -506,6 +506,7 @@ fn request(name: &str, folder: &str) -> Request {
         params: String::new(),
         body_type: BodyType::None,
         body: String::new(),
+        upload: None,
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -659,4 +660,49 @@ fn environments_without_collections_get_a_placeholder() {
     let again = workspace_of(&reimport(&workspace));
     assert_eq!(again.environments[0].name, "Só");
     assert!(export_insomnia(&Workspace::default()).losses.is_empty());
+}
+
+#[test]
+fn export_warns_that_upload_is_unsupported_without_reading_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk_file = dir.path().join("segredo.bin");
+    std::fs::write(&disk_file, b"CONTEUDO-DISCO-INSOMNIA").unwrap();
+
+    let mut req = request("upload", "");
+    req.auth_type = AuthType::None;
+    req.upload = Some(Upload::Multipart {
+        fields: vec![
+            UploadField::Text {
+                name: "campo".into(),
+                value: "VALOR-UPLOAD".into(),
+            },
+            UploadField::File {
+                name: "arquivo".into(),
+                path: disk_file.to_string_lossy().into_owned(),
+                file_name: None,
+                content_type: None,
+            },
+        ],
+    });
+    let workspace = Workspace {
+        collections: vec![Collection {
+            id: "c".into(),
+            name: "Principal".into(),
+            folders: Vec::new(),
+            requests: vec![req],
+            variables: Default::default(),
+            auth_type: AuthType::None,
+            auth_name: String::new(),
+            auth_value: String::new(),
+            extra: Default::default(),
+        }],
+        ..Workspace::default()
+    };
+
+    let export = export_insomnia(&workspace);
+    assert_eq!(export.losses, [ExportLoss::Upload]);
+    let text = export.document.to_string();
+    assert!(!text.contains("CONTEUDO-DISCO-INSOMNIA"));
+    assert!(!text.contains("VALOR-UPLOAD"));
+    assert!(!text.contains("segredo.bin"));
 }

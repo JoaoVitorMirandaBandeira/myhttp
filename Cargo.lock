@@ -947,11 +947,13 @@ version = "0.2.0"
 dependencies = [
  "clap",
  "myhttp-core",
+ "myhttp-runner",
  "myhttp-secrets",
  "myhttp-transport",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -986,6 +988,20 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "myhttp-runner"
+version = "0.2.0"
+dependencies = [
+ "base64",
+ "myhttp-core",
+ "myhttp-secrets",
+ "myhttp-transport",
+ "serde",
+ "serde_json",
+ "thiserror",
  "url",
 ]
 
