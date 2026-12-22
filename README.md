@@ -138,3 +138,7 @@ A exportação escreve o JSON no stdout e as perdas no stderr. Credenciais de au
 O teste HTTP usa um servidor efêmero em loopback. O teste da janela requer uma sessão gráfica. O workflow do GitHub Actions usa Xvfb e exige os dois testes de integração.
 
 Para revisar as issues antes de publicar, use `/usr/bin/python3 tools/publish_backlog.py --dry-run`. O modo `--repo dono/nome` usa uma sessão autenticada do GitHub CLI para publicar no repositório indicado.
+
+## Licença
+
+O myhttp é distribuído sob a licença MIT, em [LICENSE](LICENSE). As dependências mantêm suas próprias licenças, listadas no inventário e nos textos incluídos no pacote Linux.
