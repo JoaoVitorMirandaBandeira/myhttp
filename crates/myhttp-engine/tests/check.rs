@@ -201,3 +201,43 @@ fn secrets_plan_and_sanitize_export_hide_plaintext_credentials() {
         ""
     );
 }
+
+#[test]
+fn check_resolves_inherited_auth_and_reports_missing_variables_without_values() {
+    let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../myhttp-core/tests/fixtures/workspace-v1.json"
+    ))
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("workspace.json");
+    doc["version"] = 2.into();
+    let c = &mut doc["collections"][0];
+    c["folders"] = serde_json::json!([{
+        "id":"p", "path":"Catálogo", "auth_type":"Bearer", "auth_value":"{{token}}"
+    }]);
+    c["requests"][0]["auth_type"] = "Herdar".into();
+    c["requests"][0]["headers"] = "Accept: application/json".into();
+    c["requests"][0]["variables"] =
+        serde_json::json!({"token":"myhttp-secret://env/MYHTTP_TEST_LOCAL"});
+    let check = |doc: &serde_json::Value| {
+        std::fs::write(&path, doc.to_string()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+            .arg("--workspace")
+            .arg(&path)
+            .args(["check", "request"])
+            .env("MYHTTP_TEST_LOCAL", "sintetico-local")
+            .output()
+            .unwrap()
+    };
+    let output = check(&doc);
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("3 cabeçalho(s)"));
+    assert!(!stdout.contains("sintetico-local"));
+    doc["collections"][0]["folders"][0]["auth_value"] = "sintetico-privado{{ausente}}".into();
+    let output = check(&doc);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("autenticação") && stderr.contains("ausente"));
+    assert!(!stderr.contains("sintetico-privado"));
+}

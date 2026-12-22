@@ -26,7 +26,7 @@ O fluxo em duas etapas evita sobrescrever credenciais sem revisão prévia:
 
 1. **`plan_workspace_migration`** (`myhttp-engine --workspace <arquivo> secrets plan`):
    - Lê o JSON (v1 ou v2) sem modificá-lo;
-   - Identifica `auth_value` (quando `auth_type != "Nenhuma"`) e variáveis com nomes sensíveis (`token`, `secret`, `password`, `senha`, `api_key`, etc.) ainda em texto claro;
+   - Identifica valores de `auth_value` em texto claro, inclusive os guardados em regras inativas, e variáveis com nomes sensíveis (`token`, `secret`, `password`, `senha`, `api_key` etc.) em coleções, pastas, ambientes, requisições e rascunhos. Referências simples como `{{token}}` continuam apontando para a variável do escopo ativo.
    - Exibe uma prévia mascarada e uma referência ilustrativa;
    - Detecta arquivos de backup adjacentes (`.v1.bak` e `.bak`) e emite `BackupGuidance` explicando que backups antigos preservam valores em texto claro e orientando validação e limpeza segura após a migração.
 2. **`apply_workspace_migration`**:

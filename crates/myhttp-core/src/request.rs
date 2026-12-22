@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -7,7 +8,10 @@ use regex::Regex;
 use thiserror::Error;
 use url::{Url, form_urlencoded};
 
-use crate::workspace::{AuthType, BodyType, Request, Variables, Workspace};
+use crate::organize::is_same_or_descendant;
+use crate::workspace::{
+    AuthType, BodyType, Collection, Environment, Folder, Request, Variables, Workspace,
+};
 
 static VARIABLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{\s*([^{}]+?)\s*\}\}").expect("expressão de variável válida"));
@@ -41,10 +45,10 @@ pub enum PrepareError {
     AmbiguousRequest,
     #[error("O ambiente ativo não foi encontrado.")]
     EnvironmentNotFound,
-    #[error("Variável indefinida: {0}.")]
-    Undefined(String),
-    #[error("Referência circular ou profunda demais: {0}.")]
-    VariableCycle(String),
+    #[error("Variável indefinida em {field}: {name}.")]
+    Undefined { field: String, name: String },
+    #[error("Referência circular ou profunda demais em {field}: {name}.")]
+    VariableCycle { field: String, name: String },
     #[error("O campo excedeu o limite de tamanho ou de substituições de variáveis.")]
     ExpansionLimit,
     #[error("Falha ao resolver uma credencial: {0}")]
@@ -67,17 +71,71 @@ pub enum PrepareError {
     HeadBody,
 }
 
+/// A pasta é identificada pelo caminho completo, mesmo quando o ID se repete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope<'a> {
+    Collection(&'a Collection),
+    Folder(&'a Folder),
+    Environment(&'a Environment),
+    Request(&'a Request),
+}
+
+impl<'a> Scope<'a> {
+    fn variables(self) -> &'a Variables {
+        match self {
+            Self::Collection(c) => &c.variables,
+            Self::Folder(f) => &f.variables,
+            Self::Environment(e) => &e.variables,
+            Self::Request(r) => &r.variables,
+        }
+    }
+
+    fn auth(self) -> (AuthType, &'a str, &'a str) {
+        match self {
+            Self::Collection(c) => (c.auth_type, &c.auth_name, &c.auth_value),
+            Self::Folder(f) => (f.auth_type, &f.auth_name, &f.auth_value),
+            Self::Request(r) => (r.auth_type, &r.auth_name, &r.auth_value),
+            Self::Environment(_) => (AuthType::Inherit, "", ""),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Inspection<'a> {
+    /// Para cada variável usada, a definição vencedora seguida das sobrepostas.
+    pub variables: BTreeMap<&'a str, Vec<Scope<'a>>>,
+    pub environment: Option<&'a Environment>,
+    pub auth_type: AuthType,
+    /// Ausente só quando toda a cadeia herda, sem regra explícita.
+    pub auth_origin: Option<Scope<'a>>,
+}
+
 impl Workspace {
+    /// A interface usa `myhttp_secrets::SecretValue::masked`, pois o núcleo desconhece quais variáveis são secretas.
+    pub fn inspect(&self, request_id: &str) -> Result<Inspection<'_>, PrepareError> {
+        self.resolve_request(request_id, |_| Ok(None))
+            .map(|(_, inspection)| inspection)
+    }
+
     pub fn prepare(&self, request_id: &str) -> Result<PreparedRequest, PrepareError> {
         self.prepare_with_secrets(request_id, |_| Ok(None))
     }
 
-    /// Resolves complete field values and referenced variables before encoding a request.
+    /// Resolve campos completos e variáveis referenciadas antes de codificar a requisição.
     pub fn prepare_with_secrets(
         &self,
         request_id: &str,
-        mut secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
+        secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
     ) -> Result<PreparedRequest, PrepareError> {
+        self.resolve_request(request_id, secret)
+            .map(|(prepared, _)| prepared)
+    }
+
+    fn resolve_request(
+        &self,
+        request_id: &str,
+        mut secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
+    ) -> Result<(PreparedRequest, Inspection<'_>), PrepareError> {
         let mut matches = self.collections.iter().flat_map(|collection| {
             collection
                 .requests
@@ -89,29 +147,73 @@ impl Workspace {
         if matches.next().is_some() {
             return Err(PrepareError::AmbiguousRequest);
         }
-        let mut variables = collection.variables.clone();
-        if !self.active_environment.is_empty() {
-            let environment = self
+        let mut scopes = vec![Scope::Request(request)];
+        let environment = if self.active_environment.is_empty() {
+            None
+        } else {
+            let active = self
                 .environments
                 .iter()
                 .find(|item| item.id == self.active_environment)
                 .ok_or(PrepareError::EnvironmentNotFound)?;
-            variables.extend(environment.variables.clone());
-        }
-        prepare(request, |text| resolve(text, &variables, &mut secret))
+            scopes.push(Scope::Environment(active));
+            Some(active)
+        };
+        let mut folders: Vec<_> = collection
+            .folders
+            .iter()
+            .filter(|f| !f.path.is_empty() && is_same_or_descendant(&request.folder, &f.path))
+            .collect();
+        folders.sort_by_key(|f| std::cmp::Reverse(f.path.len()));
+        scopes.extend(folders.into_iter().map(Scope::Folder));
+        scopes.push(Scope::Collection(collection));
+
+        let auth_origin = scopes
+            .iter()
+            .copied()
+            .find(|scope| scope.auth().0 != AuthType::Inherit);
+        let auth = auth_origin.map_or((AuthType::None, "", ""), Scope::auth);
+        let mut variables = BTreeMap::new();
+        let mut lookup = |key: &str| {
+            let mut matches = scopes.iter().filter_map(|&scope| {
+                let (name, value) = scope.variables().get_key_value(key)?;
+                Some((scope, name, value))
+            });
+            let (first, name, value) = matches.next()?;
+            variables.entry(name.as_str()).or_insert_with(|| {
+                std::iter::once(first)
+                    .chain(matches.map(|(scope, _, _)| scope))
+                    .collect()
+            });
+            Some((name.as_str(), value.as_str()))
+        };
+        let prepared = prepare(request, auth, |text, field| {
+            resolve(text, field, &mut lookup, &mut secret)
+        })?;
+        Ok((
+            prepared,
+            Inspection {
+                variables,
+                environment,
+                auth_type: auth.0,
+                auth_origin,
+            },
+        ))
     }
 }
 
-fn resolve(
+fn resolve<'a>(
     text: &str,
-    variables: &Variables,
+    field: &str,
+    lookup: &mut impl FnMut(&str) -> Option<(&'a str, &'a str)>,
     secret: &mut impl FnMut(&str) -> Result<Option<String>, PrepareError>,
 ) -> Result<String, PrepareError> {
     let mut output = String::new();
     let mut remaining = MAX_SUBSTITUTIONS;
     expand(
         text,
-        variables,
+        field,
+        lookup,
         &mut output,
         &mut Vec::new(),
         &mut remaining,
@@ -129,8 +231,9 @@ fn append(output: &mut String, text: &str) -> Result<(), PrepareError> {
 }
 
 fn expand<'a>(
-    text: &'a str,
-    variables: &'a Variables,
+    text: &str,
+    field: &str,
+    lookup: &mut impl FnMut(&str) -> Option<(&'a str, &'a str)>,
     output: &mut String,
     stack: &mut Vec<&'a str>,
     remaining: &mut usize,
@@ -148,14 +251,18 @@ fn expand<'a>(
         let found = captures.get(0).expect("captura completa");
         append(output, &text[end..found.start()])?;
         end = found.end();
-        let value = variables
-            .get(key)
-            .ok_or_else(|| PrepareError::Undefined(key.into()))?;
+        let (key, value) = lookup(key).ok_or_else(|| PrepareError::Undefined {
+            field: field.into(),
+            name: key.into(),
+        })?;
         if stack.len() >= 32 || stack.contains(&key) {
-            return Err(PrepareError::VariableCycle(key.into()));
+            return Err(PrepareError::VariableCycle {
+                field: field.into(),
+                name: key.into(),
+            });
         }
         stack.push(key);
-        expand(value, variables, output, stack, remaining, secret)?;
+        expand(value, field, lookup, output, stack, remaining, secret)?;
         stack.pop();
     }
     append(output, &text[end..])
@@ -165,7 +272,7 @@ fn parse_pairs(
     text: &str,
     separator: char,
     field: &'static str,
-    resolve_field: &mut impl FnMut(&str) -> Result<String, PrepareError>,
+    resolve_field: &mut impl FnMut(&str, &str) -> Result<String, PrepareError>,
 ) -> Result<Vec<(String, String)>, PrepareError> {
     text.lines()
         .enumerate()
@@ -185,7 +292,11 @@ fn parse_pairs(
             } else {
                 value
             };
-            Ok((resolve_field(name)?, resolve_field(value)?))
+            let location = format!("{field}, linha {}", index + 1);
+            Ok((
+                resolve_field(name, &location)?,
+                resolve_field(value, &location)?,
+            ))
         })
         .collect()
 }
@@ -200,11 +311,12 @@ fn encode_pairs(pairs: Vec<(String, String)>) -> String {
 
 fn prepare(
     request: &Request,
-    mut resolve_field: impl FnMut(&str) -> Result<String, PrepareError>,
+    (auth_type, auth_name, auth_value): (AuthType, &str, &str),
+    mut resolve_field: impl FnMut(&str, &str) -> Result<String, PrepareError>,
 ) -> Result<PreparedRequest, PrepareError> {
     let method = Method::from_bytes(request.method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|_| PrepareError::Method)?;
-    let address = resolve_field(request.url.trim())?;
+    let address = resolve_field(request.url.trim(), "URL")?;
     let (_, authority) = address.split_once("://").ok_or(PrepareError::Url)?;
     if address
         .chars()
@@ -224,47 +336,64 @@ fn prepare(
     let mut headers = parse_pairs(&request.headers, ':', "cabeçalhos", &mut resolve_field)?;
     let mut query = parse_pairs(&request.params, '=', "parâmetros", &mut resolve_field)?;
 
-    let auth = match request.auth_type {
-        AuthType::None => None,
+    let auth = match auth_type {
+        AuthType::None | AuthType::Inherit => None,
         AuthType::Bearer => Some((
             "Authorization".into(),
-            format!("Bearer {}", resolve_field(&request.auth_value)?),
+            format!("Bearer {}", resolve_field(auth_value, "autenticação")?),
         )),
         AuthType::Basic => {
-            let name = resolve_field(&request.auth_name)?;
-            let value = resolve_field(&request.auth_value)?;
+            let name = resolve_field(auth_name, "autenticação")?;
+            let value = resolve_field(auth_value, "autenticação")?;
             Some((
                 "Authorization".into(),
                 format!("Basic {}", STANDARD.encode(format!("{name}:{value}"))),
             ))
         }
         AuthType::ApiHeader => Some((
-            resolve_field(&request.auth_name)?,
-            resolve_field(&request.auth_value)?,
+            resolve_field(auth_name, "autenticação")?,
+            resolve_field(auth_value, "autenticação")?,
         )),
         AuthType::ApiQuery => {
-            let key = resolve_field(&request.auth_name)?;
+            let key = resolve_field(auth_name, "autenticação")?;
             if key.is_empty() {
                 return Err(PrepareError::ApiKey);
             }
-            query.push((key, resolve_field(&request.auth_value)?));
+            query.retain(|(name, _)| name != &key);
+            if let Some(existing) = url.query() {
+                // Preserva a codificação original dos demais parâmetros.
+                let kept = existing
+                    .split('&')
+                    .filter(|pair| {
+                        !form_urlencoded::parse(pair.as_bytes()).any(|(name, _)| name == key)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&");
+                url.set_query(Some(&kept));
+            }
+            query.push((key, resolve_field(auth_value, "autenticação")?));
             None
         }
     };
+    let mut auth_header = None;
     if let Some((name, value)) = auth {
         headers.retain(|(key, _)| !key.eq_ignore_ascii_case(&name));
+        auth_header = Some(headers.len());
         headers.push((name, value));
     }
 
     let body = match request.body_type {
         BodyType::None => None,
-        BodyType::Json => Some((resolve_field(&request.body)?, "application/json")),
-        BodyType::Text => Some((resolve_field(&request.body)?, "text/plain; charset=utf-8")),
+        BodyType::Json => Some((resolve_field(&request.body, "corpo")?, "application/json")),
+        BodyType::Text => Some((
+            resolve_field(&request.body, "corpo")?,
+            "text/plain; charset=utf-8",
+        )),
         BodyType::Form => Some((
             encode_pairs(parse_pairs(
                 &request.body,
                 '=',
-                "formulário",
+                "corpo do formulário",
                 &mut resolve_field,
             )?),
             "application/x-www-form-urlencoded",
@@ -287,11 +416,13 @@ fn prepare(
     };
     let headers = headers
         .into_iter()
-        .map(|(name, value)| {
-            Ok((
-                HeaderName::from_bytes(name.as_bytes()).map_err(|_| PrepareError::Header)?,
-                HeaderValue::from_bytes(value.as_bytes()).map_err(|_| PrepareError::Header)?,
-            ))
+        .enumerate()
+        .map(|(index, (name, value))| {
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| PrepareError::Header)?;
+            let mut value =
+                HeaderValue::from_bytes(value.as_bytes()).map_err(|_| PrepareError::Header)?;
+            value.set_sensitive(auth_header == Some(index));
+            Ok((name, value))
         })
         .collect::<Result<_, _>>()?;
 

@@ -81,6 +81,9 @@ pub fn import_postman_value(data: &Value) -> Result<PostmanImport, ImportError> 
 
     Ok(PostmanImport {
         item: ImportedItem::Collection(Collection {
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
             id: new_id(),
             name: collection_name,
             folders: Vec::new(),
@@ -153,6 +156,7 @@ fn visit_group<'a>(
             .to_string();
 
         requests.push(Request {
+            variables: Default::default(),
             id: new_id(),
             name,
             method,

@@ -8,6 +8,7 @@ use tempfile::tempdir;
 
 fn req(id: &str, name: &str, folder: &str) -> Request {
     Request {
+        variables: Default::default(),
         id: id.into(),
         name: name.into(),
         method: "GET".into(),
@@ -26,15 +27,26 @@ fn req(id: &str, name: &str, folder: &str) -> Request {
 
 fn col() -> Collection {
     Collection {
+        auth_type: AuthType::Inherit,
+        auth_name: String::new(),
+        auth_value: String::new(),
         id: "c1".into(),
         name: "Coleção".into(),
         folders: vec![
             Folder {
+                variables: Default::default(),
+                auth_type: AuthType::Inherit,
+                auth_name: String::new(),
+                auth_value: String::new(),
                 id: "f1".into(),
                 path: "A".into(),
                 extra: BTreeMap::from([("x".into(), json!(1))]),
             },
             Folder {
+                variables: Default::default(),
+                auth_type: AuthType::Inherit,
+                auth_name: String::new(),
+                auth_value: String::new(),
                 id: "f2".into(),
                 path: "A / B".into(),
                 extra: BTreeMap::new(),
@@ -96,6 +108,10 @@ fn collection_crud_preserves_order_and_ids() {
 fn folder_rename_move_updates_descendants_without_prefix_collision() {
     let mut ws = ws();
     ws.collections[0].folders.push(Folder {
+        variables: Default::default(),
+        auth_type: AuthType::Inherit,
+        auth_name: String::new(),
+        auth_value: String::new(),
         id: "f_ab".into(),
         path: "AB".into(),
         extra: BTreeMap::new(),
@@ -132,9 +148,16 @@ fn folder_rename_move_updates_descendants_without_prefix_collision() {
 fn folder_move_to_other_collection_and_position_preserves_ids() {
     let mut ws = ws();
     ws.collections.push(Collection {
+        auth_type: AuthType::Inherit,
+        auth_name: String::new(),
+        auth_value: String::new(),
         id: "c2".into(),
         name: "Destino".into(),
         folders: vec![Folder {
+            variables: Default::default(),
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
             id: "f0".into(),
             path: "Z".into(),
             extra: BTreeMap::new(),
@@ -216,6 +239,9 @@ fn request_crud_move_duplicate_preserves_ids() {
     assert_eq!(ws.collections[0].requests[0].id, "r1");
 
     ws.collections.push(Collection {
+        auth_type: AuthType::Inherit,
+        auth_name: String::new(),
+        auth_value: String::new(),
         id: "c2".into(),
         name: "C2".into(),
         folders: vec![],
@@ -270,6 +296,9 @@ fn invalid_operations_fail_without_partial_mutation() {
 
     // ambiguous id
     ws.collections.push(Collection {
+        auth_type: AuthType::Inherit,
+        auth_name: String::new(),
+        auth_value: String::new(),
         id: "c1".into(),
         name: "dup".into(),
         folders: vec![],
@@ -425,6 +454,10 @@ fn move_folder_reorders_within_same_parent() {
     let mut ws = ws();
     let before = ws.clone();
     ws.collections[0].folders.push(Folder {
+        variables: Default::default(),
+        auth_type: AuthType::Inherit,
+        auth_name: String::new(),
+        auth_value: String::new(),
         id: "f3".into(),
         path: "C".into(),
         extra: BTreeMap::new(),
@@ -443,6 +476,9 @@ fn move_folder_reorders_within_same_parent() {
 fn move_collection_uses_final_index_after_removal() {
     let mut ws = ws();
     ws.collections.push(Collection {
+        auth_type: AuthType::Inherit,
+        auth_name: String::new(),
+        auth_value: String::new(),
         id: "c2".into(),
         name: "B".into(),
         folders: vec![],
@@ -451,6 +487,9 @@ fn move_collection_uses_final_index_after_removal() {
         extra: BTreeMap::new(),
     });
     ws.collections.push(Collection {
+        auth_type: AuthType::Inherit,
+        auth_name: String::new(),
+        auth_value: String::new(),
         id: "c3".into(),
         name: "C".into(),
         folders: vec![],
@@ -467,6 +506,9 @@ fn move_collection_uses_final_index_after_removal() {
 fn implicit_folders_are_listed_and_block_conflicts() {
     let mut ws = Workspace {
         collections: vec![Collection {
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
             id: "c1".into(),
             name: "C".into(),
             folders: vec![],
@@ -484,6 +526,10 @@ fn implicit_folders_are_listed_and_block_conflicts() {
     assert_eq!(paths, vec!["A", "A / B"]);
 
     ws.collections[0].folders.push(Folder {
+        variables: Default::default(),
+        auth_type: AuthType::Inherit,
+        auth_name: String::new(),
+        auth_value: String::new(),
         id: "f1".into(),
         path: "X".into(),
         extra: BTreeMap::new(),
@@ -564,11 +610,19 @@ fn duplicate_folder_returns_root_copy_id() {
     let mut ws = ws();
     ws.collections[0].folders = vec![
         Folder {
+            variables: Default::default(),
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
             id: "child".into(),
             path: "A / B".into(),
             extra: BTreeMap::new(),
         },
         Folder {
+            variables: Default::default(),
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
             id: "root".into(),
             path: "A".into(),
             extra: BTreeMap::new(),
@@ -608,6 +662,9 @@ fn save_draft_preserves_unknown_keys() {
 fn move_folder_across_collections_allows_same_path() {
     let mut ws = ws();
     ws.collections.push(Collection {
+        auth_type: AuthType::Inherit,
+        auth_name: String::new(),
+        auth_value: String::new(),
         id: "c2".into(),
         name: "Destino".into(),
         folders: vec![],
@@ -631,9 +688,16 @@ fn move_folder_across_collections_allows_same_path() {
 fn move_folder_across_collections_allows_descendant_name() {
     let mut ws = ws();
     ws.collections.push(Collection {
+        auth_type: AuthType::Inherit,
+        auth_name: String::new(),
+        auth_value: String::new(),
         id: "c2".into(),
         name: "Destino".into(),
         folders: vec![Folder {
+            variables: Default::default(),
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
             id: "fA".into(),
             path: "A".into(),
             extra: BTreeMap::new(),
@@ -712,9 +776,12 @@ fn ws_with_r1_also_in_c2() -> Workspace {
     ws.collections.push(Collection {
         id: "c2".into(),
         name: "C2".into(),
-        folders: vec![],
         requests: vec![req("r1", "R1 em c2", "X")],
-        variables: BTreeMap::new(),
+        folders: vec![],
+        auth_type: Default::default(),
+        auth_name: String::new(),
+        auth_value: String::new(),
+        variables: Default::default(),
         extra: BTreeMap::new(),
     });
     ws
@@ -917,6 +984,10 @@ fn ws_with_folders(folders: &[(&str, &str)], requests: Vec<Request>) -> Workspac
         .map(|&(id, path)| Folder {
             id: id.into(),
             path: path.into(),
+            auth_type: Default::default(),
+            auth_name: String::new(),
+            auth_value: String::new(),
+            variables: Default::default(),
             extra: BTreeMap::new(),
         })
         .collect();
@@ -1003,4 +1074,31 @@ fn move_folder_into_existing_parent_without_collision_is_allowed() {
             .iter()
             .any(|r| r.id == "r1" && r.folder == "A / X / B")
     );
+}
+
+#[test]
+fn folder_operations_keep_auth_and_scoped_variables_with_the_subtree() {
+    let mut ws = ws();
+    let c = &mut ws.collections[0];
+    c.folders[0].auth_type = AuthType::ApiHeader;
+    c.folders[0].auth_name = "X-Key".into();
+    c.folders[0].auth_value = "{{token}}".into();
+    c.folders[1]
+        .variables
+        .insert("token".into(), "sintetico".into());
+    c.requests[1].auth_type = AuthType::Inherit;
+    c.requests[1].variables.insert("id".into(), "local".into());
+
+    let copy = ws.duplicate_folder("f1").unwrap();
+    ws.rename_folder(&copy, "C").unwrap();
+    let dest = ws.create_collection("Destino").unwrap();
+    ws.move_folder(&copy, &dest, Some("Z".into()), None)
+        .unwrap();
+    ws.delete_folder("f1").unwrap();
+    let request = &ws.collections[1].requests[1];
+    assert_eq!(request.folder, "Z / C / B");
+    let prepared = ws.prepare(&request.id).unwrap();
+    assert_eq!(prepared.url.path(), "/local");
+    assert_eq!(prepared.headers[0].0, "x-key");
+    assert_eq!(prepared.headers[0].1, "sintetico");
 }

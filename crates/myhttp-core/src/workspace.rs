@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
@@ -15,7 +15,7 @@ pub(crate) type Variables = BTreeMap<String, String>;
 pub(crate) const LEGACY_VERSION: u64 = 1;
 pub(crate) const CURRENT_VERSION: u64 = 2;
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
     pub collections: Vec<Collection>,
     pub environments: Vec<Environment>,
@@ -25,7 +25,7 @@ pub struct Workspace {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collection {
     pub id: String,
     pub name: String,
@@ -33,19 +33,33 @@ pub struct Collection {
     pub folders: Vec<Folder>,
     pub requests: Vec<Request>,
     pub variables: Variables,
+    #[serde(default = "inherit", skip_serializing_if = "is_inherited")]
+    pub auth_type: AuthType,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_value: String,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
     pub id: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Variables::is_empty")]
+    pub variables: Variables,
+    #[serde(default = "inherit", skip_serializing_if = "is_inherited")]
+    pub auth_type: AuthType,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_value: String,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Environment {
     pub id: String,
     pub name: String,
@@ -54,7 +68,7 @@ pub struct Environment {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub id: String,
     pub name: String,
@@ -68,6 +82,8 @@ pub struct Request {
     pub auth_name: String,
     pub auth_value: String,
     pub folder: String,
+    #[serde(default, skip_serializing_if = "Variables::is_empty")]
+    pub variables: Variables,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -90,6 +106,8 @@ pub enum AuthType {
     #[default]
     #[serde(rename = "Nenhuma")]
     None,
+    #[serde(rename = "Herdar")]
+    Inherit,
     Bearer,
     Basic,
     #[serde(rename = "API key no header")]
@@ -97,6 +115,33 @@ pub enum AuthType {
     #[serde(rename = "API key na URL")]
     ApiQuery,
 }
+
+fn inherit() -> AuthType {
+    AuthType::Inherit
+}
+
+fn is_inherited(kind: &AuthType) -> bool {
+    *kind == AuthType::Inherit
+}
+
+// Até os campos extras podem conter credenciais, inclusive nos rascunhos.
+macro_rules! debug_identity {
+    ($ty:ident $(, $field:ident)*) => {
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($ty))
+                    $(.field(stringify!($field), &self.$field))*
+                    .finish_non_exhaustive()
+            }
+        }
+    };
+}
+
+debug_identity!(Workspace, active_environment);
+debug_identity!(Collection, id, name);
+debug_identity!(Folder, id, path);
+debug_identity!(Environment, id, name);
+debug_identity!(Request, id, name);
 
 #[derive(Debug, Error)]
 pub enum WorkspaceError {
