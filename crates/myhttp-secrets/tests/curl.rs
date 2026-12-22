@@ -365,6 +365,32 @@ fn mascara_so_o_que_e_sensivel() {
 }
 
 #[test]
+fn mascara_nomes_exatos_de_assinatura_e_chave() {
+    for name in ["sig", "Signature", "KEY", "pwd", "x-amz-SIGNATURE"] {
+        let mut original = request();
+        original.method = "POST".into();
+        original.url.push_str(&format!("?{name}={SECRET}"));
+        original.params = format!("{name}={SECRET}");
+        original.body_type = BodyType::Form;
+        original.body = format!("{name}={SECRET}");
+        let command = copy(&original).command;
+        assert!(!command.contains(SECRET), "{command}");
+
+        original = request();
+        original.method = "POST".into();
+        original.body_type = BodyType::Json;
+        original.body = format!(r#"{{"{name}":"{SECRET}"}}"#);
+        let command = copy(&original).command;
+        assert!(!command.contains(SECRET), "{command}");
+    }
+
+    let mut original = request();
+    original.url.push_str("?design=a&monkey=b");
+    original.params = "design=c\nmonkey=d".into();
+    assert!(!copy(&original).masked);
+}
+
+#[test]
 fn corpo_nao_analisavel_e_mantido_e_sinalizado() {
     for (body_type, headers, body) in [
         (BodyType::Json, "", "{\"a\": {{nome}}}"),

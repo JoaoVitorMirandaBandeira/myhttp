@@ -328,6 +328,10 @@ impl Masker {
             || is_sensitive_variable_name(&snake_case(name))
             // O redator altera o valor somente nos cabeçalhos que considera sensíveis.
             || Redactor::default().redact_headers(&probe)[0].1 != "x"
+            // Nomes curtos demais para procurar como parte de outro (`design`, `monkey`).
+            || ["sig", "signature", "key", "pwd", "x-amz-signature"]
+                .iter()
+                .any(|exact| name.eq_ignore_ascii_case(exact))
             || self
                 .api_key
                 .as_deref()

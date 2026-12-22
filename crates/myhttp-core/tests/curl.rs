@@ -49,7 +49,7 @@ fn decodifica_aspas_ansi_c() {
     for invalid in [
         r"$'\x00'",
         r"$'\0'",
-        r"$'\xff'",
+        r"$'\377'",
         r"$'\ud800'",
         r"$'\x'",
         r"$'\777'",
@@ -60,6 +60,30 @@ fn decodifica_aspas_ansi_c() {
             "{invalid}"
         );
     }
+}
+
+#[test]
+fn decodifica_x_como_codigo_do_caractere_quando_nao_e_utf8() {
+    assert_eq!(words(r"$'caf\xe9 \xff'"), ["café ÿ"]);
+    assert_eq!(words(r"$'é\u00e9\xe9'"), ["ééé"]);
+    assert_eq!(words(r"$'\xc3\xa9'"), ["é"]);
+    let request = clean(r"curl http://x --data-raw $'nome=caf\xe9'");
+    assert_eq!(request.body, "nome=café");
+}
+
+#[test]
+fn remove_escapes_de_curinga_da_url_sem_globoff() {
+    for (command, url) in [
+        (r"curl 'http://\[::1\]:8080/'", "http://[::1]:8080/"),
+        (r"curl 'http://x/\[1-3\]'", "http://x/[1-3]"),
+        (r"curl 'http://x/\{a,b\}'", "http://x/{a,b}"),
+        (r"curl -g 'http://x/\[1-3\]'", r"http://x/\[1-3\]"),
+        (r"curl 'http://x/\{a,b\}' -g", r"http://x/\{a,b\}"),
+    ] {
+        assert_eq!(clean(command).url, url, "{command}");
+    }
+    let imported = import(r"curl 'http://x/\[a\]/[1-3]'");
+    assert!(imported.warnings[0].contains("curinga"));
 }
 
 #[test]

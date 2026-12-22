@@ -20,6 +20,10 @@ static URL_GLOB: LazyLock<Regex> = LazyLock::new(|| {
         .expect("expressão de curinga válida")
 });
 
+/// Chave ou colchete escapado, que o cURL trata como literal sem `--globoff`.
+static URL_ESCAPE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\([\[\]{}])").expect("expressão de escape válida"));
+
 const IMPORTED_NAME: &str = "Requisição importada";
 const FORM_TYPE: &str = "application/x-www-form-urlencoded";
 const JSON_TYPE: &str = "application/json";
@@ -589,6 +593,8 @@ fn ansi_c(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<String
 
     let mut output = Vec::new();
     let mut buffer = [0; 4];
+    // Posições em `output` dos bytes não ASCII escritos com `\xNN`.
+    let mut hex_positions = Vec::new();
     loop {
         let ch = chars.next().ok_or(CurlError::Unterminated)?;
         if ch == '\'' {
@@ -648,9 +654,24 @@ fn ansi_c(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<String
         if byte == 0 {
             return Err(CurlError::Escape);
         }
+        if escape == 'x' && !byte.is_ascii() {
+            hex_positions.push(output.len());
+        }
         output.push(byte);
     }
-    String::from_utf8(output).map_err(|_| CurlError::Escape)
+    String::from_utf8(output).or_else(|error| {
+        // O Firefox usa em `\xNN` o código do caractere, e não um byte UTF-8.
+        let mut positions = hex_positions.into_iter().peekable();
+        let mut recoded = Vec::new();
+        for (index, byte) in error.into_bytes().into_iter().enumerate() {
+            if positions.next_if_eq(&index).is_some() {
+                recoded.extend_from_slice(char::from(byte).encode_utf8(&mut buffer).as_bytes());
+            } else {
+                recoded.push(byte);
+            }
+        }
+        String::from_utf8(recoded).map_err(|_| CurlError::Escape)
+    })
 }
 
 enum HeaderArg {
@@ -921,7 +942,14 @@ fn append_query(url: &mut String, extra: &str) {
 }
 
 /// Completa o esquema como o cURL e retira usuário e senha da URL.
-fn normalize_url(url: &str) -> Result<(String, Option<String>), CurlError> {
+/// Sem `--globoff`, também retira o escape de chaves e colchetes.
+fn normalize_url(url: &str, globoff: bool) -> Result<(String, Option<String>), CurlError> {
+    let unescaped = if globoff {
+        url.into()
+    } else {
+        URL_ESCAPE.replace_all(url, "$1")
+    };
+    let url: &str = &unescaped;
     if url.starts_with('@') {
         return Err(CurlError::FileUrl);
     }
@@ -974,8 +1002,9 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
         return Err(CurlError::MultipleUrls);
     }
     let address = options.urls.pop().ok_or(CurlError::MissingUrl)?;
-    let (mut url, url_credentials) = normalize_url(&address)?;
-    if !options.globoff && URL_GLOB.is_match(&url) {
+    let (mut url, url_credentials) = normalize_url(&address, options.globoff)?;
+    // O que estava escapado não é curinga.
+    if !options.globoff && URL_GLOB.is_match(&URL_ESCAPE.replace_all(&address, "_")) {
         options.warn("O padrão de curinga na URL não foi expandido.".into());
     }
     if options.head && !options.get && options.data.is_some() {
