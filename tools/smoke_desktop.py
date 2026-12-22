@@ -53,15 +53,14 @@ KEYBOARD_NEW_QUERY = "atalho=sknw"
 KEYBOARD_NEW_PATH_QUERY = f"{KEYBOARD_NEW_PATH}?{KEYBOARD_NEW_QUERY}"
 KEYBOARD_NEW_URL = "http://127.0.0.1:9/usuarios?atalho=sknw"
 KEYBOARD_SHORTCUT_LETTERS = "sknw"
-KEYBOARD_URL_TABS = 19
-KEYBOARD_HTTP_TOGGLE_TABS = 2
+KEYBOARD_URL_TABS = 18
 KEYBOARD_BODY_FILTER = "corpo"
 KEYBOARD_BODY_PATH = "/corpo"
 KEYBOARD_BODY_PREFIX = '{"chave":'
 KEYBOARD_BODY_MARKER = '"corpo-atalho"}'
 KEYBOARD_BODY_SAVED = '{"chave":  "corpo-atalho"}'
-KEYBOARD_BODY_TAB_TABS = 24
-KEYBOARD_BODY_EDITOR_TABS = 34
+KEYBOARD_BODY_TAB_TABS = 23
+KEYBOARD_BODY_EDITOR_TABS = 33
 # Fundo do selo de sucesso com o status 200 (SUCCESS_BG em theme.rs).
 KEYBOARD_SUCCESS_BG = 0x163A33
 KEYBOARD_TYPE_DELAY_MS = 20
@@ -1016,14 +1015,7 @@ def run_keyboard(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
                         stage("requisicao", request_stage)
 
                         def url_stage():
-                            for _ in range(KEYBOARD_HTTP_TOGGLE_TABS):
-                                session.press("Tab")
-                            before_toggle, _ = wait_for_screen_stable(session)
-                            session.press("space")
-                            _, toggle_diff = wait_for_screen_change(
-                                session, before_toggle, label="modo HTTP real pelo teclado"
-                            )
-                            for _ in range(KEYBOARD_URL_TABS - KEYBOARD_HTTP_TOGGLE_TABS):
+                            for _ in range(KEYBOARD_URL_TABS):
                                 session.press("Tab")
                             url_before, _ = wait_for_screen_stable(session)
                             session.press("ctrl+a")
@@ -1050,7 +1042,6 @@ def run_keyboard(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
                                 "url": new_url,
                                 "shortcut_letters": KEYBOARD_SHORTCUT_LETTERS,
                                 "workspace_unchanged_before_save": True,
-                                "http_mode_toggle_diff_bytes": toggle_diff,
                                 "url_tabs": KEYBOARD_URL_TABS,
                                 "url_frame_diff_bytes": url_diff,
                             }
@@ -1531,19 +1522,11 @@ def run_import(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
                 capture_stage(session, evidence_dir, stages, "importar", "aberta", open_stage)
 
                 def url_stage():
-                    for _ in range(KEYBOARD_HTTP_TOGGLE_TABS):
-                        session.press("Tab")
-                    before_toggle, _ = wait_for_screen_stable(session)
-                    session.press("space")
-                    _, toggle_diff = wait_for_screen_change(
-                        session, before_toggle, label="modo HTTP real pelo teclado"
-                    )
-                    for _ in range(KEYBOARD_URL_TABS - KEYBOARD_HTTP_TOGGLE_TABS):
+                    for _ in range(KEYBOARD_URL_TABS):
                         session.press("Tab")
                     wait_for_screen_stable(session)
                     return {
                         "request": IMPORT_OPEN_REQUEST,
-                        "http_mode_toggle_diff_bytes": toggle_diff,
                         "url_tabs": KEYBOARD_URL_TABS,
                     }
 

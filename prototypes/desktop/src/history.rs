@@ -743,7 +743,7 @@ impl Workbench {
         }
         let empty = history.listing.shown.is_empty().then(|| {
             if history.selection.is_empty() {
-                "Nenhum envio real ainda. A simulação não é registrada: troque para o modo HTTP real e envie."
+                "Nenhum envio ainda. Clique em Enviar em uma requisição."
             } else {
                 "Nenhum envio atende aos filtros."
             }

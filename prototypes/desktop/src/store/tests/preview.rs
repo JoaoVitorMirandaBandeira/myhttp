@@ -812,24 +812,6 @@ fn a_vault_failure_is_a_send_error_without_any_value() {
 }
 
 #[test]
-fn the_simulation_checks_the_reference_but_sends_a_placeholder() {
-    let (_dir, store) = scoped();
-    let mut screen = screen(&store);
-    screen.environment.as_mut().unwrap().variables[0].value = KEY.into();
-    let sent = store
-        .outgoing(&tab(&store, 0), &screen)
-        .ok()
-        .unwrap()
-        .prepare(simulated_vault)
-        .ok()
-        .unwrap();
-    assert_eq!(
-        header(&sent.request, "authorization"),
-        "Bearer valor-do-cofre"
-    );
-}
-
-#[test]
 fn a_credential_from_the_vault_is_listed_for_masking() {
     let (_dir, store) = scoped();
     let mut screen = screen(&store);

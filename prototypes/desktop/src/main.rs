@@ -656,7 +656,6 @@ struct Workbench {
     /// O fechamento da janela já foi segurado uma vez; salvar no meio faz avisar de novo.
     close_warning: CloseWarning,
     side_by_side: bool,
-    live_http: bool,
     stacked_panels: [StackedPanel; RequestTab::ALL.len()],
     history: HistoryPanel,
     network: NetworkPanel,
@@ -760,7 +759,6 @@ impl Workbench {
             load_error_hidden: false,
             close_warning: CloseWarning::default(),
             side_by_side: false,
-            live_http: false,
             stacked_panels: std::array::from_fn(|_| StackedPanel {
                 state: cx.new(|_| ResizableState::default()),
                 preferred: None,
@@ -938,7 +936,7 @@ impl Workbench {
         });
     }
 
-    fn toolbar(&self, cx: &Context<Self>) -> Div {
+    fn toolbar(&self, _cx: &Context<Self>) -> Div {
         div()
             .flex()
             .items_center()
@@ -1008,29 +1006,7 @@ impl Workbench {
                             .child("Ctrl+K"),
                     ),
             )
-            .child(
-                div()
-                    .w(px(300.))
-                    .min_w(px(150.))
-                    .flex()
-                    .justify_end()
-                    .child(
-                        control(
-                            "toggle-http-mode",
-                            if self.live_http {
-                                "Modo: HTTP real"
-                            } else {
-                                "Modo: simulação"
-                            },
-                            false,
-                        )
-                        .h(px(29.))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.live_http = !this.live_http;
-                            cx.notify();
-                        })),
-                    ),
-            )
+            .child(div().w(px(300.)).min_w(px(150.)).flex().justify_end())
     }
 
     fn footer(&self, narrow: bool, side_by_side: bool, cx: &Context<Self>) -> impl IntoElement {

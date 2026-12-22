@@ -537,7 +537,6 @@ class SuiteTests(unittest.TestCase):
                 )
                 self.assertIn(("type", sd.KEYBOARD_BODY_PREFIX), events)
                 self.assertIn(("type", sd.KEYBOARD_BODY_MARKER), events)
-                self.assertIn(("press", "space"), events)
                 self.assertIn(("press", "ctrl+a"), events)
                 self.assertIn(("type", new_url), events)
                 self.assertIn(("press", "ctrl+s"), events)

@@ -33,7 +33,6 @@ const CLIENT_AUTHS: [(&str, ClientAuth); 2] = [
     ("Cabeçalho Basic", ClientAuth::Basic),
     ("Corpo do pedido", ClientAuth::Post),
 ];
-const SIMULATION: &str = "O modo simulação não usa rede nem cofre para o OAuth. Troque para \"Modo: HTTP real\" na barra superior.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
@@ -236,7 +235,6 @@ struct Order {
     previous: Option<Profile>,
     draft: Profile,
     secret: SecretChange,
-    live: bool,
     cancel: CancellationToken,
 }
 
@@ -252,7 +250,6 @@ async fn run(
         previous,
         draft,
         secret,
-        live,
         cancel,
     } = order;
     let closed = |_| "A janela foi fechada.".to_owned();
@@ -269,8 +266,8 @@ async fn run(
     let profile = cx
         .background_executor()
         .spawn(async move {
-            let vault = live.then(shared_vault).transpose().map_err(text_of)?;
-            oauth_flow::commit(previous.as_ref(), draft, secret, vault.as_deref())
+            let vault = shared_vault().map_err(text_of)?;
+            oauth_flow::commit(previous.as_ref(), draft, secret, &vault)
         })
         .await?;
     view.update_in(cx, |this, window, cx| {
@@ -419,14 +416,7 @@ impl Workbench {
         let Some(form) = &self.oauth.form else {
             return;
         };
-        let live = self.live_http;
-        let network = matches!(
-            operation,
-            Operation::Obtain | Operation::Renew | Operation::Forget
-        );
-        let draft = if network && !live {
-            Err(SIMULATION.to_owned())
-        } else if operation == Operation::Forget {
+        let draft = if operation == Operation::Forget {
             Ok(form.profile.clone())
         } else {
             form.draft(cx)
@@ -454,7 +444,6 @@ impl Workbench {
             previous,
             draft,
             secret,
-            live,
             cancel: cancel.clone(),
         };
         let task = cx.spawn_in(window, async move |view, cx| {
@@ -708,7 +697,6 @@ impl Workbench {
             matches!(running.operation, Operation::Obtain | Operation::Renew)
                 && !running.cancel.is_cancelled()
         });
-        let live = self.live_http;
         div()
             .flex()
             .flex_col()
@@ -729,14 +717,14 @@ impl Workbench {
                         "oauth-obtain",
                         "Obter token",
                         true,
-                        !busy && live,
+                        !busy,
                         Operation::Obtain,
                     ))
                     .child(button(
                         "oauth-renew",
                         "Renovar",
                         false,
-                        !busy && live && tokens,
+                        !busy && tokens,
                         Operation::Renew,
                     ))
                     .child(
@@ -750,13 +738,10 @@ impl Workbench {
                         "oauth-forget",
                         "Esquecer tokens",
                         false,
-                        !busy && live && form.saved && forgettable,
+                        !busy && form.saved && forgettable,
                         Operation::Forget,
                     )),
             )
-            .when(!live, |actions| {
-                actions.child(div().text_color(rgb(WARNING)).child(SIMULATION))
-            })
             .when_some(
                 running.and_then(|running| running.url.clone()),
                 |actions, url| {

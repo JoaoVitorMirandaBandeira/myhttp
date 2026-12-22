@@ -191,7 +191,7 @@ impl Harness {
     fn save(&mut self, profile: Profile, secret: SecretChange) -> Result<Profile, String> {
         let previous = self.saved(&profile.id);
         let id = profile.id.clone();
-        let next = commit(previous.as_ref(), profile, secret, Some(&self.vault))?;
+        let next = commit(previous.as_ref(), profile, secret, &self.vault)?;
         self.store.save_oauth_profile(&next)?;
         Ok(self.saved(&id).unwrap())
     }
@@ -540,8 +540,6 @@ fn trocar_de_provedor_apaga_os_tokens_antes_de_salvar() {
         token_url: "https://outro.exemplo/token".into(),
         ..profile.clone()
     };
-    // Sem cofre (simulação), a troca é recusada.
-    assert!(commit(Some(&profile), moved.clone(), SecretChange::Keep, None).is_err());
     let moved = harness.save(moved, SecretChange::Keep).unwrap();
     assert_eq!(moved.metadata, TokenMetadata::default());
     assert!(harness.authorization(&moved).is_err());
@@ -578,10 +576,7 @@ fn trocar_de_provedor_apaga_token_orfao_do_cofre() {
         token_url: "https://outro.exemplo/token".into(),
         ..orphan.clone()
     };
-    // Sem cofre (simulação), a troca passa e o órfão continua no cofre de quem a usa.
-    assert!(commit(Some(&orphan), moved.clone(), SecretChange::Keep, None).is_ok());
     assert!(items.iter().all(|item| harness.vault.resolve(item).is_ok()));
-
     harness.save(moved, SecretChange::Keep).unwrap();
     assert!(
         items

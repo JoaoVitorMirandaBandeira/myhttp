@@ -615,32 +615,22 @@ impl Workbench {
                 "Tamanho do corpo",
                 &format!("{} ({size} bytes)", size_label(size as u64)),
             ),
-            field("Versão HTTP", exchange.http_version.unwrap_or("Simulado")),
+            field("Versão HTTP", exchange.http_version),
         ];
-        match &exchange.transport {
-            Some(transport) => {
-                lines.push(field(
-                    "Primeiro byte",
-                    &format!("{} ms", transport.ttfb.as_millis()),
-                ));
-                lines.push(field(
-                    "Tempo total",
-                    &format!("{} ms", exchange.duration_ms),
-                ));
-            }
-            None => lines.push(field(
-                "Tempo total",
-                &format!("{} ms (simulado)", exchange.duration_ms),
-            )),
-        }
+        lines.push(field(
+            "Primeiro byte",
+            &format!("{} ms", exchange.transport.ttfb.as_millis()),
+        ));
+        lines.push(field(
+            "Tempo total",
+            &format!("{} ms", exchange.duration_ms),
+        ));
         if let Some(url) = &data.final_url {
             lines.push(field("URL final", url));
         }
 
         lines.push(heading("Redirecionamentos"));
-        if exchange.transport.is_none() {
-            lines.push(note("Indisponíveis na simulação."));
-        } else if data.redirects.is_empty() {
+        if data.redirects.is_empty() {
             lines.push(note("Nenhum redirecionamento seguido."));
         } else {
             lines.extend(data.redirects.iter().map(|hop| div().child(hop.clone())));
