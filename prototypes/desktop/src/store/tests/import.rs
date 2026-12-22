@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::super::import::parse_import;
 use super::*;
 
@@ -152,7 +154,7 @@ fn applying_appends_and_keeps_what_was_there() {
     let before = store.workspace().clone();
 
     let import = parse_import(INSOMNIA.as_bytes()).unwrap();
-    let created = store.import(&import).unwrap().unwrap();
+    let created = store.import(&import, &BTreeSet::new()).unwrap().unwrap();
 
     let after = store.workspace();
     let (collections, environments) = (before.collections.len(), before.environments.len());
@@ -174,7 +176,7 @@ fn importing_again_adds_copies_and_reports_them() {
     let mut store = saved_store(&dir);
     for text in [POSTMAN, POSTMAN_ENVIRONMENT] {
         store
-            .import(&parse_import(text.as_bytes()).unwrap())
+            .import(&parse_import(text.as_bytes()).unwrap(), &BTreeSet::new())
             .unwrap();
     }
     let collections = store.workspace().collections.len();
@@ -194,7 +196,7 @@ fn importing_again_adds_copies_and_reports_them() {
         "{warnings:?}"
     );
 
-    store.import(&again).unwrap();
+    store.import(&again, &BTreeSet::new()).unwrap();
     assert_eq!(store.workspace().collections.len(), collections + 1);
 }
 
@@ -207,10 +209,147 @@ fn a_file_changed_on_disk_is_not_overwritten_by_an_import() {
     fs::write(dir.file(), &other).unwrap();
 
     let error = store
-        .import(&parse_import(POSTMAN.as_bytes()).unwrap())
+        .import(&parse_import(POSTMAN.as_bytes()).unwrap(), &BTreeSet::new())
         .unwrap_err();
 
     assert!(error.contains("mudou no disco"), "{error}");
     assert_eq!(fs::read_to_string(dir.file()).unwrap(), other);
     assert_eq!(*store.workspace(), workspace);
+}
+
+/// Coleção do Postman com uma requisição por nome.
+fn shop(names: &[&str]) -> Import {
+    let items: Vec<String> = names
+        .iter()
+        .map(|name| {
+            format!(
+                r#"{{"name": "{name}",
+                     "request": {{"method": "GET", "url": "http://localhost/{name}"}}}}"#
+            )
+        })
+        .collect();
+    let text = format!(
+        r#"{{"info": {{"name": "Loja"}}, "item": [{}]}}"#,
+        items.join(",")
+    );
+    parse_import(text.as_bytes()).unwrap()
+}
+
+/// Workspace que já tem `names`.
+fn store_with(dir: &TempDir, names: &[&str]) -> Store {
+    let mut store = Store::open(Some(dir.file()));
+    store.import(&shop(names), &BTreeSet::new()).unwrap();
+    store
+}
+
+fn last_names(store: &Store) -> Vec<&str> {
+    let collection = store.workspace().collections.last().unwrap();
+    collection
+        .requests
+        .iter()
+        .map(|request| request.name.as_str())
+        .collect()
+}
+
+#[test]
+fn duplicates_start_unchecked_and_only_new_items_enter() {
+    let dir = TempDir::new();
+    let mut store = store_with(&dir, &["um", "dois"]);
+    let before = store.workspace().collections.clone();
+
+    let again = shop(&["um", "novo", "dois"]);
+    let summary = store.preview_import(&again).unwrap();
+    let labels: Vec<&str> = summary
+        .duplicates
+        .iter()
+        .map(|duplicate| duplicate.label.as_str())
+        .collect();
+    assert_eq!(labels, ["um (GET em \"Loja\")", "dois (GET em \"Loja\")"]);
+    assert!(summary.duplicates.iter().all(|d| !d.selected));
+    assert_eq!(summary.entering_collections(), [("Loja", 1)]);
+
+    store.import(&again, &summary.skipped()).unwrap();
+
+    assert_eq!(last_names(&store), ["novo"]);
+    assert_eq!(store.workspace().collections[..before.len()], before[..]);
+}
+
+#[test]
+fn a_partial_choice_adds_the_checked_duplicates_and_the_new_items() {
+    let dir = TempDir::new();
+    let mut store = store_with(&dir, &["um", "dois"]);
+
+    let again = shop(&["um", "dois", "novo"]);
+    let mut summary = store.preview_import(&again).unwrap();
+    summary.duplicates[1].selected = true;
+    assert_eq!(summary.entering_collections(), [("Loja", 2)]);
+
+    store.import(&again, &summary.skipped()).unwrap();
+
+    assert_eq!(last_names(&store), ["dois", "novo"]);
+}
+
+#[test]
+fn checking_all_adds_every_item_as_a_copy() {
+    let dir = TempDir::new();
+    let mut store = store_with(&dir, &["um", "dois"]);
+    let before = store.workspace().collections.clone();
+
+    let again = shop(&["um", "dois"]);
+    let mut summary = store.preview_import(&again).unwrap();
+    summary.select_all(true);
+    assert!(summary.skipped().is_empty());
+    assert_eq!(summary.entering_collections(), [("Loja", 2)]);
+
+    store.import(&again, &summary.skipped()).unwrap();
+
+    assert_eq!(last_names(&store), ["um", "dois"]);
+    assert_eq!(store.workspace().collections.len(), before.len() + 1);
+    assert_eq!(store.workspace().collections[..before.len()], before[..]);
+}
+
+#[test]
+fn with_only_duplicates_and_none_checked_nothing_is_written() {
+    let dir = TempDir::new();
+    let mut store = store_with(&dir, &["um", "dois"]);
+    let workspace = store.workspace().clone();
+    let bytes = fs::read(dir.file()).unwrap();
+
+    let again = shop(&["um", "dois"]);
+    let mut summary = store.preview_import(&again).unwrap();
+    summary.select_all(true);
+    summary.select_all(false);
+    // O arquivo tem o que importar: a confirmação continua oferecendo a escolha.
+    assert!(!summary.is_empty());
+    assert!(summary.entering_collections().is_empty());
+
+    assert_eq!(store.import(&again, &summary.skipped()).unwrap(), None);
+
+    assert_eq!(*store.workspace(), workspace);
+    assert_eq!(fs::read(dir.file()).unwrap(), bytes);
+}
+
+#[test]
+fn an_unchecked_environment_stays_out() {
+    let dir = TempDir::new();
+    let mut store = Store::open(Some(dir.file()));
+    let import = parse_import(INSOMNIA.as_bytes()).unwrap();
+    store.import(&import, &BTreeSet::new()).unwrap();
+    let environments = store.workspace().environments.len();
+    let collections = store.workspace().collections.len();
+
+    let mut summary = store.preview_import(&import).unwrap();
+    assert_eq!(summary.duplicates.len(), 2);
+    assert_eq!(summary.duplicates[1].label, "Ambiente \"Dev\"");
+    assert!(summary.entering_environments().is_empty());
+    summary.duplicates[0].selected = true;
+
+    store.import(&import, &summary.skipped()).unwrap();
+    assert_eq!(store.workspace().collections.len(), collections + 1);
+    assert_eq!(store.workspace().environments.len(), environments);
+
+    summary.select_all(true);
+    assert_eq!(summary.entering_environments(), ["Dev"]);
+    store.import(&import, &summary.skipped()).unwrap();
+    assert_eq!(store.workspace().environments.len(), environments + 1);
 }
