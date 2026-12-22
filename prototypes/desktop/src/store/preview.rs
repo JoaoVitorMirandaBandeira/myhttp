@@ -631,6 +631,27 @@ impl Scopes {
             .collect()
     }
 
+    /// Variáveis para a lista de uma aba de requisição. Sem requisição montada (`None`),
+    /// nenhum valor aparece: nomes e origens continuam, e a requisição salva não entra.
+    pub fn available_for_screen(
+        &self,
+        request: Option<&Request>,
+        query: &str,
+    ) -> Vec<UsedVariable> {
+        match request {
+            Some(request) => self.available_matching(Some(request), query),
+            None => self
+                .available_matching(None, query)
+                .into_iter()
+                .map(|variable| UsedVariable {
+                    value: MASK.to_owned(),
+                    sensitive: true,
+                    ..variable
+                })
+                .collect(),
+        }
+    }
+
     /// Precedência e origens de todos os nomes numa única inspeção do núcleo. Os valores
     /// são neutralizados para que uma referência ausente ou circular não esconda o nome.
     fn origins(&self, names: &[&str]) -> HashMap<String, (String, Vec<String>)> {

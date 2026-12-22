@@ -2,12 +2,7 @@
 //! cabeçalho e valores comuns de `Accept` e `Content-Type`.
 
 use gpui_kit::{
-    component::input::{
-        Enter, Escape, IndentInline, InputState, MoveDown, MoveEnd, MoveHome, MoveLeft, MoveRight,
-        MoveToEnd, MoveToEndOfLine, MoveToNextWord, MoveToPreviousWord, MoveToStart,
-        MoveToStartOfLine, MoveUp, SelectAll, SelectToEnd, SelectToEndOfLine, SelectToNextWordEnd,
-        SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine,
-    },
+    component::input::{Enter, Escape, IndentInline, InputState, MoveDown, MoveUp},
     prelude::*,
     *,
 };
@@ -83,8 +78,10 @@ pub fn variable_fragment(text: &str, cursor: usize) -> Option<VariableFragment> 
     let tail = &text[cursor..];
     let end = match tail.find("}}") {
         Some(close) => {
+            // Nome vazio ou só com espaços (`{{|}}`) também é absorvido: escolher põe `{{nome}}`.
             let candidate = format!("{}{}", typed, &tail[..close]);
-            if is_variable_name(candidate.trim()) {
+            let candidate = candidate.trim();
+            if candidate.is_empty() || is_variable_name(candidate) {
                 cursor + close + 2
             } else {
                 cursor
@@ -195,6 +192,15 @@ struct OpenCompletion {
     cursor: usize,
 }
 
+impl OpenCompletion {
+    /// A lista só vale enquanto o cursor é o de quando abriu e nada está selecionado; qualquer
+    /// movimento ou seleção a esconde, inclusive Shift+setas.
+    fn current(&self, cx: &App) -> bool {
+        let state = self.input.read(cx);
+        state.cursor() == self.cursor && state.selected_range().is_empty()
+    }
+}
+
 #[derive(Default)]
 pub struct CompletionState {
     open: Option<OpenCompletion>,
@@ -256,69 +262,6 @@ pub fn input_with_completion<E: IntoElement + 'static>(
                 cx.stop_propagation();
             }
         }))
-        .capture_action(cx.listener(move |this, _: &MoveLeft, _window, cx| {
-            this.completion_close_for(id, cx);
-        }))
-        .capture_action(cx.listener(move |this, _: &MoveRight, _window, cx| {
-            this.completion_close_for(id, cx);
-        }))
-        .capture_action(cx.listener(move |this, _: &MoveHome, _window, cx| {
-            this.completion_close_for(id, cx);
-        }))
-        .capture_action(cx.listener(move |this, _: &MoveEnd, _window, cx| {
-            this.completion_close_for(id, cx);
-        }))
-        .capture_action(cx.listener(move |this, _: &MoveToStart, _window, cx| {
-            this.completion_close_for(id, cx);
-        }))
-        .capture_action(cx.listener(move |this, _: &MoveToEnd, _window, cx| {
-            this.completion_close_for(id, cx);
-        }))
-        .capture_action(
-            cx.listener(move |this, _: &MoveToStartOfLine, _window, cx| {
-                this.completion_close_for(id, cx);
-            }),
-        )
-        .capture_action(cx.listener(move |this, _: &MoveToEndOfLine, _window, cx| {
-            this.completion_close_for(id, cx);
-        }))
-        .capture_action(
-            cx.listener(move |this, _: &MoveToPreviousWord, _window, cx| {
-                this.completion_close_for(id, cx);
-            }),
-        )
-        .capture_action(cx.listener(move |this, _: &MoveToNextWord, _window, cx| {
-            this.completion_close_for(id, cx);
-        }))
-        .capture_action(cx.listener(move |this, _: &SelectAll, _window, cx| {
-            this.completion_close_for(id, cx);
-        }))
-        .capture_action(cx.listener(move |this, _: &SelectToStart, _window, cx| {
-            this.completion_close_for(id, cx);
-        }))
-        .capture_action(cx.listener(move |this, _: &SelectToEnd, _window, cx| {
-            this.completion_close_for(id, cx);
-        }))
-        .capture_action(
-            cx.listener(move |this, _: &SelectToStartOfLine, _window, cx| {
-                this.completion_close_for(id, cx);
-            }),
-        )
-        .capture_action(
-            cx.listener(move |this, _: &SelectToEndOfLine, _window, cx| {
-                this.completion_close_for(id, cx);
-            }),
-        )
-        .capture_action(
-            cx.listener(move |this, _: &SelectToPreviousWordStart, _window, cx| {
-                this.completion_close_for(id, cx);
-            }),
-        )
-        .capture_action(
-            cx.listener(move |this, _: &SelectToNextWordEnd, _window, cx| {
-                this.completion_close_for(id, cx);
-            }),
-        )
         .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
             this.completion_close_for(id, cx);
         }))
@@ -346,7 +289,7 @@ impl Workbench {
         query: &str,
         cx: &App,
     ) -> Vec<Suggestion> {
-        let (scopes, request) = match target {
+        let variables = match target {
             VariableTarget::Request(id) => {
                 let Some(scopes) = self.request_scopes(id, cx) else {
                     return Vec::new();
@@ -355,19 +298,18 @@ impl Workbench {
                     .edit(cx)
                     .ok()
                     .and_then(|edit| self.store.edited(&edit).ok());
-                (scopes, request)
+                scopes.available_for_screen(request.as_ref(), query)
             }
             VariableTarget::Scope(id) => {
                 let Some(scopes) = self.scope_scopes(id, cx) else {
                     return Vec::new();
                 };
-                (scopes, None)
+                if query.is_empty() {
+                    scopes.available()
+                } else {
+                    scopes.available_matching(None, query)
+                }
             }
-        };
-        let variables = if request.is_none() && query.is_empty() {
-            scopes.available()
-        } else {
-            scopes.available_matching(request.as_ref(), query)
         };
         filter_items(&variables, query, |variable| variable.name.as_str())
             .into_iter()
@@ -418,9 +360,14 @@ impl Workbench {
 
     fn completion_close_for(&mut self, id: EntityId, cx: &mut Context<Self>) -> bool {
         if self.completion.is_open_for(id) {
+            let current = self
+                .completion
+                .open
+                .as_ref()
+                .is_some_and(|open| open.current(cx));
             self.completion.open = None;
             cx.notify();
-            true
+            current
         } else {
             false
         }
@@ -431,6 +378,11 @@ impl Workbench {
             return false;
         };
         if open.input.entity_id() != id {
+            return false;
+        }
+        if !open.current(cx) {
+            self.completion.open = None;
+            cx.notify();
             return false;
         }
         let len = open.suggestions.len();
@@ -462,7 +414,7 @@ impl Workbench {
         }
         let input = open.input.clone();
         let kind = open.kind;
-        let opened_cursor = open.cursor;
+        let current = open.current(cx);
         let Some(suggestion) = open.suggestions.get(open.selected).cloned() else {
             self.completion.open = None;
             cx.notify();
@@ -470,7 +422,7 @@ impl Workbench {
         };
         let text = input.read(cx).value().to_string();
         let cursor = input.read(cx).cursor();
-        if cursor != opened_cursor {
+        if !current {
             self.completion.open = None;
             cx.notify();
             return false;
@@ -619,6 +571,9 @@ impl Workbench {
 
     pub fn completion_view(&self, window: &Window, cx: &Context<Self>) -> Option<Deferred> {
         let open = self.completion.open.as_ref()?;
+        if !open.current(cx) {
+            return None;
+        }
         let bounds = open.input.read(cx).input_bounds();
         if bounds.size.width <= px(0.) {
             return None;
@@ -786,6 +741,25 @@ mod tests {
         assert_eq!(fragment.query, "ba");
         let edit = apply_variable(partial, cursor, "baseUrl").unwrap();
         assert_eq!(edit.text, "{{baseUrl}}");
+    }
+
+    #[test]
+    fn empty_name_before_close_braces_is_replaced_not_duplicated() {
+        // Cursor logo depois do `{{`, com `}}` já escrito (ou com espaços antes dele).
+        let cases = [
+            ("{{}}", 2, "{{base}}"),
+            ("{{ }}", 3, "{{base}}"),
+            ("{{}}/contas", 2, "{{base}}/contas"),
+            ("{{  }}/contas", 4, "{{base}}/contas"),
+        ];
+        for (text, cursor, expected) in cases {
+            let fragment = variable_fragment(text, cursor).unwrap();
+            assert_eq!(fragment.end, text.find("}}").unwrap() + 2, "{text}");
+            assert_eq!(fragment.query, "", "{text}");
+            let edit = apply_variable(text, cursor, "base").unwrap();
+            assert_eq!(edit.text, expected, "{text}");
+            assert_eq!(edit.cursor, "{{base}}".len(), "{text}");
+        }
     }
 
     #[test]

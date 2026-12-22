@@ -1190,6 +1190,48 @@ fn available_masks_variables_used_only_in_the_unsaved_request() {
 }
 
 #[test]
+fn request_that_does_not_build_hides_every_listed_value() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(Variable {
+            name: "chave".into(),
+            value: "valor-visivel".into(),
+            enabled: true,
+            secret: false,
+        });
+    let mut edit = tab(&store, 0);
+    edit.form.auth = AuthType::Bearer;
+    edit.form.token = "{{chave}}".into();
+    // Uma linha com valor e sem nome: a requisição da tela não monta.
+    edit.form.headers = vec![Row::new("", "sem-nome")];
+    assert!(store.edited(&edit).is_err());
+    let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+    for query in ["", "cha"] {
+        let available = scopes.available_for_screen(None, query);
+        let variable = available
+            .iter()
+            .find(|variable| variable.name == "chave")
+            .unwrap_or_else(|| panic!("{query:?}: {available:?}"));
+        assert_eq!(variable.value, MASK, "{query:?}");
+        assert!(variable.sensitive, "{query:?}");
+        assert_eq!(variable.origin, "Ambiente Local", "{query:?}");
+        assert!(
+            !format!("{available:?}").contains("valor-visivel"),
+            "{query:?}"
+        );
+        assert!(
+            available.iter().all(|variable| variable.value == MASK),
+            "{query:?}"
+        );
+    }
+}
+
+#[test]
 fn available_keeps_a_variable_with_a_missing_or_cyclic_value() {
     let (_dir, store) = scoped();
     let mut screen = screen(&store);
