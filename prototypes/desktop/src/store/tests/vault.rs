@@ -2,16 +2,20 @@
 
 use std::{fs, sync::Mutex};
 
-use myhttp_core::{AuthType, PrepareError};
+use myhttp_core::{AuthType, PrepareError, PreparedField, PreparedUpload};
 use myhttp_secrets::{
     MapEnv, MemorySecretStore, SECRET_REF_PREFIX, SecretError, SecretRef, SecretResolver,
     SecretStore, SecretValue, UnavailableStore, VaultStatus,
 };
 
-use super::TempDir;
-use crate::store::{
-    Active, Store, can_save, form_from_request, new_request, replace_saved, save_literal,
-    vault::CHANGED_DURING_SAVE,
+use super::{TempDir, document, edit, form_at, open, write};
+use crate::{
+    body::BodyKind,
+    store::{
+        Active, MultipartRow, SaveError, Screen, Store, can_save, form_from_request, from_session,
+        new_request, replace_saved, save_literal,
+        vault::{CHANGED_DURING_SAVE, SESSION_LOST, save_session_in},
+    },
 };
 
 const SECRET: &str = "segredo-do-usuario-123";
@@ -94,15 +98,140 @@ fn cada_gravacao_usa_um_id_novo() {
 #[test]
 fn cofre_bloqueado_recusa_sem_referencia_nem_valor() {
     let error = save_literal(&UnavailableStore::locked(), SECRET, LABEL).unwrap_err();
-    assert!(!error.contains(SECRET), "{error}");
-    assert!(!error.contains(SECRET_REF_PREFIX), "{error}");
+    assert!(!error.message.contains(SECRET), "{error:?}");
+    assert!(!error.message.contains(SECRET_REF_PREFIX), "{error:?}");
 }
 
 #[test]
 fn erro_do_cofre_nao_mostra_o_valor() {
     let error = save_literal(&EchoingFailure, SECRET, LABEL).unwrap_err();
-    assert!(!error.contains(SECRET), "{error}");
-    assert!(error.contains("[REDACTED]"), "{error}");
+    assert!(!error.message.contains(SECRET), "{error:?}");
+    assert!(error.message.contains("[REDACTED]"), "{error:?}");
+}
+
+#[test]
+fn cofre_bloqueado_ou_indisponivel_oferece_guardar_so_na_sessao() {
+    for vault in [
+        UnavailableStore::locked(),
+        UnavailableStore::unavailable("Serviço do cofre ausente."),
+    ] {
+        let error = save_literal(&vault, SECRET, LABEL).unwrap_err();
+        assert!(error.session, "{error:?}");
+        assert!(!error.message.contains(SECRET), "{error:?}");
+        assert!(
+            error.message.contains("credenciais temporárias"),
+            "a mensagem deveria dizer o que fazer: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn outras_falhas_do_cofre_nao_oferecem_a_sessao() {
+    let error = save_literal(&EchoingFailure, SECRET, LABEL).unwrap_err();
+    assert!(!error.session, "{error:?}");
+    let empty = save_literal(&MemorySecretStore::new(), "", LABEL).unwrap_err();
+    assert!(!empty.session, "{empty:?}");
+}
+
+#[test]
+fn sessao_guarda_so_em_memoria_e_o_envio_le_o_valor() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    let mut store = open(&dir.file());
+    let resolver = SecretResolver::new(
+        Box::new(UnavailableStore::locked()),
+        Box::<MapEnv>::default(),
+    );
+    let reference = save_session_in(&resolver, SECRET).unwrap();
+    assert!(from_session(&reference), "{reference}");
+    assert!(!reference.contains(SECRET), "{reference}");
+
+    let mut tab = edit(Some((0, 0)), form_at(&store, 0, 0));
+    tab.form.auth = AuthType::Bearer;
+    tab.form.token = reference.clone();
+    store.save_edit(&tab, Active::Keep).unwrap();
+    let on_disk = fs::read_to_string(dir.file()).unwrap();
+    assert!(on_disk.contains(&reference));
+    assert!(!on_disk.contains(SECRET));
+
+    let sent = store
+        .outgoing(&tab, &Screen::default())
+        .ok()
+        .unwrap()
+        .prepare(|reference| resolver.resolve(reference))
+        .ok()
+        .unwrap();
+    let (_, value) = sent
+        .request
+        .headers
+        .iter()
+        .find(|(name, _)| name == "authorization")
+        .unwrap();
+    assert_eq!(value.as_bytes(), format!("Bearer {SECRET}").as_bytes());
+
+    // Reaberto o aplicativo, a memória está vazia: o envio pede a credencial de novo.
+    let reopened = SecretResolver::new(
+        Box::new(UnavailableStore::locked()),
+        Box::<MapEnv>::default(),
+    );
+    let error = store
+        .outgoing(&tab, &Screen::default())
+        .ok()
+        .unwrap()
+        .prepare(|reference| reopened.resolve(reference))
+        .err()
+        .unwrap();
+    assert!(error.detail.contains(SESSION_LOST), "{}", error.detail);
+}
+
+#[test]
+fn campo_de_texto_multipart_com_referencia_e_resolvido_e_mascarado() {
+    const CONTA: &str = "conta-do-cofre-456";
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    let store = open(&dir.file());
+    let vault = MemorySecretStore::new();
+    vault.set("conta", LABEL, &SecretValue::new(CONTA)).unwrap();
+    let resolver = SecretResolver::new(Box::new(vault), Box::<MapEnv>::default());
+
+    // Nome neutro: só o cofre, e não o nome sensível, leva o valor à lista de mascarados.
+    let mut tab = edit(Some((0, 0)), form_at(&store, 0, 0));
+    tab.form.method = "POST".into();
+    tab.form.body_kind = BodyKind::FormData;
+    tab.form.multipart = vec![MultipartRow::text("conta", "myhttp-secret://keyring/conta")];
+    let sent = store
+        .outgoing(&tab, &Screen::default())
+        .ok()
+        .unwrap()
+        .prepare(|reference| resolver.resolve(reference))
+        .ok()
+        .unwrap();
+    assert!(
+        matches!(
+            &sent.upload,
+            Some(PreparedUpload::Multipart(fields))
+                if matches!(
+                    fields.as_slice(),
+                    [PreparedField::Text { name, value }] if name == "conta" && value == CONTA
+                )
+        ),
+        "o campo deveria levar o valor do cofre"
+    );
+    assert!(
+        sent.credentials.iter().any(|value| value == CONTA),
+        "o valor deveria entrar na lista de mascarados"
+    );
+    assert_eq!(
+        sent.redactor.redact_text(&format!("falha: {CONTA}")),
+        "falha: [REDACTED]"
+    );
+}
+
+#[test]
+fn so_a_referencia_de_sessao_mostra_so_nesta_sessao() {
+    assert!(from_session("myhttp-secret://session/session-1"));
+    assert!(!from_session("myhttp-secret://keyring/secret-1"));
+    assert!(!from_session("texto comum"));
 }
 
 #[test]
@@ -128,7 +257,26 @@ fn campo_alterado_durante_a_gravacao_nao_e_sobrescrito() {
     assert_eq!(current, "outro valor");
     assert_eq!(
         replace_saved(&current, SECRET, Ok(reference)),
-        Err(CHANGED_DURING_SAVE.to_owned())
+        Err(SaveError {
+            message: CHANGED_DURING_SAVE.to_owned(),
+            session: false,
+        })
+    );
+}
+
+#[test]
+fn campo_alterado_com_sessao_nao_recebe_a_referencia() {
+    let resolver = SecretResolver::new(
+        Box::new(UnavailableStore::locked()),
+        Box::<MapEnv>::default(),
+    );
+    let reference = save_session_in(&resolver, SECRET).unwrap();
+    assert_eq!(
+        replace_saved("outro valor", SECRET, Ok(reference)),
+        Err(SaveError {
+            message: CHANGED_DURING_SAVE.to_owned(),
+            session: false,
+        })
     );
 }
 

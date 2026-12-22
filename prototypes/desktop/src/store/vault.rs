@@ -26,9 +26,25 @@ const SIMULATED: &str = "valor-do-cofre";
 /// Aviso quando o campo muda enquanto o valor vai para o cofre. Não cita o valor.
 pub const CHANGED_DURING_SAVE: &str = "O campo mudou durante a gravação. O valor foi guardado no cofre, mas não está em uso; o campo foi mantido.";
 
+/// Envio com credencial de sessão que não está mais em memória. Ela vale só até o aplicativo fechar.
+pub const SESSION_LOST: &str = "A credencial temporária não está mais em memória; ela vale só até o aplicativo fechar. Informe a credencial de novo.";
+
+/// Falha ao guardar um valor. `session` marca cofre bloqueado ou indisponível, o único caso em
+/// que a janela oferece guardar só nesta sessão. A mensagem já traz o que fazer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveError {
+    pub message: String,
+    pub session: bool,
+}
+
 /// O texto cita uma referência, inteira ou no meio de outro texto.
 pub fn from_vault(value: &str) -> bool {
     value.contains(SECRET_REF_PREFIX)
+}
+
+/// Referência de credencial temporária, que só existe na sessão atual.
+pub fn from_session(value: &str) -> bool {
+    value.contains(&format!("{SECRET_REF_PREFIX}session/"))
 }
 
 /// Pode ir ao cofre: texto não vazio, que ainda não é referência e não tem `{{variável}}`.
@@ -63,16 +79,53 @@ pub fn shared_keyring() -> Result<Arc<LinuxKeyringStore>, SecretError> {
 
 /// Grava um valor literal no cofre dado e devolve a referência que o campo passa a mostrar.
 /// Não usa a sessão: sem o cofre, o erro sai e nada fica guardado fora dele. O erro não cita o valor.
-pub fn save_literal(store: &dyn SecretStore, value: &str, label: &str) -> Result<String, String> {
+pub fn save_literal(
+    store: &dyn SecretStore,
+    value: &str,
+    label: &str,
+) -> Result<String, SaveError> {
     if value.is_empty() {
-        return Err("Não há valor para guardar.".to_owned());
+        return Err(SaveError {
+            message: "Não há valor para guardar.".to_owned(),
+            session: false,
+        });
     }
     let id = format!("secret-{}", super::new_id());
-    let reference = SecretRef::keyring(&id).map_err(|error| error.to_string())?;
+    let reference = SecretRef::keyring(&id).map_err(|error| SaveError {
+        message: error.to_string(),
+        session: false,
+    })?;
     store
         .set(&id, label, &SecretValue::new(value))
-        .map_err(|error| Redactor::new([value.to_owned()]).redact_text(&error.to_string()))?;
+        .map_err(|error| SaveError {
+            message: Redactor::new([value.to_owned()]).redact_text(&error.to_string()),
+            session: matches!(
+                error,
+                SecretError::VaultLocked { .. } | SecretError::VaultUnavailable { .. }
+            ),
+        })?;
     Ok(reference.to_string())
+}
+
+/// Guarda o valor só em memória, no resolvedor que o envio usa, e devolve a referência `session/`.
+/// Não toca o cofre. O valor não pode estar vazio: quem chama confere com `can_save`.
+pub fn save_session_in(resolver: &SecretResolver, value: &str) -> Result<String, SaveError> {
+    let id = format!("session-{}", super::new_id());
+    let reference = SecretRef::session(&id).map_err(|error| SaveError {
+        message: error.to_string(),
+        session: false,
+    })?;
+    resolver.set_session_secret(&id, SecretValue::new(value));
+    Ok(reference.to_string())
+}
+
+/// Versão da janela: usa o mesmo resolvedor do envio, o que deixa o valor visível a ele.
+pub fn save_session(value: &str) -> Result<String, SaveError> {
+    let resolver = shared_vault().map_err(|error| SaveError {
+        message: error.to_string(),
+        session: false,
+    })?;
+    save_session_in(&resolver, value)
 }
 
 /// Decide o que o campo recebe depois da gravação. A referência entra só se o campo ainda tem o
@@ -81,13 +134,16 @@ pub fn save_literal(store: &dyn SecretStore, value: &str, label: &str) -> Result
 pub fn replace_saved(
     current: &str,
     sent: &str,
-    saved: Result<String, String>,
-) -> Result<String, String> {
+    saved: Result<String, SaveError>,
+) -> Result<String, SaveError> {
     let reference = saved?;
     if current == sent {
         Ok(reference)
     } else {
-        Err(CHANGED_DURING_SAVE.to_owned())
+        Err(SaveError {
+            message: CHANGED_DURING_SAVE.to_owned(),
+            session: false,
+        })
     }
 }
 
@@ -166,8 +222,14 @@ impl Outgoing {
             let secret: &SecretValue = match secrets.entry(reference) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let resolved = vault(entry.key())
-                        .map_err(|error| PrepareError::Secret(error.to_string()))?;
+                    let session = matches!(entry.key(), SecretRef::Session { .. });
+                    let resolved = vault(entry.key()).map_err(|error| match error {
+                        // Referência de sessão de antes de reabrir: a memória já não a tem.
+                        SecretError::NotFound(_) if session => {
+                            PrepareError::Secret(SESSION_LOST.into())
+                        }
+                        error => PrepareError::Secret(error.to_string()),
+                    })?;
                     entry.insert(resolved)
                 }
             };

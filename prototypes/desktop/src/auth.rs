@@ -14,8 +14,8 @@ use myhttp_core::AuthType;
 use crate::{
     Choice, ChoiceState, TabKey, Workbench, action, choice, field,
     store::{
-        AUTH_KINDS, AuthFields, auth_label, can_save, from_vault, replace_saved, save_literal,
-        shared_keyring, uses_name,
+        AUTH_KINDS, AuthFields, SaveError, auth_label, can_save, from_session, from_vault,
+        replace_saved, save_literal, save_session, shared_keyring, uses_name,
     },
     theme::*,
 };
@@ -31,7 +31,7 @@ pub struct AuthInputs {
     /// Gravação no cofre em andamento; o botão fica desligado até terminar.
     saving: bool,
     /// Por que a última gravação no cofre não trocou o campo.
-    vault_error: Option<String>,
+    vault_error: Option<SaveError>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -272,7 +272,9 @@ impl Workbench {
             .text_size(px(12.))
             .line_height(px(18.))
             .text_color(rgb(TEXT_MUTED));
-        if from_vault(&value) {
+        if from_session(&value) {
+            line = line.child("só nesta sessão");
+        } else if from_vault(&value) {
             line = line.child("do cofre");
         } else if can_save(&value) {
             line = line.child(
@@ -296,7 +298,28 @@ impl Workbench {
             );
         }
         if let Some(error) = &inputs.vault_error {
-            line = line.child(div().text_color(rgb(DANGER)).child(error.clone()));
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_color(rgb(DANGER))
+                .child(div().flex_1().min_w_0().child(error.message.clone()));
+            if error.session && can_save(&value) {
+                row = row.child(
+                    action("use-auth-session")
+                        .flex_none()
+                        .h(px(30.))
+                        .px_2()
+                        .border_1()
+                        .border_color(rgb(BORDER_STRONG))
+                        .text_color(rgb(TEXT))
+                        .child("Usar só nesta sessão")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.auth_use_session(target, window, cx)
+                        })),
+                );
+            }
+            line = line.child(row);
         }
         Some(line)
     }
@@ -324,7 +347,10 @@ impl Workbench {
             let saved = cx
                 .background_executor()
                 .spawn(async move {
-                    let keyring = shared_keyring().map_err(|error| error.to_string())?;
+                    let keyring = shared_keyring().map_err(|error| SaveError {
+                        message: error.to_string(),
+                        session: false,
+                    })?;
                     save_literal(&*keyring, &to_store, AUTH_LABEL)
                 })
                 .await;
@@ -335,13 +361,33 @@ impl Workbench {
         .detach();
     }
 
+    /// Guarda o campo só nesta sessão, quando o cofre está bloqueado ou indisponível. É síncrono:
+    /// não há I/O, então o campo não muda no meio do caminho.
+    fn auth_use_session(&mut self, target: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inputs) = self.auth_inputs_mut(target) else {
+            return;
+        };
+        if inputs.saving {
+            return;
+        }
+        let Some(field) = inputs.secret().cloned() else {
+            return;
+        };
+        let sent = field.read(cx).value().to_string();
+        if !can_save(&sent) {
+            return;
+        }
+        let saved = save_session(&sent);
+        self.auth_vault_done(target, field, sent, saved, window, cx);
+    }
+
     /// Troca o campo pela referência, se ele ainda tem o valor enviado; senão mantém o que está.
     fn auth_vault_done(
         &mut self,
         target: TabKey,
         field: Entity<InputState>,
         sent: String,
-        saved: Result<String, String>,
+        saved: Result<String, SaveError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -356,7 +402,7 @@ impl Workbench {
                 field.update(cx, |input, cx| input.set_value(reference, window, cx));
                 self.auth_changed(target, cx);
             }
-            Err(message) => inputs.vault_error = Some(message),
+            Err(error) => inputs.vault_error = Some(error),
         }
         cx.notify();
     }
