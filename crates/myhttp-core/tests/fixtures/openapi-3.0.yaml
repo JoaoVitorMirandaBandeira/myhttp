@@ -1,0 +1,155 @@
+openapi: 3.0.3
+info:
+  title: Loja sintética
+  version: "1"
+servers:
+  - url: "{esquema}://api.loja.test:{porta}/v1/"
+    variables:
+      esquema:
+        default: https
+      porta:
+        default: "8443"
+security:
+  - bearerAuth: []
+paths:
+  /pedidos:
+    get:
+      summary: Listar pedidos
+      tags: [Pedidos / Vendas]
+      parameters:
+        - name: limite
+          in: query
+          example: 10
+          schema:
+            type: integer
+        - name: status
+          in: query
+          schema:
+            type: array
+            items:
+              type: string
+            default: [novo, pago]
+        - name: X-Cliente
+          in: header
+          schema:
+            type: string
+          examples:
+            padrao:
+              value: myhttp
+        - name: sessao
+          in: cookie
+          schema:
+            type: string
+      responses:
+        "200":
+          description: ok
+    post:
+      operationId: criarPedido
+      tags: [Pedidos / Vendas]
+      requestBody:
+        $ref: "#/components/requestBodies/Pedido"
+      responses:
+        201:
+          description: criado
+  /pedidos/{pedidoId}:
+    parameters:
+      - $ref: "#/components/parameters/PedidoId"
+      - name: detalhe
+        in: query
+        schema:
+          type: string
+          default: curto
+      - name: x-trace
+        in: header
+        example: do-caminho
+    get:
+      parameters:
+        - name: detalhe
+          in: query
+          example: completo
+        - name: X-Trace
+          in: header
+          example: da-operacao
+      responses:
+        "200":
+          description: ok
+    delete:
+      security: []
+      servers:
+        - url: https://admin.loja.test
+      responses:
+        "204":
+          description: removido
+  /login:
+    post:
+      summary: Entrar
+      security:
+        - basicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              example:
+                usuario: maria
+                lembrar: true
+      responses:
+        "200":
+          description: ok
+  /relatorios:
+    post:
+      security:
+        - oauth: [ler]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: ok
+  /externo:
+    $ref: "https://exemplo.invalid/caminhos.yaml#/externo"
+components:
+  parameters:
+    PedidoId:
+      name: pedidoId
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/Id"
+  schemas:
+    Id:
+      type: string
+      example: "a b/c"
+  requestBodies:
+    Pedido:
+      required: true
+      content:
+        application/xml:
+          example: "<pedido/>"
+        application/json:
+          examples:
+            simples:
+              $ref: "#/components/examples/Pedido"
+  examples:
+    Pedido:
+      value:
+        item: café
+        quantidade: 2
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+    basicAuth:
+      type: http
+      scheme: Basic
+    oauth:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://auth.loja.test/token
+          scopes:
+            ler: leitura

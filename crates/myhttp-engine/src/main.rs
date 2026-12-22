@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use myhttp_core::{
-    ImportedItem, Migration, PrepareError, PreparedRequest, SaveError, Workspace, import_postman,
-    migrate_workspace,
+    ImportedItem, MAX_OPENAPI_BYTES, Migration, OpenApiError, OperationStatus, PrepareError,
+    PreparedRequest, SaveError, Workspace, import_openapi, import_postman, migrate_workspace,
 };
 use myhttp_secrets::{
     LinuxKeyringStore, Redactor, SECRET_REF_PREFIX, SecretRef, SecretResolver, SecretStore,
@@ -49,6 +51,16 @@ fn command() -> Command {
                 .arg(
                     Arg::new("source")
                         .value_name("POSTMAN_JSON")
+                        .value_parser(value_parser!(PathBuf))
+                        .required(true),
+                ),
+        )
+        .subcommand(
+            Command::new("import-openapi")
+                .about("Cria um workspace v2 a partir de um documento OpenAPI 3.0 ou 3.1, sem acessar referências remotas.")
+                .arg(
+                    Arg::new("source")
+                        .value_name("OPENAPI_JSON_OU_YAML")
                         .value_parser(value_parser!(PathBuf))
                         .required(true),
                 ),
@@ -335,6 +347,12 @@ fn run(args: ArgMatches) -> Result<(), String> {
             .expect("origem é obrigatória");
         return run_import(source, path);
     }
+    if let Some(("import-openapi", options)) = args.subcommand() {
+        let source = options
+            .get_one::<PathBuf>("source")
+            .expect("origem é obrigatória");
+        return run_import_openapi(source, path);
+    }
     if args.subcommand_name() == Some("migrate") {
         match migrate_workspace(path).map_err(|err| err.to_string())? {
             Migration::Migrated { backup } => {
@@ -392,6 +410,63 @@ fn run_import(source: &Path, destination: &Path) -> Result<(), String> {
             "Ambiente importado e selecionado no novo workspace.".into()
         }
     };
+    save_new(&workspace, destination)?;
+    println!("{summary}");
+    for note in import.notes {
+        println!("Ignorado: {note}.");
+    }
+    Ok(())
+}
+
+fn run_import_openapi(source: &Path, destination: &Path) -> Result<(), String> {
+    // A leitura para logo depois do limite, mesmo que a origem não tenha fim.
+    let mut data = Vec::new();
+    File::open(source)
+        .and_then(|file| {
+            file.take(MAX_OPENAPI_BYTES as u64 + 1)
+                .read_to_end(&mut data)
+        })
+        .map_err(|error| format!("Não foi possível ler a origem: {error}"))?;
+    if data.len() > MAX_OPENAPI_BYTES {
+        return Err(OpenApiError::TooLarge.to_string());
+    }
+    let import = import_openapi(&data).map_err(|error| error.to_string())?;
+    let count = import.collection.requests.len();
+    let mut workspace = Workspace::default();
+    workspace.collections.push(import.collection);
+    save_new(&workspace, destination)?;
+
+    let (mut imported, mut incomplete, mut ignored) = (0, 0, 0);
+    for entry in &import.report {
+        match entry.status {
+            OperationStatus::Imported => imported += 1,
+            OperationStatus::Incomplete(_) => incomplete += 1,
+            OperationStatus::Ignored(_) => ignored += 1,
+        }
+    }
+    println!(
+        "Coleção importada com {count} requisição(ões): {imported} importada(s), {incomplete} incompleta(s), {ignored} ignorada(s)."
+    );
+    for entry in &import.report {
+        let operation = match &entry.method {
+            Some(method) => format!("{method} {}", entry.path),
+            None => entry.path.clone(),
+        };
+        match &entry.status {
+            OperationStatus::Imported => println!("Importada: {operation}"),
+            OperationStatus::Incomplete(reasons) => {
+                println!("Incompleta: {operation} - {}", reasons.join(" "));
+            }
+            OperationStatus::Ignored(reason) => println!("Ignorada: {operation} - {reason}"),
+        }
+    }
+    for note in &import.notes {
+        println!("Aviso: {note}");
+    }
+    Ok(())
+}
+
+fn save_new(workspace: &Workspace, destination: &Path) -> Result<(), String> {
     workspace
         .save_new(destination)
         .map_err(|error| match error {
@@ -399,12 +474,7 @@ fn run_import(source: &Path, destination: &Path) -> Result<(), String> {
                 "O workspace de destino já existe. Escolha um arquivo novo.".to_owned()
             }
             error => error.to_string(),
-        })?;
-    println!("{summary}");
-    for note in import.notes {
-        println!("Ignorado: {note}.");
-    }
-    Ok(())
+        })
 }
 
 fn main() -> ExitCode {
