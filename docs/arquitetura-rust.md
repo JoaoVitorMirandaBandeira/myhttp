@@ -52,9 +52,26 @@ Coleção e pasta usam os mesmos campos `auth_type`, `auth_name` e `auth_value` 
 
 A autenticação substitui todos os cabeçalhos de mesmo nome, sem distinguir maiúsculas de minúsculas. A API key na URL substitui todas as ocorrências em `params` e na URL e aparece uma única vez. O nome do parâmetro é comparado após decodificar a URL, distinguindo maiúsculas de minúsculas.
 
+## Linhas desativadas
+
+Em cabeçalhos, parâmetros e formulários, uma linha que começa com `# ` (cerquilha e espaço) está desativada: o preparo não a envia nem resolve as variáveis dela, a inspeção não as acusa e a cópia como cURL a ignora. O corpo JSON e o de texto não mudam. O núcleo lê e escreve essas linhas com `read_pair_lines` e `write_pair_line`. A escrita recusa um item ativo cujo nome começa com `# `, que seria lido como desativado.
+
+Os importadores do Postman e do Insomnia gravam os itens desativados como linhas desativadas, e os valores deles ficam no workspace. Na exportação sanitizada e na do Insomnia valem as mesmas regras das linhas ativas: nomes sensíveis em cabeçalhos, parâmetros e campos de formulário são limpos, e o corpo JSON e o de texto não são verificados. Variáveis, corpo e autenticação desativados continuam omitidos. Na consulta do Postman com `%` ou `+`, só os parâmetros ativos vão para a URL; um valor desativado com esses caracteres é codificado de novo se for reativado.
+
+O aplicativo Python não conhece a marcação. Um cabeçalho `# Nome: valor` faz o envio falhar por nome inválido, e um parâmetro ou campo de formulário `# nome=valor` é **enviado**, com o nome `# nome`. Uma linha desativada sem o separador também faz o envio falhar.
+
 ## Limite da separação de credenciais
 
-A migração para o cofre e a exportação sanitizada não alteram o corpo da requisição, porque não há como distinguir credencial de dado. Uma credencial escrita no corpo continua no workspace e no arquivo exportado. Os demais limites estão em [Separação de credenciais](cofre-credenciais.md#limites).
+A migração para o cofre não altera o corpo da requisição. A exportação sanitizada esvazia só os campos de formulário com nome sensível; no corpo JSON e no de texto não há como distinguir credencial de dado. Uma credencial escrita no corpo continua no workspace e, fora desses campos, no arquivo exportado. Os demais limites estão em [Separação de credenciais](cofre-credenciais.md#limites).
+
+## Upload de arquivo e multipart no formato v2
+
+Sem alterar a versão do arquivo (`version` continua 1 ou 2), `Request` aceita o campo opcional `upload`, omitido quando não há arquivo nem formulário. Com ele, `body_type` permanece `"Nenhum"` para preservar a compatibilidade estrutural com leitores legados. O aplicativo Python recusa workspaces com `upload`: ele aceita apenas a versão 1 e rejeita campos extras em `Request(**r)`.
+
+- `upload` tem duas variantes identificadas por `"type"`: `"file"` (`path`) e `"multipart"` (`fields`, lista ordenada de campos). Cada campo multipart tem `"type"` igual a `"text"` (`name`, `value`) ou `"file"` (`name`, `path`, além de `file_name` e `content_type` opcionais). Campos repetidos são permitidos e preservam a ordem.
+- As variáveis `{{nome}}` são resolvidas em `path`, `name`, `value`, `file_name` e `content_type` com as mesmas regras e limites de expansão do corpo comum; o núcleo (`myhttp-core`) apenas entrega os dados resolvidos em `PreparedUpload` via `Workspace::prepare_upload` / `prepare_upload_with_secrets`, sem ler arquivos do disco.
+- Os caminhos são usados como escritos: caminhos relativos partem da pasta em que o motor foi chamado e `~` não é expandido.
+- A persistência e a exportação gravam somente os caminhos, nunca o conteúdo dos arquivos; a limpeza de credenciais (`sanitize_workspace_for_export`) trata os campos de texto do upload como já trata o corpo de formulário comum (sem removê-los). A exportação para Insomnia registra `ExportLoss::Upload` e a cópia como cURL emite um aviso de campo não suportado, omitindo-o.
 
 ## Importação e reimportação do Postman
 

@@ -1,0 +1,4 @@
+[
+  { "id": 9007199254740993, "nome": "Ana", "ativo": true, "extra": null },
+  { "id": "2", "nome": "Bruno", "ativo": false, "extra": [1, 2] }
+]

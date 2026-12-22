@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use myhttp_core::{
-    AuthType, BodyType, Collection, Environment, ExportLoss, FieldKind, Folder, ImportIssue,
-    ImportNote, ImportedItem, InsomniaError, InsomniaImport, NoteScope, PreparedRequest, Request,
-    Workspace, export_insomnia, import_insomnia,
+    AuthType, BodyType, Collection, Environment, ExportLoss, Folder, ImportIssue, ImportNote,
+    ImportedItem, InsomniaError, InsomniaImport, NoteScope, PreparedRequest, Request, Upload,
+    UploadField, Workspace, export_insomnia, import_insomnia,
 };
 use serde_json::{Value, json};
 
@@ -108,11 +108,6 @@ fn fixture_keeps_tree_environments_and_basic_auth_related() {
     assert_eq!(
         imported.notes,
         [
-            note(
-                NoteScope::Request,
-                "Pedidos / Listar",
-                ImportIssue::Disabled(FieldKind::Params, 1)
-            ),
             note(NoteScope::Folder, "Pedidos / Admin", ImportIssue::Scripts),
             note(
                 NoteScope::Folder,
@@ -123,11 +118,6 @@ fn fixture_keeps_tree_environments_and_basic_auth_related() {
                 NoteScope::Request,
                 "Pedidos / Admin / Criar",
                 ImportIssue::Scripts
-            ),
-            note(
-                NoteScope::Request,
-                "Formulário",
-                ImportIssue::Disabled(FieldKind::FormFields, 1)
             ),
             note(
                 NoteScope::Request,
@@ -200,14 +190,13 @@ fn fixture_keeps_tree_environments_and_basic_auth_related() {
         .map(|environment| environment.name.as_str())
         .collect();
     assert_eq!(environments, ["Local", "Produção"]);
+    assert_eq!(
+        collection.requests[0].params,
+        "pagina={{pagina}}\n# debug=SEGREDO-parametro"
+    );
+    assert_eq!(collection.requests[3].body, "a=1\n# b=SEGREDO-campo");
     let saved = serde_json::to_string(&workspace.collections).unwrap();
-    for absent in [
-        "SCRIPT-",
-        "SEGREDO-parametro",
-        "SEGREDO-campo",
-        "SEGREDO-oauth",
-        "SEGREDO-arquivo",
-    ] {
+    for absent in ["SCRIPT-", "SEGREDO-oauth", "SEGREDO-arquivo"] {
         assert!(!saved.contains(absent), "{absent}");
     }
 
@@ -517,6 +506,7 @@ fn request(name: &str, folder: &str) -> Request {
         params: String::new(),
         body_type: BodyType::None,
         body: String::new(),
+        upload: None,
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -607,6 +597,37 @@ fn export_lists_losses_and_keeps_effective_requests() {
 }
 
 #[test]
+fn disabled_rows_make_the_round_trip_with_their_variables() {
+    let mut original = request("linhas", "");
+    original.headers = "X-Um: a:b\nX-Um: a:b\n# X-Dois: {{ausente}}\nX-Vazio: ".into();
+    original.params = "p=1\np=1\n# q={{ausente}}=2\nvazio=\n# # guardado=1".into();
+    original.body_type = BodyType::Form;
+    original.body = "a=b=c\n# {{ausente}}=\nd=".into();
+    let workspace = Workspace {
+        collections: vec![Collection {
+            id: "c".into(),
+            name: "Principal".into(),
+            folders: Vec::new(),
+            requests: vec![original.clone()],
+            variables: Default::default(),
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
+            extra: Default::default(),
+        }],
+        ..Workspace::default()
+    };
+
+    let imported = reimport(&workspace);
+    assert!(imported.notes.is_empty(), "{:?}", imported.notes);
+    let again = workspace_of(&imported);
+    let request = &again.collections[0].requests[0];
+    assert_eq!(request.headers, original.headers);
+    assert_eq!(request.params, original.params);
+    assert_eq!(request.body, original.body);
+}
+
+#[test]
 fn export_warns_when_folder_and_environment_share_a_variable() {
     let mut workspace = workspace_of(&import_insomnia(FIXTURE).unwrap());
     let lost = |workspace: &Workspace| {
@@ -639,4 +660,49 @@ fn environments_without_collections_get_a_placeholder() {
     let again = workspace_of(&reimport(&workspace));
     assert_eq!(again.environments[0].name, "Só");
     assert!(export_insomnia(&Workspace::default()).losses.is_empty());
+}
+
+#[test]
+fn export_warns_that_upload_is_unsupported_without_reading_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk_file = dir.path().join("segredo.bin");
+    std::fs::write(&disk_file, b"CONTEUDO-DISCO-INSOMNIA").unwrap();
+
+    let mut req = request("upload", "");
+    req.auth_type = AuthType::None;
+    req.upload = Some(Upload::Multipart {
+        fields: vec![
+            UploadField::Text {
+                name: "campo".into(),
+                value: "VALOR-UPLOAD".into(),
+            },
+            UploadField::File {
+                name: "arquivo".into(),
+                path: disk_file.to_string_lossy().into_owned(),
+                file_name: None,
+                content_type: None,
+            },
+        ],
+    });
+    let workspace = Workspace {
+        collections: vec![Collection {
+            id: "c".into(),
+            name: "Principal".into(),
+            folders: Vec::new(),
+            requests: vec![req],
+            variables: Default::default(),
+            auth_type: AuthType::None,
+            auth_name: String::new(),
+            auth_value: String::new(),
+            extra: Default::default(),
+        }],
+        ..Workspace::default()
+    };
+
+    let export = export_insomnia(&workspace);
+    assert_eq!(export.losses, [ExportLoss::Upload]);
+    let text = export.document.to_string();
+    assert!(!text.contains("CONTEUDO-DISCO-INSOMNIA"));
+    assert!(!text.contains("VALOR-UPLOAD"));
+    assert!(!text.contains("segredo.bin"));
 }
