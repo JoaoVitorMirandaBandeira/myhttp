@@ -404,13 +404,14 @@ fn join_path(parent: &str, segment: &str) -> String {
 fn safe_label(name: &str) -> String {
     let mut text: String = name.chars().filter(|c| !c.is_control()).collect();
     if let Some(scheme_end) = text.find("://") {
+        // A consulta sai primeiro: um `@` nela não pode ser tomado pelo do usuário.
+        if let Some(end) = text.find(['?', '#']) {
+            text.truncate(end);
+        }
         if let Some(at) = text.rfind('@')
             && at > scheme_end
         {
             text.replace_range(scheme_end + 3..=at, "");
-        }
-        if let Some(end) = text.find(['?', '#']) {
-            text.truncate(end);
         }
     } else if let Some(end) = text.find(['?', '#'])
         && text[end..].contains('=')
@@ -430,7 +431,7 @@ fn extract_url_and_params(
             let mut raw_url = non_empty_str(url_map.get("raw"))
                 .map(str::to_string)
                 .unwrap_or_else(|| build_structured_url(url_map));
-            let params = if let Some(query) = url_map.get("query") {
+            let mut params = if let Some(query) = url_map.get("query") {
                 let parsed = pair_lines(Some(query), "=", FieldKind::Params, issues);
                 let (address, fragment) = match raw_url.split_once('#') {
                     Some((address, fragment)) => (address, Some(fragment)),
@@ -453,10 +454,37 @@ fn extract_url_and_params(
                     raw_url = replace_path_variable(&raw_url, &key, &value);
                 }
             }
+            // O Postman envia `%` e `+` como estão; em `params` o núcleo os codificaria de novo.
+            if params.contains(['%', '+']) {
+                let query: Vec<_> = params.split('\n').map(escape_query_pair).collect();
+                let end = raw_url.find('#').unwrap_or(raw_url.len());
+                raw_url.insert_str(end, &format!("?{}", query.join("&")));
+                params.clear();
+            }
             (raw_url, params)
         }
         _ => (String::new(), String::new()),
     }
+}
+
+/// Escapa só o que quebraria a consulta dentro da URL, sem tocar nas `{{variáveis}}`.
+fn escape_query_pair(pair: &str) -> String {
+    let mut escaped = String::with_capacity(pair.len());
+    for piece in pair.split_inclusive("}}") {
+        let variable = match piece.rfind("{{") {
+            Some(start) if piece.ends_with("}}") => start,
+            _ => piece.len(),
+        };
+        for ch in piece[..variable].chars() {
+            if matches!(ch, ' ' | '\\' | '#' | '&') || ch.is_ascii_control() {
+                escaped.push_str(&format!("%{:02X}", u32::from(ch)));
+            } else {
+                escaped.push(ch);
+            }
+        }
+        escaped.push_str(&piece[variable..]);
+    }
+    escaped
 }
 
 fn build_structured_url(url_map: &Map<String, Value>) -> String {

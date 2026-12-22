@@ -361,6 +361,53 @@ fn handles_structured_urls_path_variables_string_requests_and_defaults() {
 }
 
 #[test]
+fn report_label_cuts_query_before_removing_url_user() {
+    let data = json!({"item": [{
+        "name": "https://ana:SEGREDO@api.example/a?email=ana@example.com&token=SEGREDO",
+        "event": [{"listen": "test"}],
+        "request": "https://example.com"
+    }]});
+    let imported = import_postman_value(&data).unwrap();
+    assert_eq!(
+        imported.notes,
+        [note(
+            NoteScope::Request,
+            "https://api.example/a",
+            ImportIssue::Scripts
+        )]
+    );
+}
+
+#[test]
+fn keeps_already_encoded_query_in_the_url() {
+    let data = json!({
+        "variable": [{"key": "meu termo", "value": "café"}],
+        "item": [{"name": "Busca", "request": {"url": {
+            "raw": "https://example.com/u/:id?velho=1#topo",
+            "query": [
+                {"key": "email", "value": "ana%2Btag@example.com"},
+                {"key": "q", "value": "a+b c&d#e"},
+                {"key": "v", "value": "{{ meu termo }}"},
+                {"key": "volta", "value": "/:id"},
+                {"key": "off", "value": "SEGREDO", "disabled": true}
+            ],
+            "variable": [{"key": "id", "value": "7"}]
+        }}}]
+    });
+    let collection = collection_from(&data);
+    let request = &collection.requests[0];
+    assert_eq!(request.params, "");
+    assert_eq!(
+        request.url,
+        "https://example.com/u/7?email=ana%2Btag@example.com&q=a+b%20c%26d%23e&v={{ meu termo }}&volta=/:id#topo"
+    );
+    assert_eq!(
+        prepare(&collection, "Busca").url.as_str(),
+        "https://example.com/u/7?email=ana%2Btag@example.com&q=a+b%20c%26d%23e&v=caf%C3%A9&volta=/:id"
+    );
+}
+
+#[test]
 fn imports_local_environments_and_filters_disabled_values() {
     let scoped = json!({
         "name": "Dev",
