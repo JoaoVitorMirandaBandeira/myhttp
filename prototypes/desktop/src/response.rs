@@ -144,21 +144,12 @@ impl Workbench {
                 )
             })
         } else {
-            let secrets = self.secret_values(cx);
             let payload = match draft.body.kind {
                 BodyKind::Binary => Payload::Binary,
-                BodyKind::GraphQl => Payload::GraphQl(draft.body.payload(
-                    &variables,
-                    &secrets,
-                    &environment_name,
-                    cx,
-                )),
-                _ => Payload::Object(draft.body.payload(
-                    &variables,
-                    &secrets,
-                    &environment_name,
-                    cx,
-                )),
+                BodyKind::GraphQl => {
+                    Payload::GraphQl(draft.body.payload(&variables, &environment_name, cx))
+                }
+                _ => Payload::Object(draft.body.payload(&variables, &environment_name, cx)),
             };
             SendMode::Simulated(simulate(SimulatedRequest {
                 method: draft.method.as_str(),

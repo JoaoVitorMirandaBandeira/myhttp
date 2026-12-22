@@ -353,10 +353,7 @@ impl Draft {
                 window,
                 move |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { .. } => {
-                        this.confirm_custom_method(index, false, window, cx);
-                    }
-                    InputEvent::Blur => {
-                        this.confirm_custom_method(index, true, window, cx);
+                        this.confirm_custom_method(index, window, cx);
                     }
                     InputEvent::Change if this.drafts[index].method_error.is_some() => {
                         this.drafts[index].method_error = None;
@@ -579,6 +576,11 @@ impl Workbench {
         if !self.open_tabs.contains(&key) {
             self.open_tabs.push(key);
         }
+        if self.active != Some(key)
+            && let Some(id) = self.current_request()
+        {
+            self.discard_custom_method(id);
+        }
         self.active = Some(key);
         self.narrow_sidebar = false;
         self.environment_popup = None;
@@ -587,10 +589,11 @@ impl Workbench {
 
     fn close_tab(&mut self, position: usize, cx: &mut Context<Self>) {
         let closed = self.open_tabs.remove(position);
-        if let TabKey::Request(id) = closed
-            && matches!(self.drafts[id].response, ResponseState::Sending(_))
-        {
-            self.drafts[id].response = ResponseState::Cancelled;
+        if let TabKey::Request(id) = closed {
+            self.discard_custom_method(id);
+            if matches!(self.drafts[id].response, ResponseState::Sending(_)) {
+                self.drafts[id].response = ResponseState::Cancelled;
+            }
         }
         if self.active == Some(closed) {
             self.active = self
@@ -1105,10 +1108,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let draft = &mut self.drafts[index];
-        draft.editing_custom_method = false;
-        draft.method_error = None;
-        let select = draft.method_select.clone();
+        self.discard_custom_method(index);
+        let select = self.drafts[index].method_select.clone();
         if restore_focus {
             window.on_next_frame(move |window, cx| {
                 select.update(cx, |state, cx| state.focus(window, cx));
@@ -1117,43 +1118,30 @@ impl Workbench {
         cx.notify();
     }
 
-    fn confirm_custom_method(
-        &mut self,
-        index: usize,
-        from_blur: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn discard_custom_method(&mut self, index: usize) {
+        let draft = &mut self.drafts[index];
+        draft.editing_custom_method = false;
+        draft.method_error = None;
+    }
+
+    fn confirm_custom_method(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.drafts[index].editing_custom_method {
             return;
         }
         let candidate = self.drafts[index].custom_method_input.read(cx).value();
-        if from_blur && candidate.trim().is_empty() {
-            self.drafts[index].editing_custom_method = false;
-            self.drafts[index].method_error = None;
-            cx.notify();
-            return;
-        }
         let draft = &mut self.drafts[index];
-        match try_update_method(&mut draft.method, &mut draft.method_error, &candidate) {
-            Ok(changed) => {
-                if changed {
-                    draft.dirty = true;
-                }
-                draft.editing_custom_method = false;
-                let select = draft.method_select.clone();
-                self.sync_method_select(index, window, cx);
-                if !from_blur {
-                    window.on_next_frame(move |window, cx| {
-                        select.update(cx, |state, cx| state.focus(window, cx));
-                    });
-                }
+        if let Ok(changed) =
+            try_update_method(&mut draft.method, &mut draft.method_error, &candidate)
+        {
+            if changed {
+                draft.dirty = true;
             }
-            Err(_) => {
-                if from_blur {
-                    draft.editing_custom_method = false;
-                }
-            }
+            draft.editing_custom_method = false;
+            let select = draft.method_select.clone();
+            self.sync_method_select(index, window, cx);
+            window.on_next_frame(move |window, cx| {
+                select.update(cx, |state, cx| state.focus(window, cx));
+            });
         }
         cx.notify();
     }
@@ -1176,7 +1164,7 @@ impl Workbench {
         let request_id = self.current_request().expect("aba de requisição");
         let draft = &self.drafts[request_id];
         let method_width = if draft.editing_custom_method {
-            164.
+            190.
         } else {
             let extra_chars = draft.method.as_str().len().saturating_sub(6) as f32;
             (104. + extra_chars * 8.).min(176.)
@@ -1301,6 +1289,22 @@ impl Workbench {
                                                             .aria_label("Verbo HTTP personalizado")
                                                             .w_full(),
                                                     ),
+                                                )
+                                                .child(
+                                                    action("confirm-custom-method")
+                                                        .size(px(22.))
+                                                        .flex_none()
+                                                        .child("✓")
+                                                        .accessibility_label(
+                                                            "Confirmar verbo personalizado",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.confirm_custom_method(
+                                                                    request_id, window, cx,
+                                                                );
+                                                            },
+                                                        )),
                                                 )
                                                 .child(
                                                     action("cancel-custom-method")

@@ -4,6 +4,9 @@ use gpui_kit::SharedString;
 
 use crate::environments::resolve;
 
+/// Único espaço em branco que o JSON aceita; U+00A0 e afins são conteúdo.
+const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+
 /// Erro retornado quando um texto JSON com `{{variáveis}}` não pode ser formatado com segurança.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormatJsonError {
@@ -45,7 +48,7 @@ fn variable_end(input: &str, start: usize) -> Result<usize, FormatJsonError> {
     if name.trim().is_empty() {
         return fail("variável `{{}}` vazia");
     }
-    if name.contains(['{', '}', '\n', '\r']) {
+    if name.contains(['{', '}', '"', '\n', '\r']) {
         return fail("variável `{{...}}` malformada ou não fechada");
     }
 
@@ -138,7 +141,7 @@ pub fn apply_format(input: &str) -> Result<Option<String>, FormatJsonError> {
 /// Preserva ordem das chaves, chaves repetidas, números exatamente como digitados,
 /// escapes em strings e referências `{{variavel}}` dentro ou fora de aspas.
 pub fn format_json(input: &str) -> Result<String, FormatJsonError> {
-    if input.trim().is_empty() {
+    if input.trim_matches(JSON_WHITESPACE).is_empty() {
         return Ok(String::new());
     }
     validate_mask(input, mask_template(input)?)?;
@@ -175,7 +178,7 @@ fn reindent(input: &str) -> String {
             '{' | '[' => {
                 out.push(c);
                 let close = if c == '{' { '}' } else { ']' };
-                let after = input[i..].trim_start();
+                let after = input[i..].trim_start_matches(JSON_WHITESPACE);
                 if after.starts_with(close) {
                     out.push(close);
                     i = input.len() - after.len() + 1;
@@ -207,15 +210,14 @@ fn reindent(input: &str) -> String {
 ///
 /// - Aponta variáveis ausentes pelo nome antes da análise sintática.
 /// - Informa linha e coluna deixando explícito que se referem ao texto resolvido.
-/// - Nunca inclui valores de variáveis secretas na mensagem.
+/// - Nunca inclui valores de variáveis na mensagem.
 pub fn diagnose_json(
     label: &str,
     template: &str,
     variables: &HashMap<SharedString, SharedString>,
-    secret_values: &[SharedString],
     environment_name: &str,
 ) -> Option<String> {
-    if template.trim().is_empty() {
+    if template.trim_matches(JSON_WHITESPACE).is_empty() {
         return None;
     }
 
@@ -232,17 +234,16 @@ pub fn diagnose_json(
                 resolution.missing.join(", ")
             )
         };
-        return Some(redact_secrets(message, secret_values));
+        return Some(message);
     }
 
     let err = serde_json::from_str::<serde_json::Value>(&resolution.text).err()?;
     let reason = describe_serde_error(&err);
-    let message = format!(
+    Some(format!(
         "{label} inválido: {reason} (linha {}, coluna {} no texto resolvido).",
         err.line(),
         err.column()
-    );
-    Some(redact_secrets(message, secret_values))
+    ))
 }
 
 fn describe_serde_error(err: &serde_json::Error) -> &'static str {
@@ -279,16 +280,6 @@ fn describe_serde_error(err: &serde_json::Error) -> &'static str {
     } else {
         "erro de sintaxe JSON"
     }
-}
-
-fn redact_secrets(mut message: String, secret_values: &[SharedString]) -> String {
-    for secret in secret_values {
-        let value = secret.as_ref();
-        if !value.is_empty() && message.contains(value) {
-            message = message.replace(value, "••••");
-        }
-    }
-    message
 }
 
 #[cfg(test)]
@@ -519,7 +510,6 @@ mod tests {
             "JSON",
             r#"{"id": {{id}}, "nome": "{{nome_cliente}}"}"#,
             &vars,
-            &[],
             "Local",
         )
         .unwrap();
@@ -538,7 +528,6 @@ mod tests {
             "JSON das variáveis",
             r#"{"limite": {{limite_maximo}}, "extra": "{{token_extra}}"}"#,
             &vars,
-            &[],
             "Produção",
         )
         .unwrap();
@@ -557,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnoses_resolved_json_line_and_column_and_redacts_secrets() {
+    fn diagnoses_resolved_json_line_and_column_without_leaking_secrets() {
         let mut vars = HashMap::new();
         let secret = SharedString::from("segredo-super-confidencial-987");
         vars.insert("cabecalho".into(), "\"ok\": true,\n  \"quebra\": 1".into());
@@ -565,14 +554,7 @@ mod tests {
         vars.insert("token".into(), secret.clone());
 
         let template = "{\n  {{cabecalho}},\n  \"credencial\": {{token}}\n}";
-        let diagnostic = diagnose_json(
-            "JSON",
-            template,
-            &vars,
-            std::slice::from_ref(&secret),
-            "Local",
-        )
-        .unwrap();
+        let diagnostic = diagnose_json("JSON", template, &vars, "Local").unwrap();
 
         assert!(diagnostic.contains("linha 4"), "{diagnostic}");
         assert!(diagnostic.contains("coluna 17"), "{diagnostic}");
@@ -581,6 +563,32 @@ mod tests {
             !diagnostic.contains("segredo-super-confidencial-987"),
             "vazou valor secreto: {diagnostic}"
         );
+
+        // Um segredo igual a um trecho da posição não pode mutilar a mensagem
+        vars.insert("token".into(), "2".into());
+        assert_eq!(
+            diagnose_json("JSON", "{\n  \"a\": {{token}} x\n}", &vars, "Local").unwrap(),
+            "JSON inválido: esperado `,` ou `}` no objeto (linha 2, coluna 10 no texto resolvido)."
+        );
+    }
+
+    #[test]
+    fn treats_non_json_whitespace_as_content() {
+        for sample in ["\u{a0}", " \u{a0}\n", "[\u{a0}]", "{\u{a0}}"] {
+            format_json(sample).expect_err(sample);
+            apply_format(sample).expect_err(sample);
+            assert!(
+                diagnose_json("JSON", sample, &HashMap::new(), "Local").is_some(),
+                "{sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_braces_are_not_variables() {
+        let vars = HashMap::new();
+        assert!(diagnose_json("JSON", r#"["{{", "}}"]"#, &vars, "Local").is_none());
+        format_json(r#"{"a": {{x"y}}}"#).expect_err("aspas no nome da variável");
     }
 
     #[test]
@@ -589,14 +597,13 @@ mod tests {
         vars.insert("id".into(), "42".into());
         vars.insert("nome".into(), "Ana".into());
 
-        assert!(diagnose_json("JSON", "", &vars, &[], "Local").is_none());
-        assert!(diagnose_json("JSON", "   \n ", &vars, &[], "Local").is_none());
+        assert!(diagnose_json("JSON", "", &vars, "Local").is_none());
+        assert!(diagnose_json("JSON", "   \n ", &vars, "Local").is_none());
         assert!(
             diagnose_json(
                 "JSON",
                 r#"{"id": {{id}}, "nome": "{{nome}}"}"#,
                 &vars,
-                &[],
                 "Local"
             )
             .is_none()

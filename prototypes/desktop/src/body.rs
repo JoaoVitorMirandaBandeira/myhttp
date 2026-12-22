@@ -229,13 +229,12 @@ impl BodyDraft {
     pub fn payload(
         &self,
         variables: &HashMap<SharedString, SharedString>,
-        secrets: &[SharedString],
         environment_name: &str,
         cx: &App,
     ) -> Result<Value, String> {
         let parse_resolved = |state: &Entity<EditorState>, label: &str| -> Result<Value, String> {
             let raw = state.read(cx).value();
-            if let Some(error) = diagnose_json(label, &raw, variables, secrets, environment_name) {
+            if let Some(error) = diagnose_json(label, &raw, variables, environment_name) {
                 return Err(error);
             }
             let resolved = resolve(&raw, variables).text;
@@ -330,7 +329,6 @@ impl Workbench {
         let draft = &self.drafts[request];
         let body = &draft.body;
         let variables = self.variables(cx);
-        let secrets = self.secret_values(cx);
         let environment_name = self.environment_name(cx);
         let content_type = body.automatic_content_type();
         let controls = div()
@@ -396,7 +394,6 @@ impl Workbench {
                 label,
                 &editor.read(cx).value(),
                 &variables,
-                &secrets,
                 &environment_name,
             )
         };
