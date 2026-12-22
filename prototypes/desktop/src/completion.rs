@@ -64,7 +64,7 @@ pub struct VariableFragment {
 }
 
 fn editor_variable_name(name: &str) -> bool {
-    is_variable_name(name) && !name.contains([',', '[', ']', ':'])
+    is_variable_name(name) && !name.contains([',', '[', ']'])
 }
 
 /// O `}}` só pode ser reaproveitado se as chaves de objetos/arrays antes da referência
@@ -1111,6 +1111,17 @@ mod tests {
             let edit = apply_variable_in_editor(text, cursor, "nome").unwrap();
             assert_eq!(edit.text, expected, "{text}");
         }
+    }
+
+    #[test]
+    fn editor_variable_outside_string_with_colon_reuses_its_close_braces() {
+        let text = r#"{"a": {{api:url}}}"#;
+        let cursor = text.find("api:url").unwrap() + 2;
+        let fragment = variable_fragment_in_editor(text, cursor).unwrap();
+        assert_eq!(fragment.query, "ap");
+        let edit = apply_variable_in_editor(text, cursor, "nome").unwrap();
+        assert_eq!(edit.text, r#"{"a": {{nome}}}"#);
+        assert_eq!(edit.cursor, r#"{"a": {{nome}}"#.len());
     }
 
     #[test]

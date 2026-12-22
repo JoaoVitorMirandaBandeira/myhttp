@@ -1,9 +1,7 @@
 use std::{collections::HashMap, fmt};
 
 use gpui_kit::SharedString;
-use myhttp_core::json_fake_examples;
-
-use crate::environments::resolve;
+use myhttp_core::resolve_json_preview;
 
 /// Único espaço em branco que o JSON aceita; U+00A0 e afins são conteúdo.
 const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
@@ -246,28 +244,30 @@ pub fn diagnose_json(
     }
 
     // Dado falso sem variável do usuário entra como o envio o geraria, com a regra de aspas do núcleo.
-    let filled = json_fake_examples(template, |name| {
+    let (resolved, missing) = match resolve_json_preview(template, |name| {
         variables
-            .get(&SharedString::new(name))
-            .map(|value| value.as_str())
-    });
-    let resolution = resolve(&filled, variables);
-    if !resolution.missing.is_empty() {
-        let message = if resolution.missing.len() == 1 {
+            .get_key_value(&SharedString::new(name))
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+    }) {
+        Ok(resolution) => resolution,
+        Err(error) => return Some(format!("{label}: {error}")),
+    };
+    if !missing.is_empty() {
+        let message = if missing.len() == 1 {
             format!(
                 "{label}: variável não definida em \"{environment_name}\": {}",
-                resolution.missing[0]
+                missing[0]
             )
         } else {
             format!(
                 "{label}: variáveis não definidas em \"{environment_name}\": {}",
-                resolution.missing.join(", ")
+                missing.join(", ")
             )
         };
         return Some(message);
     }
 
-    let err = serde_json::from_str::<serde_json::Value>(&resolution.text).err()?;
+    let err = serde_json::from_str::<serde_json::Value>(&resolved).err()?;
     let reason = describe_serde_error(&err);
     Some(format!(
         "{label} inválido: {reason} (linha {}, coluna {} no texto resolvido).",
@@ -700,6 +700,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn variable_pointing_to_fake_data_is_resolved_with_the_send_rule() {
+        let vars = HashMap::from([("x".into(), "{{faker.nome}}".into())]);
+        assert!(diagnose_json("JSON", r#"{"n": {{x}}}"#, &vars, "Local").is_none());
+        let vars = HashMap::from([("y".into(), "{{faker.inteiro}}".into())]);
+        assert!(diagnose_json("JSON", r#"{"n": {{y}}, "s": "{{y}}"}"#, &vars, "Local").is_none());
+    }
+
+    #[test]
+    fn user_variable_shadowing_fake_data_with_missing_reference_is_not_approved() {
+        let vars = HashMap::from([("faker.nome".into(), "{{nao_existe}}".into())]);
+        let diagnostic =
+            diagnose_json("JSON", r#"{"nome": {{faker.nome}}}"#, &vars, "Local").unwrap();
+        assert!(diagnostic.contains("variável não definida"), "{diagnostic}");
+        assert!(diagnostic.contains("{{nao_existe}}"), "{diagnostic}");
+        assert!(!diagnostic.contains("JSON inválido"), "{diagnostic}");
     }
 
     #[test]

@@ -307,3 +307,21 @@ fn json_examples_follow_the_quotes_of_the_text_around_them() {
     });
     assert_eq!(user, r#"{"n": {{x}}, "m": 42}"#);
 }
+
+#[test]
+fn json_preview_resolves_user_variables_recursively_with_the_send_rule() {
+    let lookup = |name: &str| match name {
+        "x" => Some(("x", "{{faker.nome}}")),
+        "y" => Some(("y", "{{faker.inteiro}}")),
+        _ => None,
+    };
+    let (text, missing) =
+        myhttp_core::resolve_json_preview(r#"{"n": {{x}}, "s": "{{y}}"}"#, lookup).unwrap();
+    assert_eq!(text, r#"{"n": "Maria Silva", "s": "42"}"#);
+    assert!(missing.is_empty());
+
+    let lookup = |name: &str| (name == "faker.nome").then_some(("faker.nome", "{{nao_existe}}"));
+    let (_, missing) =
+        myhttp_core::resolve_json_preview(r#"{"n": {{faker.nome}}}"#, lookup).unwrap();
+    assert_eq!(missing, vec!["{{nao_existe}}".to_owned()]);
+}
