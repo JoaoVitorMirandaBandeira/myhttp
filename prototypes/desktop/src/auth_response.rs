@@ -19,6 +19,13 @@ pub struct AuthContext {
     pub challenges: Vec<String>,
 }
 
+/// O nome canônico do esquema de autorização, se for um dos conhecidos.
+pub fn known_scheme(text: &str) -> Option<&'static str> {
+    ["Basic", "Bearer", "Digest", "Negotiate", "NTLM"]
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(text))
+}
+
 /// Descreve a regra efetiva e reconhece Authorization preenchido manualmente.
 pub fn describe_auth(request: &PreparedRequest, rule: &EffectiveAuth) -> String {
     if matches!(rule.kind, AuthType::None | AuthType::Inherit)
@@ -29,9 +36,7 @@ pub fn describe_auth(request: &PreparedRequest, rule: &EffectiveAuth) -> String 
     {
         let scheme = value.to_str().ok().and_then(|value| {
             let (scheme, _) = value.split_once(char::is_whitespace)?;
-            ["Basic", "Bearer", "Digest", "Negotiate", "NTLM"]
-                .into_iter()
-                .find(|known| known.eq_ignore_ascii_case(scheme))
+            known_scheme(scheme)
         });
         return format!(
             "{} informado na requisição",
@@ -103,10 +108,16 @@ fn server_message(exchange: &Exchange, safe: impl FnOnce(&str) -> String) -> Opt
     let body = exchange.original.trim();
     let json = serde_json::from_str::<Value>(body);
     let message = match &json {
-        Ok(value) => ["message", "error", "error_description", "detail"]
-            .into_iter()
-            .filter_map(|key| value.get(key)?.as_str())
-            .find(|value| !value.trim().is_empty())?,
+        Ok(value) => [
+            "/message",
+            "/error_description",
+            "/error",
+            "/error/message",
+            "/detail",
+        ]
+        .into_iter()
+        .filter_map(|path| value.pointer(path)?.as_str())
+        .find(|value| !value.trim().is_empty())?,
         Err(_) if !exchange.is_json && !body.starts_with(['{', '[', '<']) => body,
         Err(_) => return None,
     };
@@ -228,6 +239,8 @@ mod tests {
             "   Solicitação recusada\n  pelo servidor ",
             r#"{"error":"Solicitação recusada pelo servidor"}"#,
             r#"{"error_description":"Solicitação recusada pelo servidor"}"#,
+            r#"{"error":"invalid_token","error_description":"Solicitação recusada pelo servidor"}"#,
+            r#"{"error":{"message":"Solicitação recusada pelo servidor"}}"#,
             r#"{"message":42,"detail":"Solicitação recusada pelo servidor"}"#,
         ] {
             let response = exchange(403, body.as_bytes(), &[]);

@@ -21,7 +21,7 @@ use super::{
     Edit, EnvForm, NodeRef, ScopeForm, Store, apply_scope, collect_variables, drafts, new_request,
     query_pairs, scope_target, scopes::Variables,
 };
-use crate::demo::SendError;
+use crate::{auth_response::known_scheme, demo::SendError};
 
 const PREVIEW_ID: &str = "previa";
 pub const MASK: &str = "••••";
@@ -337,9 +337,12 @@ impl Scopes {
             let value = String::from_utf8_lossy(value.as_bytes());
             if !api_key && (*name == AUTHORIZATION || *name == PROXY_AUTHORIZATION) {
                 let value = value.trim();
-                let parameter = value
-                    .split_once(char::is_whitespace)
-                    .map_or(value, |(_, parameter)| parameter);
+                let parameter = match value.split_once(char::is_whitespace) {
+                    Some((_, parameter)) => parameter,
+                    // Só o esquema, com o token vazio: não há credencial.
+                    None if known_scheme(value).is_some() => continue,
+                    None => value,
+                };
                 credentials.push(parameter.trim().to_owned());
             } else if !api_key && *name == COOKIE {
                 credentials.extend(value.split(';').filter_map(|pair| {

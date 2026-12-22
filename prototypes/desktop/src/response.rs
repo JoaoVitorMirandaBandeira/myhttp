@@ -6,10 +6,11 @@ use myhttp_transport::CancelHandle;
 use regex::Regex;
 
 use crate::{
-    HttpMethod, Icon, IconName, Workbench, action,
+    HttpMethod, Icon, IconName, RequestTab, TabKey, Workbench, action,
     auth_response::{AuthContext, contextualize, describe_auth},
     body::size_label,
     demo::{Exchange, SendError, simulate_prepared},
+    environments::EnvironmentPopup,
     live_http,
     store::PreparedSend,
     tab_button,
@@ -31,7 +32,8 @@ pub enum ResponseView {
 pub enum ResponseState {
     Idle,
     Sending(PendingSend),
-    Complete(Exchange, Option<Box<AuthContext>>),
+    /// Em 401 e 403, o contexto e o ambiente usado no envio.
+    Complete(Exchange, Option<(Box<AuthContext>, Option<usize>)>),
     Error(SendError),
     Cancelled,
 }
@@ -86,6 +88,7 @@ impl Workbench {
                 error
             });
         let live_http = self.live_http;
+        let environment_id = self.active_environment;
         let mut history = HistoryEntry {
             request: id,
             method: draft.method.clone(),
@@ -137,7 +140,10 @@ impl Workbench {
                 draft.response_tab = ResponseTab::Body;
                 draft.response_view = ResponseView::Pretty;
                 draft.response = match outcome {
-                    Ok((exchange, context)) => ResponseState::Complete(exchange, context),
+                    Ok((exchange, context)) => ResponseState::Complete(
+                        exchange,
+                        context.map(|context| (context, environment_id)),
+                    ),
                     Err(error) => ResponseState::Error(error),
                 };
                 cx.notify();
@@ -317,8 +323,8 @@ impl Workbench {
                         .child(size_label(exchange.body_len() as u64)),
                 );
             panel = panel.child(heading);
-            if let Some(auth) = auth {
-                panel = panel.child(auth_banner(auth));
+            if let Some((auth, environment)) = auth {
+                panel = panel.child(auth_banner(auth, *environment, cx));
             }
             return panel.child(match draft.response_tab {
                 ResponseTab::Body => self
@@ -574,7 +580,21 @@ impl Workbench {
     }
 }
 
-fn auth_banner(auth: &AuthContext) -> Stateful<Div> {
+fn auth_banner(
+    auth: &AuthContext,
+    environment: Option<usize>,
+    cx: &Context<Workbench>,
+) -> Stateful<Div> {
+    let btn = |id, label| {
+        action(id)
+            .h(px(28.))
+            .px_3()
+            .flex_none()
+            .border_1()
+            .border_color(rgb(DANGER_BANNER_BORDER))
+            .text_color(rgb(DANGER_BANNER_TEXT))
+            .child(label)
+    };
     div()
         .id("response-auth-context")
         .flex()
@@ -597,9 +617,36 @@ fn auth_banner(auth: &AuthContext) -> Stateful<Div> {
             panel.child(div().child(format!("Mensagem do servidor: {message}")))
         })
         .child(div().child(format!(
-            "Autenticação enviada: {} · Ambiente: {}",
+            "Regra de autenticação: {} · Ambiente: {}",
             auth.authorization, auth.environment
         )))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .flex_none()
+                .child(
+                    btn("open-sent-environment", "Abrir ambiente").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(id) = environment {
+                                this.open_tab(TabKey::Environment(id), cx);
+                            } else {
+                                this.environment_popup = Some(EnvironmentPopup::Menu);
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    btn("show-sent-auth", "Ver autorização").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.draft_mut().request_tab = RequestTab::Auth;
+                            cx.notify();
+                        },
+                    )),
+                ),
+        )
         .children(
             auth.challenges
                 .iter()

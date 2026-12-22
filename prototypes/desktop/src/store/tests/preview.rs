@@ -604,6 +604,31 @@ fn prepares_get_and_preserves_headers_and_query() {
 }
 
 #[test]
+fn a_scheme_without_a_token_is_not_collected_as_a_credential() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(Variable {
+            name: "token".into(),
+            value: String::new(),
+            enabled: true,
+            secret: false,
+        });
+    let mut edit = tab(&store, 0);
+    edit.form.auth = AuthType::None;
+    let mut collected = |value: &str| {
+        edit.form.headers = vec![Row::new("Authorization", value)];
+        store.prepare(&edit, &screen).ok().unwrap().credentials
+    };
+    assert!(collected("Bearer {{token}}").is_empty());
+    assert_eq!(collected("abc123"), ["abc123"]);
+}
+
+#[test]
 fn refuses_urls_with_credentials_and_invalid_headers() {
     let (_dir, store) = scoped();
     let mut edit = tab(&store, 0);
