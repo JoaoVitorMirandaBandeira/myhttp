@@ -422,6 +422,7 @@ impl Workbench {
         let env = &self.environments[id];
         let active = self.active_environment == Some(id);
         let dirty = self.environment_dirty(id, cx);
+        let save_label = crate::save_label(dirty);
         div().id("environment-editor").flex_1().min_h_0().overflow_y_scroll().px_6().py_5()
             .child(div().flex().flex_col().gap_4()
                 .child(div().flex().items_center().gap_3()
@@ -437,11 +438,11 @@ impl Workbench {
                             cx.notify();
                         }))))
                     .child(div().flex_1())
-                    .child(action("save-environment").accessibility_label(if dirty { "Salvar" } else { "Salvo" })
+                    .child(action("save-environment").accessibility_label(save_label)
                         .h(px(30.)).px(px(14.)).gap(px(6.)).flex_none().border_1().border_color(rgb(BORDER_STRONG))
                         .text_color(rgb(if dirty { TEXT } else { TEXT_MUTED }))
                         .child(Icon::new(IconName::Save).size(px(14.)))
-                        .child(if dirty { "Salvar" } else { "Salvo" })
+                        .child(save_label)
                         .on_click(cx.listener(move |this, _, _, cx| this.save_environment(id, cx)))))
                 .child(div().max_w(px(720.)).line_height(px(20.)).text_color(rgb(TEXT_MUTED))
                     .child("Use {{variável}} em qualquer campo da requisição. Variáveis desativadas são ignoradas; valores secretos aparecem mascarados e não vão para o histórico."))
