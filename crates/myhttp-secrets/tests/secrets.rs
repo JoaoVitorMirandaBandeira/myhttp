@@ -733,6 +733,72 @@ fn migration_skips_values_built_from_variables_or_embedding_references() {
 }
 
 #[test]
+fn export_preserves_auth_values_made_only_of_variables() {
+    let doc = json!({
+        "version": 2,
+        "collections": [{
+            "id": "c",
+            "auth_type": "Bearer",
+            "auth_value": "{{token}}",
+            "folders": [
+                {"path": "A", "auth_value": "{{token}}"},
+                {"path": "B", "auth_value": "Bearer {{remoto}}"},
+                {"path": "C", "auth_value": "basic {{ publico }}"},
+                {"path": "D", "auth_value": "{{ a }} {{ b }}"},
+                {"path": "E", "auth_value": "Bearer sintetico-literal"},
+                {"path": "F", "auth_value": "sintetico-{{token}}"},
+                {"path": "G", "auth_value": "{{token}}-sintetico"},
+                {"path": "H", "auth_value": "Bearer sintetico-{{token}}"},
+                {"path": "I", "auth_value": "{{token}}:{{remoto}}"}
+            ],
+            "requests": [
+                {"id": "r1", "auth_value": "{{token}}"},
+                {"id": "r2", "auth_value": "sintetico-literal"},
+                {"id": "r3", "auth_value": "myhttp-secret://env/CI_TOKEN"}
+            ]
+        }],
+        "drafts": [{"id": "d", "request": {"auth_value": "Basic {{publico}}"}}],
+        "environments": [{
+            "id": "e",
+            "variables": {
+                "token": "sintetico-token",
+                "publico": "valor-publico",
+                "remoto": "myhttp-secret://env/CI_TOKEN"
+            }
+        }]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let collection = &export.document["collections"][0];
+    assert_eq!(collection["auth_value"], "{{token}}");
+    let folders = collection["folders"].as_array().unwrap();
+    assert_eq!(folders[0]["auth_value"], "{{token}}");
+    assert_eq!(folders[1]["auth_value"], "Bearer {{remoto}}");
+    assert_eq!(folders[2]["auth_value"], "basic {{ publico }}");
+    assert_eq!(folders[3]["auth_value"], "{{ a }} {{ b }}");
+    for folder in &folders[4..] {
+        assert_eq!(folder["auth_value"], "");
+    }
+    let requests = collection["requests"].as_array().unwrap();
+    assert_eq!(requests[0]["auth_value"], "{{token}}");
+    assert_eq!(requests[1]["auth_value"], "");
+    assert_eq!(requests[2]["auth_value"], "myhttp-secret://env/CI_TOKEN");
+    assert_eq!(
+        export.document["drafts"][0]["request"]["auth_value"],
+        "Basic {{publico}}"
+    );
+    let variables = &export.document["environments"][0]["variables"];
+    assert_eq!(variables["token"], "");
+    assert_eq!(variables["publico"], "valor-publico");
+    assert_eq!(variables["remoto"], "myhttp-secret://env/CI_TOKEN");
+
+    let exported = serde_json::to_string(&export.document).unwrap();
+    assert!(!exported.contains("sintetico-"));
+    assert_eq!(export.stripped_count, 7);
+    assert_eq!(export.preserved_references, 2);
+}
+
+#[test]
 fn export_applies_inherited_query_api_key_rules() {
     let request = json!({
         "id": "r",

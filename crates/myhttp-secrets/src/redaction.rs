@@ -341,7 +341,8 @@ fn sanitize_document(
                         }
                     }
                     "headers" => sanitize_headers(value, &names.headers, &location, export),
-                    "auth_value" | "token" | "password" | "api_key" => {
+                    "auth_value" => sanitize_auth_value(value, &location, export),
+                    "token" | "password" | "api_key" => {
                         sanitize_value(value, true, &location, export);
                     }
                     _ => sanitize_document(
@@ -564,6 +565,26 @@ fn percent_decode(text: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Preserva `auth_value` formado só por `{{variáveis}}`, com ou sem o esquema Bearer/Basic.
+/// Valores literais ou mistos continuam sendo esvaziados.
+fn sanitize_auth_value(value: &mut Value, location: &str, export: &mut SanitizedExport) {
+    if value.as_str().is_some_and(is_auth_variable_reference) {
+        return;
+    }
+    sanitize_value(value, true, location, export);
+}
+
+fn is_auth_variable_reference(value: &str) -> bool {
+    let value = value.trim();
+    if is_only_variables(value) {
+        return true;
+    }
+    value.split_once(' ').is_some_and(|(scheme, rest)| {
+        (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+            && is_only_variables(rest)
+    })
 }
 
 /// Indica um valor vazio ou formado só por `{{variaveis}}`, sem texto literal.

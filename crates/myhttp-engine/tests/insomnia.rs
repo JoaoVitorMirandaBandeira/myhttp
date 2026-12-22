@@ -94,6 +94,74 @@ fn export_command_strips_credentials_and_can_be_imported_again() {
 }
 
 #[test]
+fn export_command_preserves_auth_value_made_only_of_variables() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace_path = directory.path().join("workspace.json");
+    let doc = json!({
+        "version": 2,
+        "collections": [{
+            "id": "c",
+            "name": "API",
+            "variables": {},
+            "auth_type": "Bearer",
+            "auth_value": "{{token}}",
+            "requests": [
+                {
+                    "id": "r1", "name": "Herdada", "method": "GET",
+                    "url": "https://example.invalid", "headers": "", "params": "",
+                    "body_type": "Nenhum", "body": "",
+                    "auth_type": "Herdar", "auth_name": "", "auth_value": "", "folder": ""
+                },
+                {
+                    "id": "r2", "name": "Literal", "method": "GET",
+                    "url": "https://example.invalid", "headers": "", "params": "",
+                    "body_type": "Nenhum", "body": "",
+                    "auth_type": "Bearer", "auth_name": "",
+                    "auth_value": "SEGREDO-literal", "folder": ""
+                }
+            ]
+        }],
+        "environments": [{
+            "id": "e",
+            "name": "Local",
+            "variables": {"token": "SEGREDO-var"}
+        }]
+    });
+    fs::write(&workspace_path, doc.to_string()).unwrap();
+
+    let output = engine(&workspace_path, &["export-insomnia".as_ref()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stdout.contains("SEGREDO"), "{stdout}");
+    assert!(!stderr.contains("SEGREDO"), "{stderr}");
+    assert!(
+        stderr.contains("Perda: valores sensíveis removidos: 2."),
+        "{stderr}"
+    );
+    let exported: Value = serde_json::from_str(&stdout).unwrap();
+    let resources = exported["resources"].as_array().unwrap();
+    let find = |name: &str| {
+        resources
+            .iter()
+            .find(|resource| resource["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(
+        find("Herdada")["authentication"],
+        json!({"type": "bearer", "token": "{{ _.token }}"})
+    );
+    assert_eq!(
+        find("Literal")["authentication"],
+        json!({"type": "bearer", "token": ""})
+    );
+}
+
+#[test]
 fn single_environment_is_activated_only_with_a_single_collection() {
     let directory = tempfile::tempdir().unwrap();
     let mut resources = vec![
