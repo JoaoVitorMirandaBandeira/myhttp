@@ -329,3 +329,243 @@ fn check_resolves_inherited_auth_and_reports_missing_variables_without_values() 
     assert!(stderr.contains("autenticação") && stderr.contains("ausente"));
     assert!(!stderr.contains("sintetico-privado"));
 }
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+    use std::io::Read;
+
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).unwrap();
+        assert!(read > 0, "requisição HTTP incompleta");
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let content_length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    while buffer.len() < header_end + content_length {
+        let read = stream.read(&mut chunk).unwrap();
+        assert!(read > 0, "corpo HTTP truncado");
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    let body = buffer[header_end..header_end + content_length].to_vec();
+    (head, body)
+}
+
+#[test]
+fn send_command_streams_multipart_and_single_file_uploads_to_local_server() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = std::thread::spawn(move || {
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (head, body) = read_http_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            received.push((head, body));
+        }
+        received
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let empty_file = directory.path().join("vazio.txt");
+    let data_file = directory.path().join("dados.bin");
+    std::fs::write(&empty_file, b"").unwrap();
+    std::fs::write(&data_file, b"conteudo-binario-de-teste").unwrap();
+
+    let workspace = directory.path().join("workspace.json");
+    let secret = "segredo-multipart-123";
+    let workspace_json = serde_json::json!({
+        "version": 2,
+        "active_environment": "local",
+        "environments": [
+            {
+                "id": "local",
+                "name": "Local",
+                "variables": {
+                    "base": format!("http://{addr}"),
+                    "dir": directory.path().to_string_lossy(),
+                    "campo": "anexo",
+                    "mime": "text/plain; charset=utf-8",
+                    "token": "myhttp-secret://env/MYHTTP_UPLOAD_SECRET"
+                }
+            }
+        ],
+        "collections": [
+            {
+                "id": "col-1",
+                "name": "Uploads",
+                "variables": {},
+                "requests": [
+                    {
+                        "id": "mp",
+                        "name": "Multipart",
+                        "method": "POST",
+                        "url": "{{base}}/multipart",
+                        "headers": "",
+                        "params": "",
+                        "body_type": "Nenhum",
+                        "body": "",
+                        "upload": {
+                            "type": "multipart",
+                            "fields": [
+                                {"type": "text", "name": "tag", "value": "um"},
+                                {"type": "text", "name": "tag", "value": "{{token}}"},
+                                {
+                                    "type": "file",
+                                    "name": "{{campo}}",
+                                    "path": "{{dir}}/vazio.txt",
+                                    "file_name": "vazio-{{campo}}.txt",
+                                    "content_type": "{{mime}}"
+                                },
+                                {
+                                    "type": "file",
+                                    "name": "{{campo}}",
+                                    "path": data_file.to_string_lossy()
+                                }
+                            ]
+                        },
+                        "auth_type": "Nenhuma",
+                        "auth_name": "",
+                        "auth_value": "",
+                        "folder": ""
+                    },
+                    {
+                        "id": "single",
+                        "name": "Arquivo",
+                        "method": "PUT",
+                        "url": "{{base}}/arquivo",
+                        "headers": "Content-Type: application/octet-stream",
+                        "params": "",
+                        "body_type": "Nenhum",
+                        "body": "",
+                        "upload": {"type": "file", "path": "{{dir}}/dados.bin"},
+                        "auth_type": "Nenhuma",
+                        "auth_name": "",
+                        "auth_value": "",
+                        "folder": ""
+                    },
+                    {
+                        "id": "empty-single",
+                        "name": "Arquivo vazio",
+                        "method": "PUT",
+                        "url": "{{base}}/vazio",
+                        "headers": "Content-Type: text/plain",
+                        "params": "",
+                        "body_type": "Nenhum",
+                        "body": "",
+                        "upload": {"type": "file", "path": empty_file.to_string_lossy()},
+                        "auth_type": "Nenhuma",
+                        "auth_name": "",
+                        "auth_value": "",
+                        "folder": ""
+                    }
+                ]
+            }
+        ]
+    });
+    std::fs::write(
+        &workspace,
+        serde_json::to_vec_pretty(&workspace_json).unwrap(),
+    )
+    .unwrap();
+
+    let check = Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["check", "mp"])
+        .env("MYHTTP_UPLOAD_SECRET", secret)
+        .output()
+        .unwrap();
+    assert!(check.status.success());
+    let check_stdout = String::from_utf8(check.stdout).unwrap();
+    assert!(check_stdout.contains("4 campo(s) multipart"));
+    assert!(!check_stdout.contains(secret));
+    assert!(!check_stdout.contains("dados.bin"));
+
+    for id in ["mp", "single", "empty-single"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(["send", id, "--json"])
+            .env("MYHTTP_UPLOAD_SECRET", secret)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains(secret));
+        let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(parsed["status"], 200);
+    }
+
+    let received = server.join().unwrap();
+
+    // 1. Multipart com campos repetidos, nome/MIME resolvidos, arquivo vazio e arquivo binário.
+    let (mp_head, mp_body) = &received[0];
+    let boundary = mp_head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-type") {
+                value.trim().strip_prefix("multipart/form-data; boundary=")
+            } else {
+                None
+            }
+        })
+        .expect("cabeçalho Content-Type multipart");
+    let expected_mp = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\num\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\n{secret}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"anexo\"; filename=\"vazio-anexo.txt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"anexo\"; filename=\"dados.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nconteudo-binario-de-teste\r\n\
+         --{boundary}--\r\n"
+    );
+    assert_eq!(mp_body, expected_mp.as_bytes());
+
+    // 2. Arquivo único não vazio.
+    assert!(received[1].0.starts_with("PUT /arquivo HTTP/1.1\r\n"));
+    assert!(
+        received[1]
+            .0
+            .to_ascii_lowercase()
+            .contains("content-type: application/octet-stream\r\n")
+    );
+    assert_eq!(received[1].1, b"conteudo-binario-de-teste");
+
+    // 3. Arquivo único vazio.
+    assert!(received[2].0.starts_with("PUT /vazio HTTP/1.1\r\n"));
+    assert!(received[2].1.is_empty());
+
+    // Exportação para Insomnia avisa a perda e não lê o disco.
+    let export = Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["export-insomnia"])
+        .output()
+        .unwrap();
+    assert!(export.status.success());
+    let export_stdout = String::from_utf8(export.stdout).unwrap();
+    let export_stderr = String::from_utf8(export.stderr).unwrap();
+    assert!(export_stderr.contains("upload"));
+    assert!(!export_stdout.contains("conteudo-binario-de-teste"));
+}

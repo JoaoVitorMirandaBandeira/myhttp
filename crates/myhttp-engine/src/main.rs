@@ -8,16 +8,16 @@ use std::time::Duration;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use myhttp_core::{
     ImportNote, ImportedItem, MAX_OPENAPI_BYTES, Migration, OpenApiError, OperationStatus,
-    PrepareError, PreparedRequest, SaveError, Workspace, export_insomnia, import_insomnia,
-    import_openapi, import_postman, migrate_workspace,
+    PrepareError, PreparedField, PreparedRequest, PreparedUpload, SaveError, Workspace,
+    export_insomnia, import_insomnia, import_openapi, import_postman, migrate_workspace,
 };
 use myhttp_secrets::{
     LinuxKeyringStore, Redactor, SECRET_REF_PREFIX, SanitizedExport, SecretRef, SecretResolver,
     SecretStore, VaultStatus, plan_workspace_migration, sanitize_workspace_for_export,
 };
 use myhttp_transport::{
-    CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, RedirectPolicy, TransportClient,
-    TransportError, TransportOptions,
+    CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, MultipartField, RedirectPolicy,
+    TransportClient, TransportError, TransportOptions, UploadBody,
 };
 use serde::Serialize;
 
@@ -178,11 +178,11 @@ fn format_transport_error(error: &TransportError) -> String {
 fn prepare_with_secrets(
     workspace: &Workspace,
     id: &str,
-) -> Result<(PreparedRequest, Redactor), String> {
+) -> Result<(PreparedRequest, Option<PreparedUpload>, Redactor), String> {
     let mut resolver = None;
     let mut secrets = BTreeMap::new();
-    let mut request = workspace
-        .prepare_with_secrets(id, |value| {
+    let (mut request, upload) = workspace
+        .prepare_upload_with_secrets(id, |value| {
             let (scheme, reference) = match value.split_once(' ') {
                 Some((scheme, rest))
                     if (scheme.eq_ignore_ascii_case("bearer")
@@ -242,21 +242,50 @@ fn prepare_with_secrets(
             value.set_sensitive(true);
         }
     }
-    Ok((request, redactor))
+    Ok((request, upload, redactor))
+}
+
+fn to_upload_body(upload: PreparedUpload) -> UploadBody {
+    match upload {
+        PreparedUpload::File(path) => UploadBody::File(path),
+        PreparedUpload::Multipart(fields) => UploadBody::Multipart(
+            fields
+                .into_iter()
+                .map(|field| match field {
+                    PreparedField::Text { name, value } => MultipartField::Text { name, value },
+                    PreparedField::File {
+                        name,
+                        path,
+                        file_name,
+                        content_type,
+                    } => MultipartField::File {
+                        name,
+                        path,
+                        file_name,
+                        content_type,
+                    },
+                })
+                .collect(),
+        ),
+    }
 }
 
 fn run_send(workspace: &Workspace, options: &ArgMatches) -> Result<(), String> {
     let id = options
         .get_one::<String>("request-id")
         .expect("ID é obrigatório");
-    let (prepared, redactor) = prepare_with_secrets(workspace, id)?;
+    let (prepared, upload, redactor) = prepare_with_secrets(workspace, id)?;
     let transport_options = build_transport_options(options);
     let client =
         TransportClient::new(transport_options).map_err(|err| format_transport_error(&err))?;
     let runtime = HttpRuntime::new().map_err(|err| format_transport_error(&err))?;
-    let response = runtime
-        .send_blocking(&client, &prepared, CancelHandle::new())
-        .map_err(|err| redactor.redact_text(&format_transport_error(&err)))?;
+    let response = match upload.map(to_upload_body) {
+        Some(upload_body) => {
+            runtime.send_upload_blocking(&client, &prepared, &upload_body, CancelHandle::new())
+        }
+        None => runtime.send_blocking(&client, &prepared, CancelHandle::new()),
+    }
+    .map_err(|err| redactor.redact_text(&format_transport_error(&err)))?;
 
     let elapsed_ms = u64::try_from(response.timing.total.as_millis()).unwrap_or(u64::MAX);
     let ttfb_ms = u64::try_from(response.timing.ttfb.as_millis()).unwrap_or(u64::MAX);
@@ -430,13 +459,32 @@ fn run(args: ArgMatches) -> Result<(), String> {
             let id = options
                 .get_one::<String>("request-id")
                 .expect("ID é obrigatório");
-            let (request, _) = prepare_with_secrets(&workspace, id)?;
-            let body_size = request.body.as_ref().map_or(0, Vec::len);
-            println!(
-                "{} · {} cabeçalho(s) · {body_size} bytes no corpo · pronta.",
-                request.method,
-                request.headers.len()
-            );
+            let (request, upload, _) = prepare_with_secrets(&workspace, id)?;
+            match upload {
+                Some(PreparedUpload::File(_)) => {
+                    println!(
+                        "{} · {} cabeçalho(s) · arquivo de upload · pronta.",
+                        request.method,
+                        request.headers.len()
+                    );
+                }
+                Some(PreparedUpload::Multipart(fields)) => {
+                    println!(
+                        "{} · {} cabeçalho(s) · {} campo(s) multipart · pronta.",
+                        request.method,
+                        request.headers.len(),
+                        fields.len()
+                    );
+                }
+                None => {
+                    let body_size = request.body.as_ref().map_or(0, Vec::len);
+                    println!(
+                        "{} · {} cabeçalho(s) · {body_size} bytes no corpo · pronta.",
+                        request.method,
+                        request.headers.len()
+                    );
+                }
+            }
         }
         Some(("send", options)) => run_send(&workspace, options)?,
         _ => {

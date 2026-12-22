@@ -65,7 +65,7 @@ pub fn copy_as_curl(request: &Request) -> Result<CurlCopy, CurlCopyError> {
     if method.contains('{') || !is_header_name(&method) {
         return Err(CurlCopyError::Method);
     }
-    if method == "HEAD" && request.body_type != BodyType::None {
+    if method == "HEAD" && (request.body_type != BodyType::None || request.upload.is_some()) {
         return Err(CurlCopyError::HeadBody);
     }
     let url = request.url.trim();
@@ -162,6 +162,12 @@ pub fn copy_as_curl(request: &Request) -> Result<CurlCopy, CurlCopyError> {
             Some(body)
         }
     };
+    if request.upload.is_some() {
+        notes.push(
+            "O campo upload (arquivo ou multipart) não é suportado no comando cURL e foi omitido."
+                .into(),
+        );
+    }
 
     let mut address = masker.url(url, api_query);
     address = masker.scrub(&address);

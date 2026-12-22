@@ -27,7 +27,10 @@ pub use openapi::{
 pub use organize::{Draft, OrganizeError};
 pub use persistence::{Migration, MigrationError, SaveError, migrate_workspace};
 pub use reimport::{Duplicate, ReimportError};
-pub use request::{Inspection, PrepareError, PreparedRequest, Scope};
+pub use request::{
+    Inspection, PrepareError, PreparedField, PreparedRequest, PreparedUpload, Scope,
+};
 pub use workspace::{
-    AuthType, BodyType, Collection, Environment, Folder, Request, Workspace, WorkspaceError,
+    AuthType, BodyType, Collection, Environment, Folder, Request, Upload, UploadField, Workspace,
+    WorkspaceError,
 };

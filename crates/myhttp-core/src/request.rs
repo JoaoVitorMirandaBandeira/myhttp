@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -10,7 +11,8 @@ use url::{Url, form_urlencoded};
 
 use crate::organize::is_same_or_descendant;
 use crate::workspace::{
-    AuthType, BodyType, Collection, Environment, Folder, Request, Variables, Workspace,
+    AuthType, BodyType, Collection, Environment, Folder, Request, Upload, UploadField, Variables,
+    Workspace,
 };
 
 static VARIABLE: LazyLock<Regex> =
@@ -34,6 +36,61 @@ impl fmt::Debug for PreparedRequest {
             .field("header_count", &self.headers.len())
             .field("body_bytes", &self.body.as_ref().map_or(0, Vec::len))
             .finish_non_exhaustive()
+    }
+}
+
+/// Dados de upload já com variáveis resolvidas, sem leitura de disco.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PreparedUpload {
+    File(PathBuf),
+    Multipart(Vec<PreparedField>),
+}
+
+impl fmt::Debug for PreparedUpload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(path) => formatter.debug_tuple("File").field(path).finish(),
+            Self::Multipart(fields) => formatter.debug_tuple("Multipart").field(fields).finish(),
+        }
+    }
+}
+
+/// Campo resolvido de um formulário `multipart/form-data`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PreparedField {
+    Text {
+        name: String,
+        value: String,
+    },
+    File {
+        name: String,
+        path: PathBuf,
+        file_name: Option<String>,
+        content_type: Option<String>,
+    },
+}
+
+impl fmt::Debug for PreparedField {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text { name, .. } => formatter
+                .debug_struct("Text")
+                .field("name", name)
+                .field("value", &"[REDACTED]")
+                .finish(),
+            Self::File {
+                name,
+                path,
+                file_name,
+                content_type,
+            } => formatter
+                .debug_struct("File")
+                .field("name", name)
+                .field("path", path)
+                .field("file_name", file_name)
+                .field("content_type", content_type)
+                .finish(),
+        }
     }
 }
 
@@ -69,6 +126,10 @@ pub enum PrepareError {
     ApiKey,
     #[error("Selecione Nenhum no corpo para enviar HEAD.")]
     HeadBody,
+    #[error("A requisição não pode combinar corpo comum e upload ao mesmo tempo.")]
+    BodyAndUpload,
+    #[error("A requisição envia arquivo ou multipart e requer preparação de upload.")]
+    UploadRequiresStreaming,
 }
 
 /// A pasta é identificada pelo caminho completo, mesmo quando o ID se repete.
@@ -110,6 +171,8 @@ pub struct Inspection<'a> {
     pub auth_origin: Option<Scope<'a>>,
 }
 
+type PreparedPair = (PreparedRequest, Option<PreparedUpload>);
+
 impl Workspace {
     /// A interface usa `myhttp_secrets::SecretValue::masked`, pois o núcleo desconhece quais variáveis são secretas.
     pub fn inspect(&self, request_id: &str) -> Result<Inspection<'_>, PrepareError> {
@@ -127,6 +190,27 @@ impl Workspace {
         request_id: &str,
         secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
     ) -> Result<PreparedRequest, PrepareError> {
+        let (prepared, upload) = self.prepare_upload_with_secrets(request_id, secret)?;
+        if upload.is_some() {
+            return Err(PrepareError::UploadRequiresStreaming);
+        }
+        Ok(prepared)
+    }
+
+    /// Prepara a requisição e os dados resolvidos de arquivo ou multipart, sem ler o disco.
+    pub fn prepare_upload(
+        &self,
+        request_id: &str,
+    ) -> Result<(PreparedRequest, Option<PreparedUpload>), PrepareError> {
+        self.prepare_upload_with_secrets(request_id, |_| Ok(None))
+    }
+
+    /// Como [`Self::prepare_upload`], resolvendo também referências de segredos.
+    pub fn prepare_upload_with_secrets(
+        &self,
+        request_id: &str,
+        secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
+    ) -> Result<(PreparedRequest, Option<PreparedUpload>), PrepareError> {
         let (prepared, _) = self.resolve_request(request_id, true, secret)?;
         Ok(prepared.expect("preparação solicitada"))
     }
@@ -136,7 +220,7 @@ impl Workspace {
         request_id: &str,
         preparing: bool,
         mut secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
-    ) -> Result<(Option<PreparedRequest>, Inspection<'_>), PrepareError> {
+    ) -> Result<(Option<PreparedPair>, Inspection<'_>), PrepareError> {
         let mut matches = self.collections.iter().flat_map(|collection| {
             collection
                 .requests
@@ -343,7 +427,7 @@ fn resolve_fields(
     (auth_type, auth_name, auth_value): (AuthType, &str, &str),
     preparing: bool,
     mut resolve_field: impl FnMut(&str, &str) -> Result<String, PrepareError>,
-) -> Result<Option<PreparedRequest>, PrepareError> {
+) -> Result<Option<PreparedPair>, PrepareError> {
     let method = if preparing {
         Some(
             Method::from_bytes(request.method.trim().to_ascii_uppercase().as_bytes())
@@ -408,6 +492,7 @@ fn resolve_fields(
             "application/x-www-form-urlencoded",
         )),
     };
+    let upload = resolve_upload(request.upload.as_ref(), &mut resolve_field)?;
     let Some((method, mut url)) = target else {
         return Ok(None);
     };
@@ -448,11 +533,14 @@ fn resolve_fields(
         headers.push((name, value));
     }
 
+    if body.is_some() && upload.is_some() {
+        return Err(PrepareError::BodyAndUpload);
+    }
+    if method == Method::HEAD && (body.is_some() || upload.is_some()) {
+        return Err(PrepareError::HeadBody);
+    }
     let body = match body {
         Some((body, content_type)) => {
-            if method == Method::HEAD {
-                return Err(PrepareError::HeadBody);
-            }
             if !headers
                 .iter()
                 .any(|(key, _)| key.eq_ignore_ascii_case("content-type"))
@@ -483,10 +571,57 @@ fn resolve_fields(
         };
         url.set_query(Some(&query));
     }
-    Ok(Some(PreparedRequest {
-        method,
-        url,
-        headers,
-        body,
+    Ok(Some((
+        PreparedRequest {
+            method,
+            url,
+            headers,
+            body,
+        },
+        upload,
+    )))
+}
+
+fn resolve_upload(
+    upload: Option<&Upload>,
+    resolve_field: &mut impl FnMut(&str, &str) -> Result<String, PrepareError>,
+) -> Result<Option<PreparedUpload>, PrepareError> {
+    let Some(upload) = upload else {
+        return Ok(None);
+    };
+    Ok(Some(match upload {
+        Upload::File { path } => {
+            PreparedUpload::File(PathBuf::from(resolve_field(path, "upload")?))
+        }
+        Upload::Multipart { fields } => {
+            let mut resolved = Vec::with_capacity(fields.len());
+            for (index, field) in fields.iter().enumerate() {
+                let location = format!("upload, campo {}", index + 1);
+                resolved.push(match field {
+                    UploadField::Text { name, value } => PreparedField::Text {
+                        name: resolve_field(name, &location)?,
+                        value: resolve_field(value, &location)?,
+                    },
+                    UploadField::File {
+                        name,
+                        path,
+                        file_name,
+                        content_type,
+                    } => PreparedField::File {
+                        name: resolve_field(name, &location)?,
+                        path: PathBuf::from(resolve_field(path, &location)?),
+                        file_name: file_name
+                            .as_deref()
+                            .map(|text| resolve_field(text, &location))
+                            .transpose()?,
+                        content_type: content_type
+                            .as_deref()
+                            .map(|text| resolve_field(text, &location))
+                            .transpose()?,
+                    },
+                });
+            }
+            PreparedUpload::Multipart(resolved)
+        }
     }))
 }

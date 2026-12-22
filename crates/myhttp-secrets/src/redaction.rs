@@ -272,6 +272,7 @@ fn sanitize_document(
                         }
                     }
                     "headers" => sanitize_headers(value, &names.headers, &location, export),
+                    "body" | "upload" => {}
                     "auth_value" | "token" | "password" | "api_key" => {
                         sanitize_value(value, true, &location, export);
                     }

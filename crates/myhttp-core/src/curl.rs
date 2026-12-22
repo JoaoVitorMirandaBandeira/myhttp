@@ -1240,6 +1240,7 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
             params: params.join("\n"),
             body_type,
             body: content,
+            upload: None,
             auth_type,
             auth_name,
             auth_value,
