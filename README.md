@@ -63,7 +63,7 @@ Por padrão, o workspace fica em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/de
 
 ### Núcleo e ferramentas Rust
 
-O workspace Cargo inclui o núcleo de preparação de requisições e o executável `myhttp-engine`. Os comandos `inspect` e `check` leem os formatos v1 e v2 sem gravar nem enviar tráfego. Para testar com uma fixture sintética:
+O workspace Cargo inclui o núcleo de preparação de requisições e o executável `myhttp-engine`. Os comandos `inspect` e `check` leem os formatos v1 e v2 sem gravar nem enviar tráfego. `send` envia uma requisição e `run` executa uma coleção com asserções e relatórios para CI, como descrito em [docs/execucao-de-colecoes.md](docs/execucao-de-colecoes.md). Para testar com uma fixture sintética:
 
 ```sh
 cargo test --workspace --locked

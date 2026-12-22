@@ -1,3 +1,6 @@
+mod collection;
+mod junit;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
@@ -79,7 +82,16 @@ fn command() -> Command {
         .subcommand(Command::new("export-insomnia").about(
             "Escreve no stdout o JSON v4 do Insomnia, sem credenciais, e as perdas no stderr.",
         ))
-        .subcommand(Command::new("inspect").about("Valida o formato sem gravar ou enviar tráfego."))
+        .subcommand(
+            Command::new("inspect")
+                .about("Valida o formato sem gravar ou enviar tráfego.")
+                .arg(
+                    Arg::new("list")
+                        .long("list")
+                        .help("Lista IDs e nomes de requisições e ambientes.")
+                        .action(ArgAction::SetTrue),
+                ),
+        )
         .subcommand(
             Command::new("migrate").about("Migra do formato v1 para v2 e guarda um backup."),
         )
@@ -92,36 +104,47 @@ fn command() -> Command {
             Command::new("send")
                 .about("Envia a requisição preparada usando o motor HTTP em Rust.")
                 .arg(Arg::new("request-id").required(true))
-                .arg(
-                    Arg::new("timeout-ms")
-                        .long("timeout-ms")
-                        .value_name("MS")
-                        .value_parser(value_parser!(u64)),
-                )
-                .arg(
-                    Arg::new("connect-timeout-ms")
-                        .long("connect-timeout-ms")
-                        .value_name("MS")
-                        .value_parser(value_parser!(u64)),
-                )
-                .arg(
-                    Arg::new("max-body-bytes")
-                        .long("max-body-bytes")
-                        .value_name("BYTES")
-                        .value_parser(value_parser!(usize)),
-                )
-                .arg(
-                    Arg::new("follow-redirects")
-                        .long("follow-redirects")
-                        .action(ArgAction::SetTrue),
-                )
-                .arg(
-                    Arg::new("max-redirects")
-                        .long("max-redirects")
-                        .value_name("N")
-                        .value_parser(value_parser!(usize)),
-                )
+                .arg(environment_arg())
+                .args(transport_args())
                 .arg(Arg::new("json").long("json").action(ArgAction::SetTrue)),
+        )
+        .subcommand(
+            Command::new("run")
+                .about("Executa um plano de coleção, com asserções e relatórios para CI.")
+                .arg(
+                    Arg::new("plan")
+                        .value_name("PLANO_JSON")
+                        .value_parser(value_parser!(PathBuf))
+                        .required(true),
+                )
+                .arg(
+                    Arg::new("data")
+                        .long("data")
+                        .value_name("CSV_OU_JSON")
+                        .help("Dados de teste; cada linha é uma iteração.")
+                        .value_parser(value_parser!(PathBuf)),
+                )
+                .arg(environment_arg())
+                .arg(
+                    Arg::new("review")
+                        .long("review")
+                        .help("Mostra o que seria executado, sem enviar nada.")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with_all(["report-json", "report-junit"]),
+                )
+                .arg(
+                    Arg::new("report-json")
+                        .long("report-json")
+                        .value_name("ARQUIVO")
+                        .value_parser(value_parser!(PathBuf)),
+                )
+                .arg(
+                    Arg::new("report-junit")
+                        .long("report-junit")
+                        .value_name("ARQUIVO")
+                        .value_parser(value_parser!(PathBuf)),
+                )
+                .args(transport_args()),
         )
         .subcommand(
             Command::new("secrets")
@@ -142,6 +165,88 @@ fn command() -> Command {
                         .about("Exporta o JSON do workspace removendo valores sensíveis que não sejam referências."),
                 ),
         )
+}
+
+fn environment_arg() -> Arg {
+    Arg::new("environment")
+        .long("environment")
+        .value_name("NOME_OU_ID")
+        .help("Ambiente a usar, por ID ou nome.")
+}
+
+/// Opções lidas por `build_transport_options`.
+fn transport_args() -> [Arg; 5] {
+    [
+        Arg::new("timeout-ms")
+            .long("timeout-ms")
+            .value_name("MS")
+            .value_parser(value_parser!(u64)),
+        Arg::new("connect-timeout-ms")
+            .long("connect-timeout-ms")
+            .value_name("MS")
+            .value_parser(value_parser!(u64)),
+        Arg::new("max-body-bytes")
+            .long("max-body-bytes")
+            .value_name("BYTES")
+            .value_parser(value_parser!(usize)),
+        Arg::new("follow-redirects")
+            .long("follow-redirects")
+            .action(ArgAction::SetTrue),
+        Arg::new("max-redirects")
+            .long("max-redirects")
+            .value_name("N")
+            .value_parser(value_parser!(usize)),
+    ]
+}
+
+/// ID do ambiente indicado pelo ID ou, na falta dele, pelo nome.
+fn find_environment(workspace: &Workspace, wanted: &str) -> Result<String, String> {
+    // Uma variável de CI não definida não pode virar execução sem ambiente.
+    if wanted.is_empty() {
+        return Err("O valor de `--environment` está vazio.".into());
+    }
+    let environments = &workspace.environments;
+    if let Some(found) = environments.iter().find(|item| item.id == wanted) {
+        return Ok(found.id.clone());
+    }
+    let mut named = environments.iter().filter(|item| item.name == wanted);
+    match (named.next(), named.next()) {
+        (Some(found), None) => Ok(found.id.clone()),
+        (None, _) => Err("Ambiente não encontrado pelo ID nem pelo nome.".into()),
+        _ => Err("Mais de um ambiente tem esse nome; use o ID.".into()),
+    }
+}
+
+/// Impede que um texto do workspace ou de uma resposta quebre linhas ou controle o terminal.
+fn one_line(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
+fn list(workspace: &Workspace) {
+    for collection in &workspace.collections {
+        println!("Coleção {}", one_line(&collection.name));
+        for request in &collection.requests {
+            let folder = if request.folder.is_empty() {
+                String::new()
+            } else {
+                format!("{} / ", request.folder)
+            };
+            println!(
+                "  {}\t{}\t{}",
+                one_line(&request.id),
+                one_line(&request.method),
+                one_line(&format!("{folder}{}", request.name))
+            );
+        }
+    }
+    println!("Ambientes");
+    for environment in &workspace.environments {
+        println!(
+            "  {}\t{}",
+            one_line(&environment.id),
+            one_line(&environment.name)
+        );
+    }
 }
 
 fn require_workspace_path(args: &ArgMatches) -> Result<&Path, String> {
@@ -424,7 +529,7 @@ fn run(args: ArgMatches) -> Result<(), String> {
         }
         return Ok(());
     }
-    let workspace = Workspace::load(path).map_err(|err| err.to_string())?;
+    let mut workspace = Workspace::load(path).map_err(|err| err.to_string())?;
     match args.subcommand() {
         Some(("check", options)) => {
             let id = options
@@ -438,7 +543,13 @@ fn run(args: ArgMatches) -> Result<(), String> {
                 request.headers.len()
             );
         }
-        Some(("send", options)) => run_send(&workspace, options)?,
+        Some(("send", options)) => {
+            if let Some(wanted) = options.get_one::<String>("environment") {
+                workspace.active_environment = find_environment(&workspace, wanted)?;
+            }
+            run_send(&workspace, options)?;
+        }
+        Some(("inspect", options)) if options.get_flag("list") => list(&workspace),
         _ => {
             let requests: usize = workspace
                 .collections
@@ -580,7 +691,12 @@ fn save_new(workspace: &Workspace, destination: &Path) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    if let Err(error) = run(command().get_matches()) {
+    let args = command().get_matches();
+    // `run` tem códigos de saída próprios.
+    if let Some(("run", options)) = args.subcommand() {
+        return collection::execute(&args, options);
+    }
+    if let Err(error) = run(args) {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }

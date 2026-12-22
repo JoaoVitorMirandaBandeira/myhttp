@@ -947,11 +947,13 @@ version = "0.2.0"
 dependencies = [
  "clap",
  "myhttp-core",
+ "myhttp-runner",
  "myhttp-secrets",
  "myhttp-transport",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
