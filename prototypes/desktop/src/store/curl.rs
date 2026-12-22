@@ -54,6 +54,12 @@ impl Store {
             Ok(scopes) => scopes,
             Err(error) => {
                 warnings.push(format!("As variáveis não foram conferidas. {error}"));
+                // Sem as regras não se sabe se a herança tem credencial, então o aviso é genérico.
+                if copied.inherited_auth {
+                    warnings.push(
+                        "A autenticação herdada, se houver, não faz parte do comando.".to_owned(),
+                    );
+                }
                 return Ok(Copied {
                     command: copied.command,
                     warnings,
