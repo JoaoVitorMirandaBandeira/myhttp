@@ -37,7 +37,7 @@ struct Variable {
     /// Gravação no cofre em andamento; o botão fica desligado até terminar.
     saving: bool,
     /// Por que a última gravação desta variável no cofre não trocou o valor.
-    vault_error: Option<String>,
+    vault_error: Option<store::SaveError>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -492,7 +492,15 @@ impl Workbench {
                     let error = v.vault_error.as_ref()?;
                     let name = v.key.read(cx).value();
                     let name = if name.is_empty() { "(sem nome)" } else { name.as_ref() };
-                    Some(div().max_w(px(720.)).text_color(rgb(DANGER)).child(format!("{name}: {error}")))
+                    let line = div().max_w(px(720.)).flex().items_center().gap_2().text_color(rgb(DANGER))
+                        .child(div().flex_1().min_w_0().child(format!("{name}: {}", error.message)));
+                    let offer = error.session && store::can_save(&v.value.read(cx).value());
+                    let entity = v.value.clone();
+                    Some(line.when(offer, |line| line.child(action(("use-variable-session", v.value.entity_id()))
+                        .flex_none().px_1().py(px(3.)).border_1().border_color(rgb(BORDER_STRONG)).text_color(rgb(TEXT))
+                        .child("Usar só nesta sessão").on_click(cx.listener(move |this, _, window, cx| {
+                            this.env_use_session(id, entity.clone(), window, cx)
+                        })))))
                 }))
                 .child(table().child(table_header().child(fixed_cell(40., false))
                     .child(header_cell("Variável", 1.)).child(header_cell("Valor", 1.4))
@@ -567,7 +575,10 @@ impl Workbench {
             let saved = cx
                 .background_executor()
                 .spawn(async move {
-                    let keyring = store::shared_keyring().map_err(|error| error.to_string())?;
+                    let keyring = store::shared_keyring().map_err(|error| store::SaveError {
+                        message: error.to_string(),
+                        session: false,
+                    })?;
                     store::save_literal(&*keyring, &to_store, &label)
                 })
                 .await;
@@ -578,13 +589,36 @@ impl Workbench {
         .detach();
     }
 
+    /// Guarda o valor da variável só nesta sessão, quando o cofre está bloqueado ou indisponível.
+    /// Síncrono, como no bloco de autenticação: não há I/O para o campo mudar no meio.
+    fn env_use_session(
+        &mut self,
+        id: usize,
+        value: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sent = value.read(cx).value().to_string();
+        let Some(env) = self.environments.get_mut(id) else {
+            return;
+        };
+        let Some(variable) = env.variables.iter_mut().find(|v| v.value == value) else {
+            return;
+        };
+        if variable.saving || !store::can_save(&sent) {
+            return;
+        }
+        let saved = store::save_session(&sent);
+        self.env_vault_done(id, value, sent, saved, window, cx);
+    }
+
     /// Troca o valor pela referência, se a variável ainda tem o valor enviado; senão mantém o que está.
     fn env_vault_done(
         &mut self,
         id: usize,
         value: Entity<InputState>,
         sent: String,
-        saved: Result<String, String>,
+        saved: Result<String, store::SaveError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -616,7 +650,9 @@ fn vault_control(id: usize, variable: &Variable, cx: &Context<Workbench>) -> Div
         .flex_col()
         .text_size(px(12.))
         .text_color(rgb(TEXT_MUTED));
-    if store::from_vault(&value) {
+    if store::from_session(&value) {
+        column.child("só nesta sessão")
+    } else if store::from_vault(&value) {
         column.child("do cofre")
     } else if store::can_save(&value) {
         let saving = variable.saving;
