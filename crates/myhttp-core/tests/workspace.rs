@@ -557,6 +557,38 @@ fn upload_round_trips_without_reading_disk_and_resolves_variables() {
 }
 
 #[test]
+fn upload_rejects_unknown_fields_citing_the_key() {
+    let mut doc: serde_json::Value = serde_json::from_slice(V1).unwrap();
+    doc["collections"][0]["requests"][0]["upload"] = json!({
+        "type": "file",
+        "path": "arquivo.bin",
+        "contentType": "text/plain"
+    });
+    let error = Workspace::from_json(&serde_json::to_vec(&doc).unwrap()).unwrap_err();
+    assert!(
+        matches!(error, WorkspaceError::UnknownUploadField(ref key) if key == "contentType"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("contentType"));
+
+    doc["collections"][0]["requests"][0]["upload"] = json!({
+        "type": "multipart",
+        "fields": [{
+            "type": "file",
+            "name": "anexo",
+            "path": "arquivo.bin",
+            "contentType": "text/plain"
+        }]
+    });
+    let error = Workspace::from_json(&serde_json::to_vec(&doc).unwrap()).unwrap_err();
+    assert!(
+        matches!(error, WorkspaceError::UnknownUploadField(ref key) if key == "contentType"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("contentType"));
+}
+
+#[test]
 fn upload_validation_rejects_head_conflicts_and_missing_variables() {
     let mut workspace = Workspace {
         collections: vec![Collection {

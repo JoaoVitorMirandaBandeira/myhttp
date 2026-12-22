@@ -19,4 +19,4 @@ pub use cookies::{CookieInfo, CookieJar};
 pub use error::{ErrorKind, FileError, FileErrorReason, TransportError};
 pub use response::{HttpResponse, HttpVersion, RedirectHop, ResponsePreview, ResponseTiming};
 pub use runtime::{HttpRuntime, InFlightRequest};
-pub use upload::{MultipartField, UploadBody};
+pub use upload::{MultipartField, UploadBody, is_valid_mime};
