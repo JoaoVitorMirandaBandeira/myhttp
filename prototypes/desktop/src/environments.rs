@@ -12,11 +12,18 @@ use gpui_kit::{
 };
 use regex::Regex;
 
-use crate::{Icon, IconName, Section, TabKey, Workbench, action, dot, pairs::*, theme::*};
+use crate::{
+    Icon, IconName, Section, TabKey, Workbench, action, dot,
+    pairs::*,
+    store::{self, EnvForm},
+    theme::*,
+};
 
 pub struct Environment {
     pub name: Entity<InputState>,
     variables: Vec<Variable>,
+    /// Posição no arquivo; ausente até o primeiro salvamento.
+    pub slot: Option<usize>,
     _subscription: Subscription,
 }
 
@@ -76,42 +83,45 @@ impl Variable {
 }
 
 impl Environment {
-    fn new(
-        name: &str,
-        values: &[(&str, &str, bool)],
+    pub fn new(
+        form: &EnvForm,
+        slot: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) -> Self {
-        let name = input(name, "Nome do ambiente", false, window, cx);
+        let name = input(&form.name, "Nome do ambiente", false, window, cx);
         let subscription = watch(&name, cx);
         Self {
             name,
-            variables: values
+            variables: form
+                .variables
                 .iter()
-                .map(|(key, value, secret)| Variable::new(key, value, *secret, window, cx))
+                .map(|variable| {
+                    let mut row =
+                        Variable::new(&variable.name, &variable.value, variable.secret, window, cx);
+                    row.enabled = variable.enabled;
+                    row
+                })
                 .collect(),
+            slot,
             _subscription: subscription,
         }
     }
 
-    pub fn examples(window: &mut Window, cx: &mut Context<Workbench>) -> Vec<Self> {
-        vec![
-            Self::new(
-                "Local",
-                &[
-                    ("baseUrl", "http://localhost:8080", false),
-                    ("token", "demo-token", true),
-                ],
-                window,
-                cx,
-            ),
-            Self::new(
-                "Produção",
-                &[("baseUrl", "https://api.exemplo.com", false)],
-                window,
-                cx,
-            ),
-        ]
+    pub fn form(&self, cx: &App) -> EnvForm {
+        EnvForm {
+            name: self.name.read(cx).value().to_string(),
+            variables: self
+                .variables
+                .iter()
+                .map(|variable| store::Variable {
+                    name: variable.key.read(cx).value().to_string(),
+                    value: variable.value.read(cx).value().to_string(),
+                    enabled: variable.enabled,
+                    secret: variable.secret,
+                })
+                .collect(),
+        }
     }
 
     pub fn label(&self, cx: &App) -> SharedString {
@@ -212,12 +222,9 @@ impl Workbench {
 
     pub fn new_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.environments.len();
-        self.environments.push(Environment::new(
-            "Novo ambiente",
-            &[("baseUrl", "", false)],
-            window,
-            cx,
-        ));
+        let form = store::env_form(&store::new_environment());
+        self.environments
+            .push(Environment::new(&form, None, window, cx));
         self.section = Section::Environments;
         self.open_tab(TabKey::Environment(id), cx);
     }
@@ -299,7 +306,7 @@ impl Workbench {
                                     )
                                     .child(div().min_w_0().truncate().child(name))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.active_environment = id;
+                                        this.choose_environment(id);
                                         this.environment_popup = None;
                                         cx.notify();
                                     }))
@@ -444,6 +451,7 @@ impl Workbench {
     ) -> impl IntoElement {
         let env = &self.environments[id];
         let active = self.active_environment == Some(id);
+        let dirty = self.environment_dirty(id, cx);
         div().id("environment-editor").flex_1().min_h_0().overflow_y_scroll().px_6().py_5()
             .child(div().flex().flex_col().gap_4()
                 .child(div().flex().items_center().gap_3()
@@ -455,9 +463,16 @@ impl Workbench {
                     .when(!active, |line| line.child(action("use-environment").h(px(30.)).px(px(14.))
                         .border_1().border_color(rgb(BORDER_STRONG)).text_color(rgb(TEXT))
                         .child("Usar este ambiente").on_click(cx.listener(move |this, _, _, cx| {
-                            this.active_environment = Some(id);
+                            this.choose_environment(Some(id));
                             cx.notify();
-                        })))))
+                        }))))
+                    .child(div().flex_1())
+                    .child(action("save-environment").accessibility_label(if dirty { "Salvar" } else { "Salvo" })
+                        .h(px(30.)).px(px(14.)).gap(px(6.)).flex_none().border_1().border_color(rgb(BORDER_STRONG))
+                        .text_color(rgb(if dirty { TEXT } else { TEXT_MUTED }))
+                        .child(Icon::new(IconName::Save).size(px(14.)))
+                        .child(if dirty { "Salvar" } else { "Salvo" })
+                        .on_click(cx.listener(move |this, _, _, cx| this.save_environment(id, cx)))))
                 .child(div().max_w(px(720.)).line_height(px(20.)).text_color(rgb(TEXT_MUTED))
                     .child("Use {{variável}} em qualquer campo da requisição. Variáveis desativadas são ignoradas; valores secretos aparecem mascarados e não vão para o histórico."))
                 .child(table().child(table_header().child(fixed_cell(40., false))

@@ -11,7 +11,9 @@ use crate::{
     body::{BodyKind, size_label},
     demo::{Exchange, Payload, SendError, SimulatedRequest, simulate},
     environments::{EnvironmentPopup, mask_token, resolve},
-    live_http, tab_button,
+    live_http,
+    store::AuthChoice,
+    tab_button,
     theme::*,
 };
 
@@ -117,7 +119,7 @@ impl Workbench {
             } else {
                 "autorização mascarada".to_owned()
             }
-        } else if draft.bearer && !draft.token.read(cx).value().is_empty() {
+        } else if draft.auth == AuthChoice::Bearer && !draft.token.read(cx).value().is_empty() {
             let token = resolve(&draft.token.read(cx).value(), &variables);
             missing.extend(token.missing.iter().cloned());
             headers.push(("Authorization".into(), format!("Bearer {}", token.text)));
@@ -126,6 +128,11 @@ impl Workbench {
             } else {
                 format!("Bearer {} (não resolvido)", token.missing.join(", "))
             }
+        } else if let Some(kind) = draft
+            .preserved_auth
+            .filter(|_| draft.auth == AuthChoice::Keep)
+        {
+            format!("autenticação \"{kind}\" não aplicada por esta janela")
         } else {
             "sem autenticação".to_owned()
         };

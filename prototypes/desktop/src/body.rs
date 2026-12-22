@@ -20,10 +20,11 @@ use crate::{
     environments::resolve,
     json_format::{apply_format, diagnose_json},
     pairs::{PairEditor, PairKind},
+    store::Form,
     theme::*,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodyKind {
     None,
     FormData,
@@ -77,7 +78,7 @@ pub struct BodyDraft {
     pub raw: Entity<EditorState>,
     pub form: PairEditor,
     pub urlencoded: PairEditor,
-    raw_format: usize,
+    pub raw_format: usize,
     raw_select: ChoiceState,
     raw_format_error: Option<String>,
     binary: Option<PathBuf>,
@@ -89,12 +90,7 @@ pub struct BodyDraft {
 }
 
 impl BodyDraft {
-    pub fn new(
-        id: usize,
-        sample: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Workbench>,
-    ) -> Self {
+    pub fn new(id: usize, loaded: &Form, window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         let code_editor = |value: &str,
                            hint,
                            language: &'static str,
@@ -115,21 +111,17 @@ impl BodyDraft {
                     .default_value(value.to_owned())
             })
         };
+        let raw_format = loaded.raw_format;
         let raw = code_editor(
-            sample.unwrap_or_default(),
-            FORMATS[0].3,
-            FORMATS[0].1,
+            &loaded.raw,
+            FORMATS[raw_format].3,
+            FORMATS[raw_format].1,
             window,
             cx,
         );
-        let query = if sample.is_some() {
-            "query {\n  conta(id: 42) {\n    titular\n  }\n}"
-        } else {
-            ""
-        };
-        let gql_query = code_editor(query, "", "graphql", window, cx);
+        let gql_query = code_editor("", "", "graphql", window, cx);
         let gql_variables = code_editor("{}", "", "json", window, cx);
-        let raw_select = choice(&FORMATS.map(|format| format.0), 0, window, cx);
+        let raw_select = choice(&FORMATS.map(|format| format.0), raw_format, window, cx);
         let mut subscriptions = vec![
             cx.subscribe(&raw, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -174,21 +166,17 @@ impl BodyDraft {
             },
         ));
         Self {
-            kind: if sample.is_some_and(|body| !body.is_empty()) {
-                BodyKind::Raw
-            } else {
-                BodyKind::None
-            },
+            kind: loaded.body_kind,
             raw,
-            raw_format: 0,
+            raw_format,
             raw_select,
             raw_format_error: None,
             gql_query,
             gql_variables,
             gql_format_error: None,
             binary: None,
-            form: PairEditor::new(id, PairKind::FormData, "", window, cx),
-            urlencoded: PairEditor::new(id, PairKind::UrlEncoded, "", window, cx),
+            form: PairEditor::new(id, PairKind::FormData, &[], window, cx),
+            urlencoded: PairEditor::new(id, PairKind::UrlEncoded, &loaded.urlencoded, window, cx),
             heights: [px(150.); 3],
             _subscriptions: subscriptions,
         }
