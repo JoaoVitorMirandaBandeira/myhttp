@@ -1282,7 +1282,8 @@ impl<'a> Importer<'a> {
         Ok((address, variables))
     }
 
-    /// Monta as linhas de query e de cabeçalhos.
+    /// Monta as linhas de query e de cabeçalhos. Sem valor para copiar, só os parâmetros
+    /// obrigatórios ganham uma linha vazia; os opcionais ficam apenas no relatório.
     fn build_pairs(
         &mut self,
         parameters: &[Parameter<'a>],
@@ -1335,6 +1336,7 @@ impl<'a> Importer<'a> {
             }
             self.charge(name.len() + joiner.len() + 1)?;
 
+            let required = parameter.map.get("required") == Some(&Value::Bool(true));
             let secret = self.credentials.contains(&parameter.key)
                 || header
                     && ["cookie", "proxy-authorization"]
@@ -1342,17 +1344,21 @@ impl<'a> Importer<'a> {
                         .any(|reserved| name.eq_ignore_ascii_case(reserved));
             if secret {
                 reasons.add(format!("Valor de credencial não foi copiado: {shown}."));
-                params_or_headers(header, &mut params, &mut headers)
-                    .push(format!("{name}{joiner}"));
+                if required {
+                    params_or_headers(header, &mut params, &mut headers)
+                        .push(format!("{name}{joiner}"));
+                }
                 continue;
             }
             if parameter.map.get("allowReserved") == Some(&Value::Bool(true)) {
                 reasons.add(format!("allowReserved sem suporte: {shown}."));
             }
 
-            let values = self
-                .parameter_values(parameter, style, reasons)?
-                .unwrap_or_else(|| vec![String::new()]);
+            let values = match self.parameter_values(parameter, style, reasons)? {
+                Some(values) => values,
+                None if required => vec![String::new()],
+                None => continue,
+            };
             let explode = parameter
                 .map
                 .get("explode")

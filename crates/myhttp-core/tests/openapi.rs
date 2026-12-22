@@ -347,8 +347,10 @@ fn deep_reference_chains_stop_at_the_limit() {
     ]}}}));
     data["components"] = json!({ "schemas": schemas });
     let imported = import(&data);
-    assert!(reasons(&imported, "GET", "/a").contains("profunda demais"));
-    assert_eq!(imported.collection.requests[0].params, "q=");
+    let text = reasons(&imported, "GET", "/a");
+    assert!(text.contains("profunda demais"));
+    assert!(text.contains("Parâmetro sem exemplo: q."));
+    assert_eq!(imported.collection.requests[0].params, "");
 }
 
 #[test]
@@ -368,7 +370,10 @@ fn remote_and_file_references_are_reported_without_access() {
     assert!(text.contains("remota"));
     assert!(text.contains("externalValue"));
     assert!(!text.contains("127.0.0.1"));
-    assert_eq!(imported.collection.requests[0].params, "f=\nr=\ne=");
+    for name in ["f", "r", "e"] {
+        assert!(text.contains(&format!("Parâmetro sem exemplo: {name}.")));
+    }
+    assert_eq!(imported.collection.requests[0].params, "");
 }
 
 #[test]
@@ -461,7 +466,35 @@ fn unsupported_serialization_styles_are_reported() {
     assert!(text.contains("Estilo de serialização sem suporte: f"));
     assert!(text.contains("Valor composto sem suporte: o"));
     assert!(text.contains("content sem suporte: c"));
-    assert_eq!(imported.collection.requests[0].params, "f=\no=\nc=\nv=1,2");
+    assert_eq!(imported.collection.requests[0].params, "v=1,2");
+}
+
+#[test]
+fn only_required_parameters_without_a_value_keep_an_empty_line() {
+    let mut data = document(json!({"/a": {"get": {"parameters": [
+        {"name": "limit", "in": "query"},
+        {"name": "page", "in": "query", "required": true},
+        {"name": "sort", "in": "query", "example": "asc"},
+        {"name": "X-Opcional", "in": "header", "required": false},
+        {"name": "X-Obrigatorio", "in": "header", "required": true},
+        {"name": "key", "in": "query", "example": "sintetico"},
+        {"name": "Cookie", "in": "header", "required": true, "example": "sintetico"}
+    ]}}}));
+    data["components"] = json!({"securitySchemes": {
+        "k": {"type": "apiKey", "in": "query", "name": "key"}
+    }});
+    let imported = import(&data);
+    let request = &imported.collection.requests[0];
+    assert_eq!(request.params, "page=\nsort=asc");
+    assert_eq!(request.headers, "X-Obrigatorio: \nCookie: ");
+
+    let text = reasons(&imported, "GET", "/a");
+    for name in ["limit", "page", "X-Opcional", "X-Obrigatorio"] {
+        assert!(text.contains(&format!("Parâmetro sem exemplo: {name}.")));
+    }
+    for name in ["key", "Cookie"] {
+        assert!(text.contains(&format!("Valor de credencial não foi copiado: {name}.")));
+    }
 }
 
 #[test]
