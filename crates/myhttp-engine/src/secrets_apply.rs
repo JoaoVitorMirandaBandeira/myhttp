@@ -54,7 +54,7 @@ pub fn apply(
         return writeln!(
             out,
             "Nada foi gravado. Para aplicar, use `secrets apply <ID>...` ou `secrets apply --all`.\n\
-             Feche o aplicativo antes. A janela ainda não lê o cofre: envie o que for migrado pela linha de comando."
+             Feche o aplicativo antes."
         )
         .map_err(output_error);
     }
@@ -137,7 +137,7 @@ fn print_outcome(outcome: &MigrationOutcome, out: &mut impl Write) -> Result<(),
             writeln!(
                 out,
                 "Próximos passos:\n\
-                 1. Valide as requisições principais com `check` e `send`; a janela ainda não lê o cofre.\n\
+                 1. Valide as requisições principais com `check` e `send`, ou pela janela em HTTP real.\n\
                  2. Depois, apague os backups acima e as cópias deles em outros lugares (sincronização, backup do sistema).\n\
                  3. Se algum foi compartilhado ou saiu desta máquina, troque (rotacione) os tokens."
             )
