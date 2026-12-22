@@ -49,7 +49,7 @@ myhttp-engine --workspace workspace.json secrets apply --all
 
 Feche o aplicativo antes, para que um salvamento dele não regrave os valores antigos. Os IDs são os do plano; use aspas nos que têm espaços. Sem IDs nem `--all`, o comando só mostra o plano. Um ID fora do plano (inclusive um já migrado) interrompe tudo antes de gravar. Com o cofre bloqueado ou indisponível, o comando termina com erro e não altera o workspace.
 
-A janela ainda não lê o cofre: requisições que dependem das referências precisam ser enviadas pela linha de comando.
+A janela lê o cofre em HTTP real, então as requisições com as referências podem ser enviadas por ela. Na simulação e na prévia, o cofre não é lido.
 
 ### Backups antigos
 
