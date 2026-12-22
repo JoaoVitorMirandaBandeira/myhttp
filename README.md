@@ -33,7 +33,9 @@ Abra o myhttp, deixe o método como `GET` e envie para `http://127.0.0.1:8080/`.
 
 O workspace usa um JSON versionado em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/workspace.json`, com gravação por substituição atômica e permissão de arquivo `0600`. Tokens, senhas e valores de ambientes salvos ficam nesse arquivo em texto claro. O curl recebe URL e cabeçalhos por stdin e usa a validação TLS padrão do sistema. Cada envio tem timeout de 30 segundos. Redirecionamentos aparecem como respostas 3xx. A prévia tem limite de 512 KiB e a resposta completa aceita até 16 MiB.
 
-A primeira versão cobre HTTP e HTTPS, cabeçalhos, parâmetros, corpo JSON/texto/formulário, Bearer, Basic e API key. Scripts de coleção, multipart, OAuth, cookies persistentes, sincronização, histórico e empacotamento para distribuição ficam para versões futuras.
+A primeira versão cobre HTTP e HTTPS, cabeçalhos, parâmetros, corpo JSON/texto/formulário, Bearer, Basic e API key. Scripts de coleção, multipart, OAuth, cookies persistentes, sincronização e histórico ficam para versões futuras.
+
+A janela Rust tem um pacote `.deb` para Ubuntu 24.04. Veja [como instalar, atualizar e remover](docs/instalacao-linux.md).
 
 ## Desenvolvimento
 
