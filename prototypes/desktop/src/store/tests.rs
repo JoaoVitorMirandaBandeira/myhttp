@@ -6,6 +6,7 @@ use std::{
 
 use super::*;
 
+mod curl;
 mod disabled;
 mod history;
 mod import;
