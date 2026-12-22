@@ -9,6 +9,7 @@ use super::*;
 mod import;
 mod organize;
 mod preview;
+mod upload;
 
 impl Store {
     /// Salva um formulário direto numa posição, como uma aba sem rascunho recuperado.
@@ -391,7 +392,7 @@ fn content_that_the_file_cannot_represent_is_refused() {
         enabled: false,
         ..Row::new("a", "1")
     };
-    let refused: [fn(&mut Form, Row); 8] = [
+    let refused: [fn(&mut Form, Row); 7] = [
         |form, disabled| form.headers = vec![disabled],
         |form, disabled| form.params = vec![disabled],
         |form, disabled| {
@@ -399,8 +400,10 @@ fn content_that_the_file_cannot_represent_is_refused() {
             form.urlencoded = vec![disabled];
         },
         |form, _| form.headers = vec![Row::new("", "sem nome")],
-        |form, _| form.body_kind = BodyKind::FormData,
-        |form, _| form.body_kind = BodyKind::Binary,
+        |form, _| {
+            form.body_kind = BodyKind::FormData;
+            form.multipart = vec![MultipartRow::text("", "sem nome")];
+        },
         |form, _| form.body_kind = BodyKind::GraphQl,
         |form, _| {
             form.body_kind = BodyKind::Raw;
@@ -571,4 +574,47 @@ fn the_argument_replaces_the_default_path() {
         Some("/casa/.local/share/myhttp/desktop.json".into())
     );
     assert_eq!(path(None, None, None), None);
+}
+
+#[test]
+fn variable_names_that_references_cannot_use_are_not_saved() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    let mut store = open(&dir.file());
+    let before = fs::read(dir.file()).unwrap();
+    for name in ["a\"b", "a{b", "a}b", "a\nb", " a", "a ", "\ta"] {
+        let form = EnvForm {
+            name: "Local".into(),
+            variables: vec![Variable {
+                name: name.into(),
+                value: "x".into(),
+                enabled: true,
+                secret: false,
+            }],
+        };
+        let error = store
+            .save_environment(Some(0), &form, Active::Keep)
+            .unwrap_err();
+        assert!(error.contains("Nome de variável inválido"), "{error}");
+        assert_eq!(fs::read(dir.file()).unwrap(), before);
+    }
+
+    let collection = NodeRef::Collection("c1".into());
+    let folder = NodeRef::Folder {
+        collection: "c1".into(),
+        path: "Contas".into(),
+    };
+    for node in [collection, folder] {
+        for name in ["a\"b", " a", "a ", "\ta"] {
+            let mut form = store.scope_form(&node).unwrap();
+            form.variables = vec![(name.into(), "x".into())];
+            let error = store.save_scope(&node, &form, Active::Keep).unwrap_err();
+            assert!(error.contains("Nome de variável inválido"), "{error}");
+            assert_eq!(fs::read(dir.file()).unwrap(), before);
+        }
+    }
+
+    assert!(variable_name_error("nome do cliente").is_none());
+    assert!(variable_name_error("x-api-key").is_none());
+    assert!(variable_name_error("a\"b").is_some());
 }
