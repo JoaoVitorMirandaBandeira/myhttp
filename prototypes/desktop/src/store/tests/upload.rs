@@ -348,6 +348,7 @@ fn sends_multipart_and_files_to_local_server_with_streaming() {
         prepared.upload,
         CancelHandle::new(),
     ))
+    .1
     .ok()
     .unwrap();
     assert_eq!(response.status, 200);
@@ -366,6 +367,7 @@ fn sends_multipart_and_files_to_local_server_with_streaming() {
         prepared.upload,
         CancelHandle::new(),
     ))
+    .1
     .ok()
     .unwrap();
     assert_eq!(response.status, 200);
@@ -379,6 +381,7 @@ fn sends_multipart_and_files_to_local_server_with_streaming() {
         prepared.upload,
         CancelHandle::new(),
     ))
+    .1
     .ok()
     .unwrap();
     assert_eq!(response.status, 200);
@@ -456,7 +459,7 @@ fn streaming_upload_can_be_cancelled() {
     let _ = done_tx.send(());
     let _ = server.join();
 
-    let err = match result {
+    let err = match result.1 {
         Ok(_) => panic!("envio cancelado deveria falhar"),
         Err(error) => error,
     };
