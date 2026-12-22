@@ -314,7 +314,7 @@ struct Draft {
     removed: bool,
     /// Por que a edição não está guardada como rascunho.
     draft_notice: Option<String>,
-    /// Avisos ou erro do último comando cURL colado.
+    /// Avisos ou erro da última colagem ou cópia de cURL.
     curl_notice: Vec<String>,
     _name_subscription: Subscription,
     method: HttpMethod,
@@ -1610,6 +1610,21 @@ impl Workbench {
                         ),
                     )
                     .child(div().flex_1())
+                    .child(
+                        action("copy-curl")
+                            .accessibility_label("Copiar como cURL")
+                            .h(px(30.))
+                            .px(px(14.))
+                            .gap(px(6.))
+                            .flex_none()
+                            .border_1()
+                            .border_color(rgb(BORDER_STRONG))
+                            .child(Icon::new(IconName::Copy).size(px(14.)))
+                            .child("Copiar como cURL")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy_curl(request_id, window, cx);
+                            })),
+                    )
                     .child(
                         action("save-request")
                             .accessibility_label(save_label)

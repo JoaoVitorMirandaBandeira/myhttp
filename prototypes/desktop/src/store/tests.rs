@@ -6,6 +6,7 @@ use std::{
 
 use super::*;
 
+mod curl;
 mod import;
 mod organize;
 mod preview;

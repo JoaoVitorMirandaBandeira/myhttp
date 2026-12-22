@@ -1,5 +1,6 @@
-//! Colar um comando cURL no campo de URL. A análise é do núcleo, que não executa nada nem
-//! lê arquivos; aqui se decide qual aba recebe a requisição e o que aparece dos avisos.
+//! Colar um comando cURL no campo de URL e copiar a requisição como cURL. Na colagem, a
+//! análise é do núcleo, que não executa nada nem lê arquivos; aqui se decide qual aba recebe
+//! a requisição e o que aparece dos avisos.
 
 use gpui_kit::{prelude::*, *};
 use myhttp_core::{CurlError, CurlImport, Request, import_curl};
@@ -160,7 +161,32 @@ impl Workbench {
         });
     }
 
-    /// Avisos e erro do último comando colado nesta aba, até serem dispensados.
+    /// Copia a requisição como está na tela, sempre com as credenciais mascaradas.
+    pub fn copy_curl(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // Sem isto, um "copiado" anterior continuaria na tela se esta cópia não acontecer.
+        self.drafts[id].curl_notice.clear();
+        // Como no envio: um verbo digitado vale, e um inválido impede a cópia.
+        self.confirm_custom_method(id, window, cx);
+        if self.drafts[id].editing_custom_method {
+            return;
+        }
+        let screen = self.screen(cx);
+        let copied = self.drafts[id]
+            .edit(cx)
+            .and_then(|edit| self.store.copy_curl(&edit, &screen));
+        self.drafts[id].curl_notice = match copied {
+            Ok(copied) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.command));
+                std::iter::once("Comando cURL copiado.".to_owned())
+                    .chain(copied.warnings)
+                    .collect()
+            }
+            Err(error) => vec![format!("Comando cURL não copiado. {error}")],
+        };
+        cx.notify();
+    }
+
+    /// Avisos e erro da última colagem ou cópia de cURL nesta aba, até serem dispensados.
     pub fn curl_notice(&self, id: usize, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let lines = self.drafts[id].curl_notice.clone();
         if lines.is_empty() {
