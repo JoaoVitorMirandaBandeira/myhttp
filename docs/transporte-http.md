@@ -74,6 +74,15 @@ Motivações principais:
 - Não há limite de quantidade nem de tamanho de cookies no jar.
 - `HttpResponse` preserva os cabeçalhos recebidos, então seu `Debug` ainda mostra os valores de `Set-Cookie`, com ou sem jar.
 
+## Tela "Rede" da janela Rust (`#19`)
+
+- Proxy, exceções, CA adicional, certificado e chave do cliente (só os caminhos, em PEM ou DER) e os cookies valem para os envios no modo HTTP real. A configuração é validada ao salvar; os certificados são relidos a cada envio.
+- Há um arquivo por workspace em `$XDG_DATA_HOME/myhttp/rede/`, identificado pelo caminho do workspace, com permissão `0600` e gravação atômica. Nada disso entra no workspace nem em exportações. Se o arquivo não puder ser lido, o envio real e a gravação ficam bloqueados.
+- URL de proxy com `@` é recusada: a senha não é gravada.
+- Cookies podem ser listados (sem o valor inteiro), apagados e desativados, com efeito imediato.
+
+Limites: não há proxy com autenticação nem chave protegida por senha; cookies de sessão somem ao fechar e, sem lista de sufixos, não são compartilhados com subdomínios; mover o workspace deixa as preferências para trás; com duas janelas no mesmo workspace, a última gravação vence; o formulário não salvo se perde ao fechar a janela, como o de ambientes.
+
 ## Envio de arquivo e multipart (`#17`)
 
 ### O que existe no transporte

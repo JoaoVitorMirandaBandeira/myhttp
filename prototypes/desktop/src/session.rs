@@ -245,6 +245,8 @@ impl Workbench {
             }
             TabKey::Scope(id) => self.scope_dirty(id, cx),
             TabKey::Environment(id) => self.environment_dirty(id, cx),
+            // A tela de rede guarda o formulário.
+            TabKey::Network => false,
         };
         if unsaved {
             self.open_dialog(
@@ -287,6 +289,7 @@ impl Workbench {
             TabKey::Request(id) => self.save_request(id, window, cx),
             TabKey::Scope(id) => self.save_scope(id, cx),
             TabKey::Environment(id) => self.save_environment(id, cx),
+            TabKey::Network => false,
         };
         if saved {
             self.close_tab(tab, cx);
@@ -296,6 +299,7 @@ impl Workbench {
     /// Descarta o rascunho e a edição; a aba de uma requisição salva volta ao arquivo.
     pub fn discard_and_close(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
         let id = match tab {
+            TabKey::Network => return,
             TabKey::Request(id) => id,
             // Fechada, a aba de pasta ou coleção é recriada do arquivo na próxima abertura.
             TabKey::Scope(_) => {

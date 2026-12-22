@@ -34,11 +34,83 @@ pub struct Summary {
     pub environments: Vec<String>,
     /// O que fica de fora ou se repete, seguido dos avisos do importador.
     pub warnings: Vec<String>,
+    /// O que parece já existir, na ordem do arquivo.
+    pub duplicates: Vec<Duplicate>,
+}
+
+/// Requisição ou ambiente importado que parece já existir. Só entra se for marcado.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Duplicate {
+    /// ID na importação.
+    id: String,
+    pub label: String,
+    slot: Slot,
+    pub selected: bool,
+}
+
+/// Onde a duplicata aparece no resumo.
+#[derive(Debug, PartialEq, Eq)]
+enum Slot {
+    Collection(usize),
+    Environment(usize),
 }
 
 impl Summary {
+    /// O arquivo não tem o que acrescentar, seja qual for a escolha.
     pub fn is_empty(&self) -> bool {
         self.collections.is_empty() && self.environments.is_empty()
+    }
+
+    pub fn select_all(&mut self, selected: bool) {
+        for duplicate in &mut self.duplicates {
+            duplicate.selected = selected;
+        }
+    }
+
+    /// IDs importados que ficam de fora. Itens novos nunca estão aqui.
+    pub fn skipped(&self) -> BTreeSet<String> {
+        self.unselected()
+            .map(|duplicate| duplicate.id.clone())
+            .collect()
+    }
+
+    /// Coleções que entram com a escolha atual, com o número de requisições.
+    pub fn entering_collections(&self) -> Vec<(&str, usize)> {
+        let mut counts: Vec<usize> = self.collections.iter().map(|(_, count)| *count).collect();
+        for duplicate in self.unselected() {
+            if let Slot::Collection(at) = duplicate.slot {
+                counts[at] -= 1;
+            }
+        }
+        self.collections
+            .iter()
+            .zip(counts)
+            .filter(|(_, count)| *count > 0)
+            .map(|((name, _), count)| (name.as_str(), count))
+            .collect()
+    }
+
+    /// Ambientes que entram com a escolha atual.
+    pub fn entering_environments(&self) -> Vec<&str> {
+        let skipped: BTreeSet<usize> = self
+            .unselected()
+            .filter_map(|duplicate| match duplicate.slot {
+                Slot::Environment(at) => Some(at),
+                Slot::Collection(_) => None,
+            })
+            .collect();
+        self.environments
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !skipped.contains(at))
+            .map(|(_, name)| name.as_str())
+            .collect()
+    }
+
+    fn unselected(&self) -> impl Iterator<Item = &Duplicate> {
+        self.duplicates
+            .iter()
+            .filter(|duplicate| !duplicate.selected)
     }
 }
 
@@ -126,10 +198,14 @@ fn openapi(import: OpenApiImport) -> Import {
     }
 }
 
-/// Acrescenta o item inteiro pela regra de reimportação do núcleo: nada é substituído e uma
-/// coleção sem requisições não entra. Devolve o ID criado.
-fn add(workspace: &mut Workspace, item: &ImportedItem) -> Result<Option<String>, String> {
-    let ids: BTreeSet<String> = match item {
+/// Acrescenta o item, menos os IDs em `skipped`, pela regra de reimportação do núcleo: nada é
+/// substituído e uma coleção sem requisições não entra. Devolve o ID criado.
+fn add(
+    workspace: &mut Workspace,
+    item: &ImportedItem,
+    skipped: &BTreeSet<String>,
+) -> Result<Option<String>, String> {
+    let mut ids: BTreeSet<String> = match item {
         ImportedItem::Collection(collection) => collection
             .requests
             .iter()
@@ -137,6 +213,7 @@ fn add(workspace: &mut Workspace, item: &ImportedItem) -> Result<Option<String>,
             .collect(),
         ImportedItem::Environment(environment) => BTreeSet::from([environment.id.clone()]),
     };
+    ids.retain(|id| !skipped.contains(id));
     workspace
         .apply_import(item, &ids)
         .map_err(|error| error.to_string())
@@ -147,20 +224,20 @@ impl Store {
     pub fn preview_import(&self, import: &Import) -> Result<Summary, String> {
         let mut added = Workspace::default();
         let mut warnings = Vec::new();
+        let mut duplicates = Vec::new();
         let (mut folders, mut requests, mut environments) = (0, 0, 0);
         for item in &import.items {
-            // Um item importado pode coincidir com vários; conta uma vez.
-            let repeated = self
+            // Um item importado pode coincidir com vários; aparece uma vez.
+            let repeated: BTreeSet<String> = self
                 .workspace
                 .find_duplicates(item)
                 .into_iter()
                 .map(|duplicate| duplicate.imported_id)
-                .collect::<BTreeSet<_>>()
-                .len();
-            let created = add(&mut added, item)?;
+                .collect();
+            let created = add(&mut added, item, &BTreeSet::new())?;
             match item {
                 ImportedItem::Collection(collection) => {
-                    requests += repeated;
+                    requests += repeated.len();
                     let copy = created.and(added.collections.last());
                     match copy {
                         Some(copy) => folders += collection.folders.len() - copy.folders.len(),
@@ -169,8 +246,39 @@ impl Store {
                             collection.name
                         )),
                     }
+                    let found = collection
+                        .requests
+                        .iter()
+                        .filter(|request| repeated.contains(&request.id));
+                    duplicates.extend(found.map(|request| {
+                        let folder = if request.folder.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", pasta \"{}\"", request.folder)
+                        };
+                        Duplicate {
+                            id: request.id.clone(),
+                            label: format!(
+                                "{} ({} em \"{}\"{folder})",
+                                request.name, request.method, collection.name
+                            ),
+                            // Com duplicatas há requisições, então a coleção acabou de entrar.
+                            slot: Slot::Collection(added.collections.len() - 1),
+                            selected: false,
+                        }
+                    }));
                 }
-                ImportedItem::Environment(_) => environments += repeated,
+                ImportedItem::Environment(environment) => {
+                    environments += repeated.len();
+                    if repeated.contains(&environment.id) {
+                        duplicates.push(Duplicate {
+                            id: environment.id.clone(),
+                            label: format!("Ambiente \"{}\"", environment.name),
+                            slot: Slot::Environment(added.environments.len() - 1),
+                            selected: false,
+                        });
+                    }
+                }
             }
         }
         if folders > 0 {
@@ -179,13 +287,13 @@ impl Store {
         if requests > 0 {
             warnings.push(format!(
                 "Requisições que parecem já existir (mesmo método, URL, pasta e nome): {requests}. \
-                 Entram como cópias; nada é substituído."
+                 Só entram as marcadas, como cópias; nada é substituído."
             ));
         }
         if environments > 0 {
             warnings.push(format!(
                 "Ambientes com o nome de um que já existe: {environments}. \
-                 Entram como cópias; nada é substituído."
+                 Só entram os marcados, como cópias; nada é substituído."
             ));
         }
         warnings.extend(import.warnings.iter().cloned());
@@ -201,16 +309,21 @@ impl Store {
                 .map(|environment| environment.name)
                 .collect(),
             warnings,
+            duplicates,
         })
     }
 
-    /// Acrescenta tudo ao fim do workspace numa única gravação, sem mudar o ambiente ativo.
-    /// Devolve o ID da primeira coleção criada.
-    pub fn import(&mut self, import: &Import) -> Result<Option<String>, String> {
+    /// Acrescenta ao fim do workspace, numa única gravação, tudo menos os IDs em `skipped`, sem
+    /// mudar o ambiente ativo. Devolve o ID da primeira coleção criada.
+    pub fn import(
+        &mut self,
+        import: &Import,
+        skipped: &BTreeSet<String>,
+    ) -> Result<Option<String>, String> {
         let mut next = self.workspace.clone();
         let mut first = None;
         for item in &import.items {
-            let created = add(&mut next, item)?;
+            let created = add(&mut next, item, skipped)?;
             if matches!(item, ImportedItem::Collection(_)) {
                 first = first.or(created);
             }

@@ -70,6 +70,22 @@ pub fn contextualize(
         return None;
     }
 
+    let safe = masker(credentials);
+    Some(AuthContext {
+        environment: safe(environment),
+        authorization: safe(authorization),
+        message: server_message(exchange, &safe),
+        challenges: exchange
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
+            .map(|(_, value)| safe(value))
+            .collect(),
+    })
+}
+
+/// Troca por `••••` cada credencial de 4 caracteres ou mais, também nas formas codificadas.
+pub fn masker(credentials: &[String]) -> impl Fn(&str) -> String + Send + Sync + use<> {
     let patterns: BTreeSet<String> = credentials
         .iter()
         .filter(|value| value.trim().chars().count() >= 4)
@@ -96,23 +112,12 @@ pub fn contextualize(
                 .join("|"),
         )
     });
-    let safe = |value: &str| match &matcher {
+    move |value: &str| match &matcher {
         Some(Ok(matcher)) => matcher.replace_all(value, "••••").into_owned(),
         // Uma credencial grande demais para o filtro não pode liberar o texto recebido.
         Some(Err(_)) if !value.is_empty() => "••••".to_owned(),
         _ => value.to_owned(),
-    };
-    Some(AuthContext {
-        environment: safe(environment),
-        authorization: safe(authorization),
-        message: server_message(exchange, safe),
-        challenges: exchange
-            .headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
-            .map(|(_, value)| safe(value))
-            .collect(),
-    })
+    }
 }
 
 fn server_message(exchange: &Exchange, safe: impl FnOnce(&str) -> String) -> Option<String> {

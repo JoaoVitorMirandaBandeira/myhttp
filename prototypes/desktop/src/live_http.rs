@@ -1,4 +1,7 @@
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use myhttp_core::{PreparedRequest, PreparedUpload};
 use myhttp_history::Outcome;
@@ -8,16 +11,18 @@ use myhttp_transport::{
 
 use crate::{
     demo::{Exchange, SendError},
+    network::{Network, PersistOnDrop},
     upload::to_upload_body,
 };
 
-static HTTP: OnceLock<Result<(HttpRuntime, Clients), TransportError>> = OnceLock::new();
+static RUNTIME: OnceLock<Result<HttpRuntime, TransportError>> = OnceLock::new();
 
+#[derive(Clone)]
 pub(crate) struct Clients {
     /// Com o limite total do transporte.
-    limited: TransportClient,
+    pub(crate) limited: TransportClient,
     /// Para arquivo e multipart: só o limite de conexão; o envio pode ser cancelado.
-    upload: TransportClient,
+    pub(crate) upload: TransportClient,
 }
 
 impl Clients {
@@ -37,19 +42,25 @@ pub async fn send(
     request: PreparedRequest,
     upload: Option<PreparedUpload>,
     cancel: CancelHandle,
+    network: Arc<Network>,
 ) -> (Outcome, Result<Exchange, SendError>) {
-    let http = HTTP
-        .get_or_init(|| {
-            Ok((
-                HttpRuntime::new()?,
-                Clients::new(TransportOptions::default())?,
-            ))
-        })
-        .as_ref();
-    match http {
-        Ok((runtime, clients)) => send_with(runtime, clients, request, upload, cancel).await,
-        Err(error) => failure(error),
-    }
+    let runtime = match RUNTIME.get_or_init(HttpRuntime::new) {
+        Ok(runtime) => runtime,
+        Err(error) => return failure(error),
+    };
+    let clients = match network.clients() {
+        Ok(clients) => clients,
+        Err(error) => {
+            let mut shown = transport_error(&error);
+            // Aqui, requisição inválida só pode ser o arquivo de rede ilegível.
+            if error.kind() == ErrorKind::InvalidRequest {
+                shown.title = "Preferências de rede ilegíveis";
+            }
+            return (Outcome::Failure(error.kind()), Err(shown));
+        }
+    };
+    let _cookies = PersistOnDrop(network);
+    send_with(runtime, &clients, request, upload, cancel).await
 }
 
 pub(crate) async fn send_with(

@@ -97,6 +97,10 @@ fn spawn_recording_server(expected: usize) -> (String, thread::JoinHandle<Record
     (format!("http://{addr}"), handle)
 }
 
+fn network() -> std::sync::Arc<crate::network::Network> {
+    std::sync::Arc::new(crate::network::Network::open(None, None))
+}
+
 #[test]
 fn multipart_and_file_round_trip_drafts_and_export_without_reading_disk() {
     let dir = TempDir::new();
@@ -355,6 +359,7 @@ fn sends_multipart_and_files_to_local_server_with_streaming() {
         prepared.request,
         prepared.upload,
         CancelHandle::new(),
+        network(),
     ))
     .1
     .ok()
@@ -374,6 +379,7 @@ fn sends_multipart_and_files_to_local_server_with_streaming() {
         prepared.request,
         prepared.upload,
         CancelHandle::new(),
+        network(),
     ))
     .1
     .ok()
@@ -388,6 +394,7 @@ fn sends_multipart_and_files_to_local_server_with_streaming() {
         prepared.request,
         prepared.upload,
         CancelHandle::new(),
+        network(),
     ))
     .1
     .ok()
@@ -699,7 +706,12 @@ fn streaming_upload_can_be_cancelled() {
         cancel_trigger.cancel();
     });
 
-    let result = block_on(live_http::send(prepared.request, prepared.upload, cancel));
+    let result = block_on(live_http::send(
+        prepared.request,
+        prepared.upload,
+        cancel,
+        network(),
+    ));
     let _ = done_tx.send(());
     let _ = server.join();
 

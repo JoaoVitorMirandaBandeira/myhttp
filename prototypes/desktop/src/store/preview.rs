@@ -274,6 +274,9 @@ impl Store {
                 detail,
             })?;
         let (auth, auth_name, auth_value) = scopes.auth(&request);
+        let mut effective = request.clone();
+        effective.auth_value.clone_from(&auth_value);
+        let secrets = scopes.secret_values(&effective);
         let workspace = scopes.with(request);
         if let Some(detail) = scopes.invalid_used(&workspace) {
             return Err(SendError {
@@ -287,6 +290,7 @@ impl Store {
             auth_name,
             auth_value,
             rows: edit.form.multipart.clone(),
+            secrets,
         })
     }
 
@@ -456,6 +460,20 @@ impl Scopes {
         }?;
         let environment = &workspace.environments.first()?.name;
         variable_name_error(&name).map(|error| format!("Ambiente \"{environment}\": {error}"))
+    }
+
+    fn secret_values(&self, request: &Request) -> Vec<String> {
+        let mut probe = blank(request);
+        probe.url = "http://localhost/".to_owned();
+        probe.body_type = BodyType::Text;
+        let mut probe = self.with(probe);
+        self.sensitive(Some(request))
+            .into_iter()
+            .filter_map(|name| {
+                resolve_text(&mut probe, format!("{{{{{name}}}}}"), |_: &str| Ok(None))
+            })
+            .filter(|value| !value.is_empty())
+            .collect()
     }
 
     fn variable_maps(&mut self) -> impl Iterator<Item = &mut Variables> {

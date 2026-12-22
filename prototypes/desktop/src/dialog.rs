@@ -10,7 +10,7 @@ use gpui_kit::{
 
 use crate::{
     TabKey, Workbench, action,
-    import::summary_view,
+    import::{Stop, stop, stops, summary_view},
     store::{Change, Import, NodeRef, Summary},
     theme::*,
 };
@@ -61,6 +61,8 @@ pub enum Dialog {
         import: Rc<Import>,
         summary: Summary,
         highlighted: usize,
+        /// Rolagem da lista de duplicatas.
+        scroll: ScrollHandle,
     },
 }
 
@@ -184,12 +186,35 @@ impl Workbench {
                     _ => {}
                 }
             }
-            Dialog::Import { import, .. } if choice == 1 => {
+            Dialog::Import {
+                import, summary, ..
+            } if choice == 1 => {
                 let import = import.clone();
+                let skipped = summary.skipped();
                 self.close_dialog(window, cx);
-                self.apply_import(&import, window, cx);
+                self.apply_import(&import, &skipped, window, cx);
             }
             _ => self.close_dialog(window, cx),
+        }
+    }
+
+    /// Enter ou espaço no que está destacado: uma resposta ou, na importação, uma duplicata.
+    fn confirm_highlighted(
+        &mut self,
+        position: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = &self.dialog else {
+            return;
+        };
+        let answers = dialog.answers().len();
+        if matches!(dialog, Dialog::Import { .. })
+            && !matches!(stop(position, answers), Stop::Answer(_))
+        {
+            self.choose_duplicates(position, answers, window, cx);
+        } else {
+            self.answer(position, window, cx);
         }
     }
 
@@ -197,13 +222,26 @@ impl Workbench {
         let Some(dialog) = &mut self.dialog else {
             return;
         };
-        let length = dialog.answers().len();
+        let answers = dialog.answers().len();
+        let length = match dialog {
+            Dialog::Import { summary, .. } => stops(answers, summary.duplicates.len()),
+            _ => answers,
+        };
         if let Dialog::Delete { highlighted, .. }
         | Dialog::Close { highlighted, .. }
         | Dialog::Import { highlighted, .. } = dialog
         {
             *highlighted = (*highlighted + if forward { 1 } else { length - 1 }) % length;
             cx.notify();
+        }
+        if let Dialog::Import {
+            highlighted,
+            scroll,
+            ..
+        } = dialog
+            && let Stop::Duplicate(row) = stop(*highlighted, answers)
+        {
+            scroll.scroll_to_item(row);
         }
     }
 
@@ -241,6 +279,7 @@ impl Workbench {
                     TabKey::Request(id) => self.drafts[id].name.read(cx).value().to_string(),
                     TabKey::Scope(id) => self.scope_name(id),
                     TabKey::Environment(id) => self.environments[id].label(cx).to_string(),
+                    TabKey::Network => "Rede".to_owned(),
                 };
                 (
                     format!("\"{name}\" tem alterações não salvas."),
@@ -299,7 +338,19 @@ impl Workbench {
                 card.child(div().text_color(rgb(TEXT_SECONDARY)).child(loss.clone()))
             }
             Dialog::Close { .. } => card,
-            Dialog::Import { summary, .. } => card.child(summary_view(summary)),
+            Dialog::Import {
+                summary, scroll, ..
+            } => card
+                .child(summary_view(summary))
+                .when(!summary.duplicates.is_empty(), |card| {
+                    card.child(self.duplicates_view(
+                        summary,
+                        answers.len(),
+                        highlighted,
+                        scroll,
+                        cx,
+                    ))
+                }),
         };
         let card = card.child(div().flex().justify_end().gap_2().children(buttons));
         let card = if matches!(dialog, Dialog::Name { .. }) {
@@ -312,7 +363,7 @@ impl Workbench {
                     cx.listener(|this, _: &PickPrevious, _, cx| this.highlight_answer(false, cx)),
                 )
                 .on_action(cx.listener(move |this, _: &PickConfirm, window, cx| {
-                    this.answer(highlighted, window, cx)
+                    this.confirm_highlighted(highlighted, window, cx)
                 }))
         };
         Some(
