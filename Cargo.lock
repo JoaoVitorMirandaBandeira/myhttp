@@ -845,6 +845,7 @@ dependencies = [
 name = "myhttp-secrets"
 version = "0.2.0"
 dependencies = [
+ "myhttp-core",
  "oo7",
  "serde",
  "serde_json",

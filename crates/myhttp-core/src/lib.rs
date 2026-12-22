@@ -1,9 +1,14 @@
+mod curl;
 mod import;
 mod organize;
 mod persistence;
 mod request;
 mod workspace;
 
+pub use curl::{
+    CurlError, CurlImport, decode_form_component, encode_form_component, import_curl,
+    is_header_name, split_curl_words, without_variables,
+};
 pub use import::{ImportError, ImportedItem, PostmanImport, import_postman, import_postman_value};
 pub use organize::{Draft, OrganizeError};
 pub use persistence::{Migration, MigrationError, SaveError, migrate_workspace};

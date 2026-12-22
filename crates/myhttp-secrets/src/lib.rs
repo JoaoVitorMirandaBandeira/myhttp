@@ -1,9 +1,11 @@
+mod curl;
 mod error;
 mod migration;
 mod redaction;
 mod reference;
 mod store;
 
+pub use curl::{CurlCopy, CurlCopyError, copy_as_curl};
 pub use error::SecretError;
 pub use migration::{
     BackupGuidance, MigrationCandidate, MigrationOutcome, MigrationPlan, SecretLocation,
