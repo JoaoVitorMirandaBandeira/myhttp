@@ -410,8 +410,8 @@ fn sanitize_disabled_variables(
     }
 }
 
-/// Esvazia parâmetros sensíveis de `params` e de `url`, e tira a credencial da autoridade da URL,
-/// sem recodificar o restante.
+/// Esvazia parâmetros sensíveis de `params`, de `url` e do `name` que for uma URL, e tira a
+/// credencial da autoridade dessas URLs, sem recodificar o restante.
 fn sanitize_query_fields(
     fields: &mut Map<String, Value>,
     auth_names: &[String],
@@ -430,6 +430,15 @@ fn sanitize_query_fields(
     if let Some(Value::String(url)) = fields.get_mut("url") {
         let location = format!("{location}.url");
         *url = sanitize_url(url.as_str(), auth_names, &location, export);
+    }
+
+    // Sem nome, o aplicativo copia a URL inteira para `name`. Só requisições têm `url`.
+    if fields.contains_key("url")
+        && let Some(Value::String(name)) = fields.get_mut("name")
+        && is_url_value(name)
+    {
+        let location = format!("{location}.name");
+        *name = sanitize_url(name.as_str(), auth_names, &location, export);
     }
 }
 

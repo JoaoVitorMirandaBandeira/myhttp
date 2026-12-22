@@ -1245,6 +1245,38 @@ fn export_handles_template_scheme_and_ignores_url_text() {
 }
 
 #[test]
+fn export_sanitizes_url_copied_to_request_name() {
+    let url = "https://u:sintetico-senha@example.invalid/?chave=sintetico-chave&sig=sintetico-sig&q=visivel";
+    let clean = "https://example.invalid/?chave=&sig=&q=visivel";
+    let doc = json!({
+        "collections": [{
+            "id": "c",
+            "name": "https://example.invalid/?token=sintetico-colecao",
+            "auth_type": "API key na URL",
+            "auth_name": "chave",
+            "requests": [
+                {"name": url, "url": url},
+                {"name": "Renovar ?token=abc", "url": ""}
+            ]
+        }],
+        "drafts": [{"collection_id": "c", "request": {"name": url, "url": url}}]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let collection = &export.document["collections"][0];
+    assert_eq!(collection["requests"][0]["name"], clean);
+    assert_eq!(export.document["drafts"][0]["request"]["name"], clean);
+    assert_eq!(collection["requests"][1]["name"], "Renovar ?token=abc");
+    assert_eq!(collection["name"], doc["collections"][0]["name"]);
+    for location in [
+        "workspace.collections[0].requests[0].name",
+        "workspace.drafts[0].request.name",
+    ] {
+        assert!(export.stripped_locations.iter().any(|l| l == location));
+    }
+}
+
+#[test]
 fn hyphenated_sensitive_variable_names_are_recognized() {
     let doc = json!({
         "version": 2,
