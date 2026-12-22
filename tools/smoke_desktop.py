@@ -46,7 +46,7 @@ IGNORED_SANDBOX_DIRS = ("home", "xdg-data", "logs")
 REQUIRED_TOOLS = ("Xvfb", "xwininfo", "xprop", "xwd", "convert")
 KEYBOARD_TOOLS = ("xdotool",)
 KEYBOARD_SCALES = (1, 2)
-KEYBOARD_STAGES = ("janela", "busca", "requisicao", "url-digitada", "salvo", "enviando", "resposta")
+KEYBOARD_STAGES = ("janela", "busca", "requisicao", "url-digitada", "salvo", "enviando", "resposta", "corpo-salvo", "corpo-enviado")
 KEYBOARD_FILTER = "status"
 KEYBOARD_NEW_PATH = "/usuarios"
 KEYBOARD_NEW_QUERY = "atalho=sknw"
@@ -55,6 +55,13 @@ KEYBOARD_NEW_URL = "http://127.0.0.1:9/usuarios?atalho=sknw"
 KEYBOARD_SHORTCUT_LETTERS = "sknw"
 KEYBOARD_URL_TABS = 19
 KEYBOARD_HTTP_TOGGLE_TABS = 2
+KEYBOARD_BODY_FILTER = "corpo"
+KEYBOARD_BODY_PATH = "/corpo"
+KEYBOARD_BODY_PREFIX = '{"chave":'
+KEYBOARD_BODY_MARKER = '"corpo-atalho"}'
+KEYBOARD_BODY_SAVED = '{"chave":  "corpo-atalho"}'
+KEYBOARD_BODY_TAB_TABS = 24
+KEYBOARD_BODY_EDITOR_TABS = 34
 # Fundo do selo de sucesso com o status 200 (SUCCESS_BG em theme.rs).
 KEYBOARD_SUCCESS_BG = 0x163A33
 KEYBOARD_TYPE_DELAY_MS = 20
@@ -98,7 +105,12 @@ def make_keyboard_workspace(base_url="http://127.0.0.1:9"):
     first.update({"id": "request-1", "name": "Requisição 1", "url": "{{baseUrl}}/inicial", "folder": "Pasta 0"})
     second = json.loads(json.dumps(first))
     second.update({"id": "request-2", "name": "Requisição 2", "url": "{{baseUrl}}/status?inicial=1"})
-    collection["requests"] = [first, second]
+    third = json.loads(json.dumps(first))
+    third.update({
+        "id": "request-3", "name": "Corpo 3", "method": "POST", "url": "{{baseUrl}}/corpo",
+        "body_type": "JSON", "body": "",
+    })
+    collection["requests"] = [first, second, third]
     doc["environments"][0]["variables"]["baseUrl"] = base_url
     return doc
 
@@ -126,14 +138,22 @@ class LocalHttpServer:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                outer._record(self.command, self.path)
-                body = json.dumps({"ok": True, "path": self.path}, ensure_ascii=False).encode("utf-8")
+            def _handle(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                outer._record(self.command, self.path, body)
+                payload = json.dumps({"ok": True, "path": self.path}, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                self._handle()
+
+            def do_POST(self):
+                self._handle()
 
             def log_message(self, _format, *_args):
                 return
@@ -155,9 +175,9 @@ class LocalHttpServer:
         self._thread.join(timeout=5)
         return False
 
-    def _record(self, method, path):
+    def _record(self, method, path, body=b""):
         with self._condition:
-            self._requests.append({"method": method, "path": path})
+            self._requests.append({"method": method, "path": path, "body": body})
             self._condition.notify_all()
 
     def reset(self):
@@ -1022,6 +1042,121 @@ def run_keyboard(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
                             }
 
                         stage("resposta", response_stage)
+
+                        saved_body = None
+
+                        def body_save_stage():
+                            nonlocal saved_body
+                            session.press("ctrl+k")
+                            before_filter, _ = wait_for_screen_stable(session)
+                            session.type_text(KEYBOARD_BODY_FILTER)
+                            _, filter_diff = wait_for_screen_change(
+                                session, before_filter, label="filtro do corpo"
+                            )
+                            before_open, _ = wait_for_screen_stable(session)
+                            session.press("Return")
+                            _, open_diff = wait_for_screen_change(
+                                session, before_open, label="abertura da requisição com corpo"
+                            )
+                            for _ in range(KEYBOARD_BODY_TAB_TABS):
+                                session.press("Tab")
+                            before_body, _ = wait_for_screen_stable(session)
+                            session.press("Return")
+                            try:
+                                _, body_diff = wait_for_screen_change(
+                                    session, before_body, label="aba Corpo pelo teclado"
+                                )
+                            except RuntimeError as error:
+                                raise RuntimeError(
+                                    f"{error} Causa provável: a contagem de "
+                                    f"{KEYBOARD_BODY_TAB_TABS} Tabs deixou o foco fora da aba Corpo."
+                                ) from error
+                            for _ in range(KEYBOARD_BODY_EDITOR_TABS):
+                                session.press("Tab")
+                            wait_for_screen_stable(session)
+                            session.type_text(KEYBOARD_BODY_PREFIX)
+                            session.press("Tab")
+                            session.type_text(KEYBOARD_BODY_MARKER)
+                            deadline = time.perf_counter() + KEYBOARD_SAVE_TIMEOUT_S
+                            session.press("ctrl+s")
+                            last_body = None
+                            while time.perf_counter() < deadline:
+                                try:
+                                    document = json.loads(ws_path.read_text(encoding="utf-8"))
+                                    request = document["collections"][0]["requests"][2]
+                                    last_body = request["body"]
+                                    if request.get("body_type") == "JSON":
+                                        if last_body == KEYBOARD_BODY_SAVED:
+                                            saved_body = last_body
+                                            return {
+                                                "request": "Corpo 3",
+                                                "body_saved": True,
+                                                "body_indented": True,
+                                                "saved_body": last_body,
+                                                "body_filter": KEYBOARD_BODY_FILTER,
+                                                "body_tab_tabs": KEYBOARD_BODY_TAB_TABS,
+                                                "body_editor_tabs": KEYBOARD_BODY_EDITOR_TABS,
+                                                "body_filter_diff_bytes": filter_diff,
+                                                "body_open_diff_bytes": open_diff,
+                                                "body_tab_diff_bytes": body_diff,
+                                            }
+                                        if last_body:
+                                            raise RuntimeError(
+                                                "O corpo salvo não tem a indentação e a marca digitadas "
+                                                "com Tab no editor: "
+                                                f"encontrado {last_body!r}, esperado {KEYBOARD_BODY_SAVED!r}."
+                                            )
+                                except (OSError, ValueError, KeyError, IndexError, TypeError):
+                                    last_body = None
+                                time.sleep(POLL_INTERVAL_S)
+                            raise RuntimeError(
+                                "O arquivo do workspace não recebeu o corpo indentado com a marca "
+                                f"após Ctrl+S (corpo encontrado: {last_body!r})."
+                            )
+
+                        stage("corpo-salvo", body_save_stage)
+
+                        def body_send_stage():
+                            document = json.loads(ws_path.read_text(encoding="utf-8"))
+                            file_body = document["collections"][0]["requests"][2]["body"]
+                            if file_body != saved_body:
+                                raise RuntimeError(
+                                    "O corpo salvo no arquivo mudou antes do envio: "
+                                    f"encontrado {file_body!r}, salvo {saved_body!r}."
+                                )
+                            baseline, error = session.capture_xwd()
+                            if not baseline:
+                                raise RuntimeError(
+                                    f"Falha ao capturar a janela antes do envio do corpo: "
+                                    f"{error or 'xwd sem saída'}."
+                                )
+                            session.press("ctrl+Return")
+                            received = server.wait_for(
+                                KEYBOARD_BODY_PATH, KEYBOARD_RESPONSE_TIMEOUT_S
+                            )
+                            expected = file_body.encode("utf-8")
+                            if received["method"] != "POST":
+                                raise RuntimeError(
+                                    "O servidor local recebeu o corpo com método "
+                                    f"{received['method']!r} em vez de POST."
+                                )
+                            if received["body"] != expected:
+                                raise RuntimeError(
+                                    "O servidor local recebeu o corpo diferente do salvo, "
+                                    f"sem a quebra de linha exata: recebido {received['body']!r}, "
+                                    f"salvo {expected!r}."
+                                )
+                            wait_for_response(session, baseline, KEYBOARD_RESPONSE_TIMEOUT_S)
+                            return {
+                                "sent": True,
+                                "server_received_path": received["path"],
+                                "server_method": received["method"],
+                                "server_body": received["body"].decode("utf-8"),
+                                "server_body_matches_saved": True,
+                                "body_has_no_extra_newline": not received["body"].endswith(b"\n"),
+                            }
+
+                        stage("corpo-enviado", body_send_stage)
                     entry["result"] = "passed"
             except RuntimeError as error:
                 entry["result"] = "failed"
