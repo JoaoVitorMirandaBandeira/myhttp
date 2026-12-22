@@ -241,6 +241,7 @@ impl Workbench {
                     TabKey::Request(id) => self.drafts[id].name.read(cx).value().to_string(),
                     TabKey::Scope(id) => self.scope_name(id),
                     TabKey::Environment(id) => self.environments[id].label(cx).to_string(),
+                    TabKey::Network => "Rede".to_owned(),
                 };
                 (
                     format!("\"{name}\" tem alterações não salvas."),

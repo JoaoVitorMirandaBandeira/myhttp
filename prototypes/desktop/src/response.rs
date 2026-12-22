@@ -88,6 +88,7 @@ impl Workbench {
                 error
             });
         let live_http = self.live_http;
+        let network = self.network.state.clone();
         let environment_id = self.active_environment;
         let mut history = HistoryEntry {
             request: id,
@@ -114,7 +115,7 @@ impl Workbench {
                 let authorization = describe_auth(&request, &auth);
                 let exchange = if live_http {
                     cx.background_executor()
-                        .spawn(live_http::send(request, request_cancel))
+                        .spawn(live_http::send(request, request_cancel, network))
                         .await?
                 } else {
                     simulate_prepared(&request)?

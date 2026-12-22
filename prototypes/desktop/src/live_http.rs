@@ -1,26 +1,35 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use myhttp_core::PreparedRequest;
-use myhttp_transport::{
-    CancelHandle, ErrorKind, HttpRuntime, TransportClient, TransportError, TransportOptions,
+use myhttp_transport::{CancelHandle, ErrorKind, HttpRuntime, TransportError};
+
+use crate::{
+    demo::{Exchange, SendError},
+    network::{Network, PersistOnDrop},
 };
 
-use crate::demo::{Exchange, SendError};
+static RUNTIME: OnceLock<Result<HttpRuntime, TransportError>> = OnceLock::new();
 
-static HTTP: OnceLock<Result<(HttpRuntime, TransportClient), TransportError>> = OnceLock::new();
-
-pub async fn send(request: PreparedRequest, cancel: CancelHandle) -> Result<Exchange, SendError> {
-    let (runtime, client) = HTTP
-        .get_or_init(|| {
-            Ok((
-                HttpRuntime::new()?,
-                TransportClient::new(TransportOptions::default())?,
-            ))
-        })
+pub async fn send(
+    request: PreparedRequest,
+    cancel: CancelHandle,
+    network: Arc<Network>,
+) -> Result<Exchange, SendError> {
+    let runtime = RUNTIME
+        .get_or_init(HttpRuntime::new)
         .as_ref()
         .map_err(transport_error)?;
+    let client = network.client().map_err(|error| {
+        let mut shown = transport_error(&error);
+        // Aqui, requisição inválida só pode ser o arquivo de rede ilegível.
+        if error.kind() == ErrorKind::InvalidRequest {
+            shown.title = "Preferências de rede ilegíveis";
+        }
+        shown
+    })?;
+    let _cookies = PersistOnDrop(network);
     runtime
-        .spawn_send(client.clone(), request, cancel)
+        .spawn_send(client, request, cancel)
         .recv_async()
         .await
         .map(Exchange::from_http)

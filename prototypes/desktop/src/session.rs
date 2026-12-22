@@ -196,8 +196,9 @@ impl Workbench {
                 unsaved
             }
             TabKey::Scope(id) => self.scope_dirty(id, cx),
-            // O ambiente continua na barra lateral com o que foi digitado.
-            TabKey::Environment(_) => false,
+            // O ambiente continua na barra lateral com o que foi digitado, e a tela de rede
+            // também guarda o formulário.
+            TabKey::Environment(_) | TabKey::Network => false,
         };
         if unsaved {
             self.open_dialog(
@@ -239,7 +240,7 @@ impl Workbench {
         let saved = match tab {
             TabKey::Request(id) => self.save_request(id, window, cx),
             TabKey::Scope(id) => self.save_scope(id, cx),
-            TabKey::Environment(_) => false,
+            TabKey::Environment(_) | TabKey::Network => false,
         };
         if saved {
             self.close_tab(tab, cx);
