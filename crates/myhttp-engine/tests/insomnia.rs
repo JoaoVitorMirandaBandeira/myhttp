@@ -72,6 +72,16 @@ fn export_command_strips_credentials_and_can_be_imported_again() {
     let request = &mut workspace.collections[0].requests[0];
     request.headers += "\n# Authorization: Bearer SEGREDO-cabecalho-desativado";
     request.params += "\n# api_key=SEGREDO-consulta-desativada";
+    request.headers += "\n# X-Api-Token: SEGREDO-token-desativado";
+    // Itens de nome comum saem como foram escritos: aqui eles passam a ter nome sensível.
+    request.params = request.params.replace("debug=", "debug_token=");
+    let form = workspace.collections[0]
+        .requests
+        .iter_mut()
+        .find(|request| request.name == "Formulário")
+        .unwrap();
+    form.body = form.body.replace("b=", "senha=");
+    form.body += "\ntoken=SEGREDO-campo-ativo";
     workspace.save(&original).unwrap();
     let before = fs::read(&original).unwrap();
 
@@ -79,11 +89,7 @@ fn export_command_strips_credentials_and_can_be_imported_again() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
-    // Itens desativados de nome comum são exportados como os ativos; o resto não pode sair.
-    let others = stdout
-        .replace("SEGREDO-parametro", "")
-        .replace("SEGREDO-campo", "");
-    assert!(!others.contains("SEGREDO"), "{stdout}");
+    assert!(!stdout.contains("SEGREDO"), "{stdout}");
     assert!(!stderr.contains("SEGREDO"), "{stderr}");
     assert!(stderr.contains("Perda: valores sensíveis removidos: "));
     assert!(stderr.contains("Perda: Há tags {% %}"));
@@ -103,10 +109,13 @@ fn export_command_strips_credentials_and_can_be_imported_again() {
         .iter()
         .find(|request| request.name == "Listar")
         .unwrap();
-    assert_eq!(
-        list.params,
-        "pagina={{pagina}}\n# debug=SEGREDO-parametro\n# api_key="
-    );
+    assert_eq!(list.params, "pagina={{pagina}}\n# debug_token=\n# api_key=");
+    let form = collection
+        .requests
+        .iter()
+        .find(|request| request.name == "Formulário")
+        .unwrap();
+    assert_eq!(form.body, "a=1\n# senha=\ntoken=");
     assert_eq!(again.environments.len(), 2);
 }
 

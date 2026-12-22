@@ -285,21 +285,25 @@ fn sanitize_document(
     }
 }
 
-/// Esvazia parâmetros sensíveis de `params` e de `url`, e tira a credencial da autoridade da URL,
-/// sem recodificar o restante.
+/// Esvazia parâmetros sensíveis de `params`, do corpo de formulário e de `url`, e tira a credencial
+/// da autoridade da URL, sem recodificar o restante.
 fn sanitize_query_fields(
     fields: &mut Map<String, Value>,
     auth_names: &[String],
     location: &str,
     export: &mut SanitizedExport,
 ) {
-    if let Some(Value::String(params)) = fields.get_mut("params") {
-        let location = format!("{location}.params");
-        let lines: Vec<String> = params
-            .split('\n')
-            .map(|line| sanitize_pair(line, false, auth_names, &location, export))
-            .collect();
-        *params = lines.join("\n");
+    // O corpo JSON e o de texto não têm campos nomeados e ficam como estão.
+    let is_form = fields.get("body_type").and_then(Value::as_str) == Some("Formulário");
+    for key in ["params"].into_iter().chain(is_form.then_some("body")) {
+        if let Some(Value::String(text)) = fields.get_mut(key) {
+            let location = format!("{location}.{key}");
+            let lines: Vec<String> = text
+                .split('\n')
+                .map(|line| sanitize_pair(line, false, auth_names, &location, export))
+                .collect();
+            *text = lines.join("\n");
+        }
     }
 
     if let Some(Value::String(url)) = fields.get_mut("url") {
@@ -439,7 +443,11 @@ fn sanitize_headers(
     location: &str,
     export: &mut SanitizedExport,
 ) {
-    let is_sensitive = |name: &str| is_sensitive_header(name, custom_headers);
+    // Em cabeçalhos o `-` faz o papel do `_` dos nomes de variáveis (`X-Access-Key`).
+    let is_sensitive = |name: &str| {
+        is_sensitive_header(name, custom_headers)
+            || is_sensitive_variable_name(&name.replace('-', "_"))
+    };
     match headers {
         Value::String(text) => {
             let mut sanitized = Vec::new();

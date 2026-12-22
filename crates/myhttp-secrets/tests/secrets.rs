@@ -831,6 +831,41 @@ fn export_removes_credentials_embedded_in_urls() {
 }
 
 #[test]
+fn export_cleans_sensitive_form_fields_only_in_form_bodies() {
+    let body = "nome=visivel\nsenha=sintetico-um\n# api_key=sintetico-dois\ntoken={{token}}\nsecret=myhttp-secret://env/X";
+    let request = |body_type: &str| json!({"body_type": body_type, "body": body});
+    let doc = json!({
+        "collections": [{"requests": [request("Formulário"), request("JSON"), request("Texto")]}],
+        "drafts": [{"request": request("Formulário")}]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    for pointer in ["/collections/0/requests/0", "/drafts/0/request"] {
+        assert_eq!(
+            export.document.pointer(pointer).unwrap()["body"],
+            "nome=visivel\nsenha=\n# api_key=\ntoken={{token}}\nsecret=myhttp-secret://env/X"
+        );
+    }
+    let requests = &export.document["collections"][0]["requests"];
+    assert_eq!(requests[1]["body"], body);
+    assert_eq!(requests[2]["body"], body);
+    assert_eq!(export.stripped_count, 4);
+    assert_eq!(export.preserved_references, 2);
+}
+
+#[test]
+fn export_removes_headers_with_sensitive_names_outside_the_fixed_list() {
+    let common = "Content-Type: application/json\n# Accept: text/plain\nUser-Agent: myhttp";
+    let doc = json!({"headers": format!(
+        "{common}\nX-Api-Token: sintetico-um\n# X-Goog-Api-Key: sintetico-dois\nX-Access-Key: sintetico-tres"
+    )});
+
+    let export = sanitize_workspace_for_export(&doc);
+    assert_eq!(export.document["headers"], common);
+    assert_eq!(export.stripped_count, 3);
+}
+
+#[test]
 fn folder_api_key_rules_reach_only_descendant_requests() {
     let url = "https://example.invalid/?id=123&outro=456";
     let headers = "X-Custom: um\nX-Outro: dois";

@@ -40,11 +40,11 @@ O fluxo em duas etapas evita sobrescrever credenciais sem revisão prévia:
 
 - `SecretValue` usa `zeroize::Zeroizing<String>` e imprime apenas `SecretValue([REDACTED])` em `Debug`.
 - `Redactor` remove ocorrências de segredos resolvidos em textos e mascara cabeçalhos sensíveis (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Api-Key`, `X-Auth-Token`) preservando apenas o esquema (`Bearer [REDACTED]`).
-- `sanitize_workspace_for_export` (`myhttp-engine --workspace <arquivo> secrets sanitize-export`) remove valores de autenticação, variáveis e cabeçalhos reconhecidos como sensíveis, inclusive em rascunhos. Em `params` e na URL, esvazia os parâmetros sensíveis e os nomeados por regras "API key na URL" da requisição, das pastas ancestrais ou da coleção (em rascunhos, de qualquer pasta da coleção). O mesmo alcance vale para "API key no header", aqui e na migração. Também remove `usuario:senha@` de URLs em `url` e em variáveis, salvo quando a senha é formada só por `{{variáveis}}`. A exportação preserva referências válidas.
+- `sanitize_workspace_for_export` (`myhttp-engine --workspace <arquivo> secrets sanitize-export`) remove valores de autenticação, variáveis e cabeçalhos reconhecidos como sensíveis, inclusive em rascunhos. Nos cabeçalhos, além da lista acima e das regras "API key no header", vale o critério dos nomes de variáveis, com `-` lido como `_` (`X-Api-Token`, `X-Access-Key`); a migração e o `Redactor` não usam esse critério. Em `params`, no corpo de formulário e na URL, esvazia os parâmetros sensíveis e os nomeados por regras "API key na URL" da requisição, das pastas ancestrais ou da coleção (em rascunhos, de qualquer pasta da coleção). O mesmo alcance vale para "API key no header", aqui e na migração. Também remove `usuario:senha@` de URLs em `url` e em variáveis, salvo quando a senha é formada só por `{{variáveis}}`. A exportação preserva referências válidas.
 
 ## Limites
 
-- O corpo da requisição não é migrado nem limpo na exportação, porque não há como distinguir credencial de dado.
+- O corpo da requisição não é migrado. Na exportação, só os campos de formulário com nome sensível são esvaziados; o corpo JSON e o de texto não são verificados, porque não há como distinguir credencial de dado.
 - A migração só lê `headers` em texto, o formato que o envio usa, e não propõe credenciais escritas em `params` ou na URL.
 - Nomes de API key escritos como `{{variável}}` em `auth_name` não são expandidos ao procurar cabeçalhos e parâmetros.
 - Uma senha com `/`, `?` ou `#` sem codificação torna a URL inválida e não é reconhecida pela exportação.
