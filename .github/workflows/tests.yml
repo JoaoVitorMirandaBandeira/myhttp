@@ -64,7 +64,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
-            libxcb1-dev libx11-dev libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+            libxcb1-dev libx11-dev libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev \
+            libegl1 xvfb xauth dbus-daemon mesa-vulkan-drivers x11-utils x11-apps imagemagick fonts-dejavu-core
       - name: Usar Rust estável
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Formatação do protótipo
@@ -73,3 +74,15 @@ jobs:
         run: cargo +stable clippy --locked --manifest-path prototypes/desktop/Cargo.toml --all-targets -- -D warnings
       - name: Testes do protótipo
         run: cargo +stable test --locked --manifest-path prototypes/desktop/Cargo.toml
+      - name: Testes do smoke da janela
+        run: /usr/bin/python3 -m unittest discover -s tests -p "test_smoke_desktop.py" -v
+      - name: Compilar protótipo em release
+        run: cargo +stable build --locked --release --manifest-path prototypes/desktop/Cargo.toml
+      - name: Smoke test e desempenho da janela
+        run: dbus-run-session -- /usr/bin/python3 tools/smoke_desktop.py prototypes/desktop/target/release/myhttp-desktop-prototype evidence-desktop
+      - name: Publicar evidências
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidencias-desktop
+          path: evidence-desktop

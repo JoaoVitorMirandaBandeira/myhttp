@@ -1,6 +1,6 @@
 # Desempenho e matriz de testes do motor
 
-Este documento registra a referência de desempenho do executável `myhttp-engine` e como reproduzir o smoke test do motor. A interface desktop ainda não abre o workspace real; por isso, as medições abaixo cobrem o motor em linha de comando, não a janela.
+Este documento registra a referência de desempenho do executável `myhttp-engine` e como reproduzir os smoke tests do motor e da janela Rust.
 
 ## Como rodar
 
@@ -48,10 +48,10 @@ O pico de RSS é o maior `ru_maxrss` do motor entre as 10 execuções medidas po
 
 ## Limites
 
-- O benchmark mede o motor de linha de comando, não a janela GPUI/GTK nem o tempo de abertura, renderização ou consumo de memória da interface. A medição da janela por tamanho de coleção fica para quando a interface abrir o workspace real.
+- Os números acima medem o motor de linha de comando (`myhttp-engine`). Para a janela GPUI (`prototypes/desktop`), `tools/smoke_desktop.py` abre o binário real no Xvfb com workspace v2 sintético, arquivo ausente e arquivo corrompido (verificando que este permanece intacto), guarda capturas PNG e mede p50/p95 da abertura e RSS em 100, 1.000 e 10.000 requisições (`smoke-desktop.json`, `benchmark-desktop.json` e `benchmark-desktop.md`).
 - Os números são desta máquina e desta compilação; não são orçamento garantido para outra distribuição, CPU ou modo de energia.
 - O smoke test cobre importação, salvamento `0600`, abertura (`inspect`/`check`) e resposta 401. Cancelamento é coberto pelo teste Rust referenciado acima, não por um comando novo na CLI.
 - O benchmark depende de `/usr/bin/time` (pacote `time`); o CI instala o pacote nos jobs `linux` e `rust`.
 - O servidor do smoke e o benchmark usam somente dados sintéticos em loopback; nenhuma credencial real é gravada nas evidências.
 
-O workflow `.github/workflows/tests.yml` mantém os jobs `linux` e `rust` e acrescenta `desktop` para formatação, Clippy e testes do protótipo Rust. O job `rust` executa o smoke test, a evidência de cancelamento e o benchmark, e publica `evidence/` como artefato.
+O workflow `.github/workflows/tests.yml` mantém os jobs `linux`, `rust` e `desktop`. O job `rust` executa o smoke test do motor, a evidência de cancelamento e o benchmark da CLI, publicando `evidencias-rust`. O job `desktop` executa formatação, Clippy, testes, compilação release e `tools/smoke_desktop.py` com Xvfb e Vulkan por software (`mesa-vulkan-drivers`), publicando `evidencias-desktop` mesmo em caso de falha.
