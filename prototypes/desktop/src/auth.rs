@@ -2,6 +2,7 @@
 
 use gpui_kit::{
     component::{
+        IndexPath,
         input::{Input, InputEvent, InputState},
         select::{Select, SelectEvent},
     },
@@ -96,6 +97,21 @@ impl AuthInputs {
         }
     }
 
+    /// Passa a usar Bearer com o token dado.
+    pub fn use_bearer(&mut self, token: &str, window: &mut Window, cx: &mut App) {
+        self.kind = AuthType::Bearer;
+        let row = AUTH_KINDS
+            .iter()
+            .position(|kind| *kind == AuthType::Bearer)
+            .unwrap_or_default();
+        self.select.update(cx, |select, cx| {
+            select.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
+        });
+        self.token.update(cx, |input, cx| {
+            input.set_value(token.to_owned(), window, cx);
+        });
+    }
+
     pub fn set(&self, fields: &AuthFields, window: &mut Window, cx: &mut App) {
         for (state, value) in [
             (&self.token, &fields.token),
@@ -107,7 +123,7 @@ impl AuthInputs {
     }
 }
 
-fn labeled(label: &'static str, state: &Entity<InputState>) -> Div {
+pub fn labeled(label: &'static str, state: &Entity<InputState>) -> Div {
     div()
         .flex_1()
         .min_w_0()
