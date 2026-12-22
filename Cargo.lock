@@ -955,6 +955,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "myhttp-oauth"
+version = "0.2.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "myhttp-core",
+ "myhttp-secrets",
+ "myhttp-transport",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "myhttp-secrets"
 version = "0.2.0"
 dependencies = [
