@@ -339,7 +339,7 @@ Dados iniciais:
 
 - **Ambientes:**
   - **Local**, com `baseUrl = http://localhost:8080` e `token = demo-token` (secreto), ativo.
-  - **Produção**, só com `baseUrl = https://api.exemplo.com`, para demonstrar o 401.
+  - **Produção**, só com `baseUrl = https://api.exemplo.com`, sem `token`; o envio de "Consultar conta" falha por variável não definida, e o 401 da simulação aparece quando há um `token` resolvido diferente de `demo-token`.
 - **Requisições** (coleção "Demo API"):
   - Pasta **Contas:** "Consultar conta" (GET `{{baseUrl}}/contas/42?expand=limites`, Bearer `{{token}}`) e "Criar conta" (POST, raw JSON).
   - Pasta **Usuários:** "Listar usuários", "Atualizar usuário" (PUT) e "Remover usuário" (DELETE).
@@ -394,7 +394,7 @@ Aplique os tokens pelo tema (`component::theme::Theme`) quando o componente expu
 - [ ] Params e URL ficam sincronizados nos dois sentidos, com a regra de linhas desativadas.
 - [ ] Linhas de Params, Cabeçalhos, form-data, urlencoded e variáveis podem ser adicionadas, editadas, desativadas e removidas.
 - [ ] Trocar de ambiente muda o destaque da URL, o aviso de variáveis ausentes, a prévia de autorização e o resultado do envio.
-- [ ] "Consultar conta" retorna 200 com **Local**, 401 com aviso usando **Produção** e erro de variável sem ambiente.
+- [ ] "Consultar conta" retorna 200 com **Local**, erro de variável com **Produção** (falta `token`) e erro de variável sem ambiente.
 - [ ] Os seis tipos de corpo mostram o editor e o Content-Type corretos e preservam o conteúdo ao trocar de tipo.
 - [ ] Enviar vira Cancelar durante o envio, e cancelar mostra o estado de envio cancelado.
 - [ ] Os itens do histórico reabrem a requisição e não expõem valores secretos.
