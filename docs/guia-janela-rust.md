@@ -63,7 +63,7 @@ Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python ne
 - Os registros ficam em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/history/`, um arquivo por workspace, com permissão `0600`. Sobrevivem ao fechar a janela. Sem diretório de dados, a seção avisa e nada é guardado.
 - Cada item mostra método, nome, status (ou a falha: DNS, conexão, proxy, TLS, tempo, redirecionamentos, tamanho, protocolo, requisição, envio ou cancelado), URL, hora, duração e ambiente.
 - Filtros por **Coleção**, **Método** e **Status** (**2xx**, **3xx**, **4xx**, **5xx** ou **Falha**). Eles se combinam.
-- **Guardar até**: 100, 500 (padrão) ou 2000 envios. **Por**: 7, 30 (padrão) ou 90 dias. Reduzir qualquer um pede confirmação, porque apaga o que passar do limite.
+- **Guardar até**: 100, 500 (padrão) ou 2000 envios. **Por**: 7, 30 (padrão) ou 90 dias. Reduzir qualquer um pede confirmação, porque apaga o que passar do limite. Os botões esperam a primeira leitura do histórico.
 - **Apagar tudo** pede confirmação. O **×** ao lado de um item apaga só ele.
 - Clicar em um item abre uma **cópia** da requisição em aba nova, para revisar. Nada é enviado nem salvo. A aba avisa **Cópia do histórico: revise antes de enviar.** e diz se o ambiente ativo é outro.
 - Corpos e respostas não são guardados. Credenciais com nome conhecido, como token ou senha, são retiradas antes de gravar. Um valor literal sob nome comum pode ficar gravado, se a janela não o conhecer como segredo.
