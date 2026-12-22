@@ -8,7 +8,7 @@ use myhttp_core::{CurlError, CurlImport, Request, import_curl};
 use crate::{
     Draft, Workbench, action,
     response::ResponseState,
-    store::{self, Form, Row, form_from_request, new_request},
+    store::{self, Form, Row, form_from_request, new_request, system_vault},
     theme::*,
 };
 
@@ -170,9 +170,10 @@ impl Workbench {
         });
     }
 
-    /// Copia a requisição como está na tela, sempre com as credenciais mascaradas.
+    /// Copia a requisição preparada como cURL, com as credenciais reais. A leitura do cofre
+    /// acontece em segundo plano, como no envio.
     pub fn copy_curl(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        // Sem isto, um "copiado" anterior continuaria na tela se esta cópia não acontecer.
+        // Sem isto, um aviso anterior continuaria na tela se esta cópia não acontecer.
         self.drafts[id].curl_notice.clear();
         // Como no envio: um verbo digitado vale, e um inválido impede a cópia.
         self.confirm_custom_method(id, window, cx);
@@ -180,19 +181,37 @@ impl Workbench {
             return;
         }
         let screen = self.screen(cx);
-        let copied = self.drafts[id]
+        let outgoing = match self.drafts[id]
             .edit(cx)
-            .and_then(|edit| self.store.copy_curl(&edit, &screen));
-        self.drafts[id].curl_notice = match copied {
-            Ok(copied) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(copied.command));
-                std::iter::once("Comando cURL copiado.".to_owned())
-                    .chain(copied.warnings)
-                    .collect()
+            .and_then(|edit| self.store.curl_outgoing(&edit, &screen))
+        {
+            Ok(outgoing) => outgoing,
+            Err(error) => {
+                self.drafts[id].curl_notice = vec![format!("Comando cURL não copiado. {error}")];
+                cx.notify();
+                return;
             }
-            Err(error) => vec![format!("Comando cURL não copiado. {error}")],
         };
-        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { outgoing.copy(system_vault()) })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(copied) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied.command));
+                        this.drafts[id].curl_notice = copied.warnings;
+                    }
+                    Err(error) => {
+                        this.drafts[id].curl_notice =
+                            vec![format!("Comando cURL não copiado. {error}")];
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Avisos e erro da última colagem ou cópia de cURL nesta aba, até serem dispensados.
