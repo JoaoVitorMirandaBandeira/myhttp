@@ -66,7 +66,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb1-dev libx11-dev libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev \
-            libegl1 xvfb xauth dbus-daemon mesa-vulkan-drivers x11-utils x11-apps imagemagick fonts-dejavu-core
+            libegl1 xvfb xauth dbus-daemon mesa-vulkan-drivers x11-utils x11-apps imagemagick fonts-dejavu-core xdotool
       - name: Usar Rust estável
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Formatação do protótipo
@@ -81,6 +81,8 @@ jobs:
         run: /usr/bin/python3 -m unittest discover -s tests -p "test_smoke_desktop.py" -v
       - name: Smoke test da janela
         run: dbus-run-session -- /usr/bin/python3 tools/smoke_desktop.py smoke prototypes/desktop/target/debug/myhttp-desktop-prototype evidence-desktop
+      - name: Fluxo de teclado da janela a 100% e 200%
+        run: dbus-run-session -- /usr/bin/python3 tools/smoke_desktop.py keyboard prototypes/desktop/target/debug/myhttp-desktop-prototype evidence-desktop
       - name: Compilar protótipo em release
         if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         run: cargo +stable build --locked --release --manifest-path prototypes/desktop/Cargo.toml
