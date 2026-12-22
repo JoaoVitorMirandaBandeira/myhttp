@@ -17,6 +17,7 @@ mod import;
 mod preview;
 mod scopes;
 mod structure;
+mod upload;
 
 pub use drafts::{DraftState, Edit, new_id};
 pub use import::{Import, Summary, read_import};
@@ -28,6 +29,7 @@ pub use scopes::{
     scope_target, uses_name,
 };
 pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef};
+pub use upload::{MultipartKind, MultipartRow, UploadPreview, UploadPreviewField, inspect_path};
 
 /// Chaves deste programa nos campos `extra` do formato v2.
 const DESCRIPTIONS: &str = "desktop_descriptions";
@@ -86,6 +88,8 @@ pub struct Form {
     pub raw_format: usize,
     pub raw: String,
     pub urlencoded: Vec<Row>,
+    pub file_path: String,
+    pub multipart: Vec<MultipartRow>,
     pub auth: AuthType,
     pub token: String,
     /// Usuário do Basic ou nome da API key.
@@ -368,8 +372,20 @@ pub fn form_from_request(request: &Request) -> Form {
     let mut headers = lines_to_rows(&request.headers, ':');
     describe(&mut headers, request, "headers");
     let mut urlencoded = Vec::new();
+    let mut file_path = String::new();
+    let mut multipart = Vec::new();
     let (body_kind, raw_format, raw) = match request.body_type {
-        BodyType::None => (BodyKind::None, 0, request.body.clone()),
+        BodyType::None => {
+            let (kind, path, rows) = upload::read_upload(request);
+            file_path = path;
+            multipart = rows;
+            let raw = if kind == BodyKind::None {
+                request.body.clone()
+            } else {
+                String::new()
+            };
+            (kind, 0, raw)
+        }
         BodyType::Json => (BodyKind::Raw, 0, request.body.clone()),
         BodyType::Text => (BodyKind::Raw, 1, request.body.clone()),
         BodyType::Form => {
@@ -390,6 +406,8 @@ pub fn form_from_request(request: &Request) -> Form {
         raw_format,
         raw,
         urlencoded,
+        file_path,
+        multipart,
         auth: request.auth_type,
         token: auth.token,
         auth_name: auth.name,
@@ -525,6 +543,7 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
     match form.body_kind {
         BodyKind::None => {
             request.body_type = BodyType::None;
+            request.upload = None;
             if raw_changed {
                 request.body = form.raw.clone();
             }
@@ -540,12 +559,14 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
                     );
                 }
             };
+            request.upload = None;
             if kind_changed || raw_changed {
                 request.body = form.raw.clone();
             }
         }
         BodyKind::UrlEncoded => {
             request.body_type = BodyType::Form;
+            request.upload = None;
             if kind_changed || content(&form.urlencoded) != content(&loaded.urlencoded) {
                 check_rows(&form.urlencoded, "corpo urlencoded", Some('='))?;
                 request.body = join_rows(&form.urlencoded, "=");
@@ -554,7 +575,17 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
                 set_descriptions(&mut request, "urlencoded", &form.urlencoded);
             }
         }
-        BodyKind::FormData | BodyKind::Binary | BodyKind::GraphQl => {
+        BodyKind::FormData | BodyKind::Binary => {
+            request.body_type = BodyType::None;
+            request.body.clear();
+            if kind_changed
+                || form.file_path != loaded.file_path
+                || form.multipart != loaded.multipart
+            {
+                request.upload = upload::write_upload(form)?;
+            }
+        }
+        BodyKind::GraphQl => {
             return Err(format!(
                 "Corpo {} ainda não pode ser salvo. A requisição não foi gravada.",
                 form.body_kind.label()
