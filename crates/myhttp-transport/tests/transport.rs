@@ -23,7 +23,7 @@ use rustls::RootCertStore;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::server::WebPkiClientVerifier;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
@@ -843,8 +843,21 @@ async fn handle_proxy_request(
             .expect("destino do túnel");
         tokio::spawn(async move {
             if let Ok(upgraded) = hyper::upgrade::on(&mut req).await {
-                let mut client_io = TokioIo::new(upgraded);
-                let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream).await;
+                // Cada sentido termina por conta própria. Quando o destino fecha, escrever nele
+                // falha, mas o que ele já enviou (como um alerta TLS) ainda precisa chegar ao
+                // cliente; o `copy_bidirectional` abortaria os dois sentidos.
+                let (mut from_client, mut to_client) = tokio::io::split(TokioIo::new(upgraded));
+                let (mut from_server, mut to_server) = upstream.split();
+                let _ = tokio::join!(
+                    async {
+                        let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+                        to_server.shutdown().await
+                    },
+                    async {
+                        let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+                        to_client.shutdown().await
+                    },
+                );
             }
         });
         return reply(StatusCode::OK);
