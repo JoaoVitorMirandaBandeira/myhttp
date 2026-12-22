@@ -3,12 +3,14 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use myhttp_core::{AuthType, Request, decode_form_component, without_variables};
+use myhttp_core::{
+    AuthType, BodyType, Environment, Request, Workspace, decode_form_component, without_variables,
+};
 use myhttp_secrets::{
     Redactor, SecretRef, is_sensitive_variable_name, sanitize_workspace_for_export,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{Execution, HistoryError, Outcome};
 
@@ -21,6 +23,10 @@ pub struct Entry {
     pub collection_name: String,
     pub request_id: String,
     pub request_name: String,
+    /// Ambiente usado no envio, para avisar ao repetir se o ativo for outro. `None` se o envio não
+    /// usou ambiente, ou em entradas gravadas antes deste campo.
+    pub environment_id: Option<String>,
+    pub environment_name: Option<String>,
     pub method: String,
     pub url: String,
     pub status: Option<u16>,
@@ -70,6 +76,7 @@ impl Entry {
         let Execution {
             collection,
             request,
+            environment,
             url,
             outcome,
             duration,
@@ -103,7 +110,13 @@ impl Entry {
         let mut sent = masked.clone();
         sent.url = redactor.redact_text(url);
 
-        let document = json!({"collections": [{
+        // Como regras de API key no topo do documento, os nomes que vêm de variável e resolvem
+        // para um parâmetro sensível são esvaziados pela própria limpeza.
+        let hidden: Vec<Value> = sensitive_variable_params(execution, &original, &masked)
+            .into_iter()
+            .map(|name| json!({"auth_type": AuthType::ApiQuery, "auth_name": name}))
+            .collect();
+        let document = json!({"folders": hidden, "collections": [{
             "id": collection.id,
             "auth_type": collection.auth_type,
             "auth_name": collection.auth_name,
@@ -147,6 +160,9 @@ impl Entry {
             collection_name: redactor.redact_text(&collection.name),
             request_id: request.id.clone(),
             request_name: copy.name.clone(),
+            environment_id: environment.map(|environment| environment.id.clone()),
+            environment_name: environment
+                .map(|environment| redactor.redact_text(&environment.name)),
             method: copy.method.trim().to_ascii_uppercase(),
             url: sent_url,
             status,
@@ -159,6 +175,81 @@ impl Entry {
             request: copy,
         })
     }
+}
+
+/// Nomes de parâmetro escritos com `{{variaveis}}`, em `params` ou na URL, que no envio viram um
+/// nome sensível. Devolve o nome como foi escrito.
+fn sensitive_variable_params(
+    execution: Execution<'_>,
+    original: &Request,
+    masked: &Request,
+) -> Vec<String> {
+    let params = masked.params.split('\n');
+    let url = masked.url.split(['?', '&', '#']).skip(1);
+    params
+        .chain(url)
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, _)| name.trim().trim_start_matches('#').trim())
+        .filter(|name| without_variables(name) != *name)
+        .filter(|name| resolves_to_sensitive(execution, original, name))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Resolve o nome com a mesma precedência do envio e o submete à limpeza de exportação. Sem
+/// conseguir resolver, considera sensível.
+fn resolves_to_sensitive(execution: Execution<'_>, original: &Request, name: &str) -> bool {
+    let mut probe = original.clone();
+    probe.method = "GET".to_owned();
+    probe.url = "https://example.invalid/".to_owned();
+    probe.headers.clear();
+    probe.params = format!("{name}=x");
+    probe.body_type = BodyType::None;
+    probe.auth_type = AuthType::None;
+
+    let mut collection = execution.collection.clone();
+    collection.requests = vec![probe];
+    let environments: Vec<Environment> = execution
+        .environment
+        .cloned()
+        .into_iter()
+        .map(|mut environment| {
+            // Um ID vazio faria o ambiente ser ignorado.
+            environment.id = "ambiente".to_owned();
+            environment
+        })
+        .collect();
+    let workspace = Workspace {
+        active_environment: environments
+            .first()
+            .map(|environment| environment.id.clone())
+            .unwrap_or_default(),
+        environments,
+        collections: vec![collection],
+        ..Workspace::default()
+    };
+    let Ok(prepared) = workspace.prepare(&original.id) else {
+        return true;
+    };
+    let Some((resolved, _)) = prepared.url.query_pairs().next() else {
+        return true;
+    };
+
+    let params = format!("{resolved}=x");
+    let collection = execution.collection;
+    let document = json!({"collections": [{
+        "auth_type": collection.auth_type,
+        "auth_name": collection.auth_name,
+        "folders": collection.folders,
+        "requests": [{
+            "folder": original.folder,
+            "auth_type": original.auth_type,
+            "auth_name": original.auth_name,
+            "params": params,
+        }],
+    }]});
+    sanitize_workspace_for_export(&document).document["collections"][0]["requests"][0]["params"]
+        != params.as_str()
 }
 
 /// Credenciais em texto claro do workspace, que o redator recebido pode não conhecer: variáveis

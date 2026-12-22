@@ -67,6 +67,8 @@ pub struct Execution<'a> {
     pub environment: Option<&'a Environment>,
     /// A URL efetivamente enviada.
     pub url: &'a str,
+    /// Momento do envio, que fica na entrada.
+    pub sent_at: SystemTime,
     pub outcome: Outcome,
     pub duration: Duration,
 }
@@ -119,7 +121,8 @@ impl History {
         Self { path: path.into() }
     }
 
-    /// Registra um envio feito em `now` e devolve o ID da entrada. O `redactor` deve conhecer os
+    /// Registra um envio e devolve o ID da entrada. `now` é o momento do registro, usado pela
+    /// retenção: uma entrada que já passou da idade máxima não fica. O `redactor` deve conhecer os
     /// segredos resolvidos para o envio.
     pub fn record(
         &self,
@@ -127,7 +130,7 @@ impl History {
         redactor: &Redactor,
         now: SystemTime,
     ) -> Result<u64, HistoryError> {
-        let entry = Entry::new(execution, redactor, millis(now))?;
+        let entry = Entry::new(execution, redactor, millis(execution.sent_at))?;
         file::update(&self.path, |store| {
             let id = store.push(entry);
             store.prune(millis(now));

@@ -64,6 +64,7 @@ fn record(
                 request: &request,
                 environment: None,
                 url: &request.url,
+                sent_at: now,
                 outcome,
                 duration: Duration::from_millis(15),
             },
@@ -336,6 +337,7 @@ fn credenciais_e_corpo_nao_chegam_ao_arquivo() {
                 request: &request,
                 environment: None,
                 url: "https://usuario:sintetico-userinfo@example.invalid/sintetico-caminho?chave=sintetico-enviado&api_key=sintetico-enviado2&q=visivel",
+                sent_at: at(1),
                 outcome: response(200),
                 duration: Duration::ZERO,
             },
@@ -391,6 +393,7 @@ fn sobra_de_usuario_sai_e_nome_de_api_key_fica() {
                     request: &request,
                     environment: None,
                     url: &request.url,
+                    sent_at: at(1),
                     outcome: response(200),
                     duration: Duration::ZERO,
                 },
@@ -433,6 +436,7 @@ fn segredo_codificado_na_url_enviada_nao_e_gravado() {
                     request: &request,
                     environment: None,
                     url,
+                    sent_at: at(1),
                     outcome: response(200),
                     duration: Duration::ZERO,
                 },
@@ -473,6 +477,7 @@ fn segredo_codificado_na_url_do_workspace_nao_e_gravado() {
                     request: &request,
                     environment: None,
                     url: sent,
+                    sent_at: at(1),
                     outcome: response(200),
                     duration: Duration::ZERO,
                 },
@@ -514,6 +519,7 @@ fn credencial_em_texto_claro_expandida_na_url_nao_e_gravada() {
                     request: &request,
                     environment: Some(&environment),
                     url,
+                    sent_at: at(1),
                     outcome: response(200),
                     duration: Duration::ZERO,
                 },
@@ -574,6 +580,7 @@ fn repetir_devolve_rascunho_com_variaveis_sem_sobrescrever_a_original() {
                 request: &original,
                 environment: None,
                 url: "https://example.invalid/itens",
+                sent_at: at(1),
                 outcome: response(200),
                 duration: Duration::ZERO,
             },
@@ -608,6 +615,158 @@ fn repetir_devolve_rascunho_com_variaveis_sem_sobrescrever_a_original() {
 }
 
 #[test]
+fn parametro_com_nome_vindo_de_variavel_sensivel_e_limpo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.json");
+    let history = History::new(&path);
+    let collection = collection(
+        "c",
+        json!({
+            "variables": {
+                "parametro": "access_token",
+                "indireto": "{{parametro}}",
+                "cabecalho": "X-API-Key",
+                "regra": "chave",
+                "sobreposto": "pagina",
+                "local": "propria",
+                "neutro": "pagina"
+            },
+            "folders": [
+                {"id": "f", "path": "H", "auth_type": "API key na URL", "auth_name": "chave"}
+            ]
+        }),
+    );
+    let environment: Environment = serde_json::from_value(json!({
+        "id": "e", "name": "Local", "variables": {"sobreposto": "senha"}
+    }))
+    .unwrap();
+    let request = request(json!({
+        "folder": "H",
+        "auth_type": "API key na URL",
+        "auth_name": "propria",
+        "url": "https://example.invalid/a?{{parametro}}=sintetico-1&{{neutro}}=1#/rota?{{indireto}}=sintetico-2",
+        "params": "{{parametro}}=sintetico-3\n# {{indireto}}=sintetico-4\n{{cabecalho}}=sintetico-5\n{{regra}}=sintetico-6\n{{sobreposto}}=sintetico-7\npre_{{parametro}}=sintetico-8\n{{local}}=sintetico-9\n{{parametro}}={{valor}}\n{{neutro}}=2"
+    }));
+    history
+        .record(
+            Execution {
+                collection: &collection,
+                request: &request,
+                environment: Some(&environment),
+                url: "https://example.invalid/a?access_token=sintetico-1&pagina=1",
+                sent_at: at(1),
+                outcome: response(200),
+                duration: Duration::ZERO,
+            },
+            &Redactor::default(),
+            at(1),
+        )
+        .unwrap();
+
+    assert!(!fs::read_to_string(&path).unwrap().contains("sintetico"));
+    let entry = entries(&history).remove(0);
+    assert!(entry.redacted);
+    let draft = entry.draft();
+    assert_eq!(
+        draft.url,
+        "https://example.invalid/a?{{parametro}}=&{{neutro}}=1#/rota?{{indireto}}="
+    );
+    assert_eq!(
+        draft.params,
+        "{{parametro}}=\n# {{indireto}}=\n{{cabecalho}}=\n{{regra}}=\n{{sobreposto}}=\npre_{{parametro}}=\n{{local}}=\n{{parametro}}={{valor}}\n{{neutro}}=2"
+    );
+}
+
+#[test]
+fn entrada_guarda_o_ambiente_do_envio() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.json");
+    let history = History::new(&path);
+    record(&history, "c", "GET", response(200), at(1));
+    let collection = collection("c", json!({}));
+    let environment: Environment = serde_json::from_value(json!({
+        "id": "producao", "name": "Produção sintetico", "variables": {}
+    }))
+    .unwrap();
+    let request = request(json!({}));
+    history
+        .record(
+            Execution {
+                collection: &collection,
+                request: &request,
+                environment: Some(&environment),
+                url: &request.url,
+                sent_at: at(2),
+                outcome: response(200),
+                duration: Duration::ZERO,
+            },
+            &Redactor::new(["sintetico".into()]),
+            at(2),
+        )
+        .unwrap();
+
+    let [with, without] = &entries(&history)[..] else {
+        panic!("duas entradas");
+    };
+    assert_eq!(with.environment_id.as_deref(), Some("producao"));
+    assert_eq!(
+        with.environment_name.as_deref(),
+        Some("Produção [REDACTED]")
+    );
+    assert_eq!(
+        (&without.environment_id, &without.environment_name),
+        (&None, &None)
+    );
+
+    // Um arquivo gravado antes destes campos continua sendo lido.
+    let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for entry in file["entries"].as_array_mut().unwrap() {
+        let fields = entry.as_object_mut().unwrap();
+        fields.remove("environment_id");
+        fields.remove("environment_name");
+    }
+    fs::write(&path, file.to_string()).unwrap();
+    let old = entries(&history);
+    assert_eq!(old.len(), 2);
+    assert!(old.iter().all(|entry| entry.environment_id.is_none()));
+}
+
+#[test]
+fn retencao_usa_o_momento_do_registro_e_nao_o_do_envio() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = History::new(dir.path().join("h.json"));
+    let retention = Retention {
+        max_entries: 500,
+        max_age: DAY,
+    };
+    history.set_retention(retention, at(0)).unwrap();
+    record(&history, "c", "GET", response(200), at(0));
+
+    // Pelo momento do envio a primeira ainda ficaria; pelo do registro, já venceu.
+    let collection = collection("c", json!({}));
+    let request = request(json!({}));
+    let sent_at = at(0) + DAY / 2;
+    let second = history
+        .record(
+            Execution {
+                collection: &collection,
+                request: &request,
+                environment: None,
+                url: &request.url,
+                sent_at,
+                outcome: response(200),
+                duration: DAY / 2,
+            },
+            &Redactor::default(),
+            at(0) + DAY + Duration::from_millis(1),
+        )
+        .unwrap();
+
+    assert_eq!(ids(&history), [second]);
+    assert_eq!(entries(&history)[0].at(), sent_at);
+}
+
+#[test]
 fn arquivo_corrompido_ou_de_outra_versao_nao_e_sobrescrito() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("h.json");
@@ -619,6 +778,7 @@ fn arquivo_corrompido_ou_de_outra_versao_nao_e_sobrescrito() {
         request: &request,
         environment: None,
         url: &request.url,
+        sent_at: at(1),
         outcome: response(200),
         duration: Duration::ZERO,
     };
