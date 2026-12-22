@@ -1,7 +1,8 @@
 mod collection;
 mod junit;
+mod secrets_apply;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use myhttp_core::{
 };
 use myhttp_secrets::{
     LinuxKeyringStore, Redactor, SECRET_REF_PREFIX, SanitizedExport, SecretRef, SecretResolver,
-    SecretStore, VaultStatus, plan_workspace_migration, sanitize_workspace_for_export,
+    SecretStore, VaultStatus, sanitize_workspace_for_export,
 };
 use myhttp_transport::{
     CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, MultipartField, RedirectPolicy,
@@ -182,6 +183,24 @@ fn command() -> Command {
                     Command::new("plan")
                         .about("Lista credenciais em texto claro e orientações de backup sem expor valores.")
                         .arg(Arg::new("json").long("json").action(ArgAction::SetTrue)),
+                )
+                .subcommand(
+                    Command::new("apply")
+                        .about("Grava no cofre as credenciais aprovadas e as troca por referências; sem IDs nem --all, só mostra o plano.")
+                        .arg(
+                            Arg::new("ids")
+                                .value_name("ID")
+                                .help("IDs mostrados por `secrets plan`; use aspas se houver espaços.")
+                                .num_args(0..)
+                                .action(ArgAction::Append),
+                        )
+                        .arg(
+                            Arg::new("all")
+                                .long("all")
+                                .help("Aprova todas as credenciais do plano.")
+                                .action(ArgAction::SetTrue)
+                                .conflicts_with("ids"),
+                        ),
                 )
                 .subcommand(
                     Command::new("sanitize-export")
@@ -479,28 +498,30 @@ fn run_secrets(root_args: &ArgMatches, options: &ArgMatches) -> Result<(), Strin
             Ok(())
         }
         Some(("plan", sub)) => {
-            let path = require_workspace_path(root_args)?;
-            let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
-            let plan =
-                plan_workspace_migration(&bytes, Some(path)).map_err(|err| err.to_string())?;
+            let plan = secrets_apply::read_plan(require_workspace_path(root_args)?)?;
             if sub.get_flag("json") {
                 let encoded = serde_json::to_string_pretty(&plan).map_err(|err| err.to_string())?;
                 println!("{encoded}");
             } else {
-                println!(
-                    "{} credencial(is) para revisar, {} já migrada(s).",
-                    plan.candidates.len(),
-                    plan.already_migrated
-                );
-                for candidate in &plan.candidates {
-                    println!(
-                        "- {} -> {} ({})",
-                        candidate.id, candidate.suggested_ref, candidate.masked_preview
-                    );
-                }
-                println!("{}", plan.backup_guidance.summary);
+                secrets_apply::print_plan(&plan, &mut std::io::stdout())
+                    .map_err(|err| err.to_string())?;
             }
             Ok(())
+        }
+        Some(("apply", sub)) => {
+            let ids: BTreeSet<String> = sub
+                .get_many::<String>("ids")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            secrets_apply::apply(
+                require_workspace_path(root_args)?,
+                &ids,
+                sub.get_flag("all"),
+                || Ok(Box::new(LinuxKeyringStore::new()?)),
+                &mut std::io::stdout(),
+            )
         }
         Some(("sanitize-export", _)) => {
             let sanitized = read_sanitized(require_workspace_path(root_args)?)?;
