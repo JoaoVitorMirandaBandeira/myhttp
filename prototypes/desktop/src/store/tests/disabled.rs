@@ -261,7 +261,7 @@ fn variables_of_disabled_rows_are_not_resolved() {
 }
 
 #[test]
-fn a_draft_keeps_a_saved_credential_that_was_disabled_and_redacts_a_new_one() {
+fn a_draft_keeps_a_disabled_credential_and_a_typed_one() {
     let (dir, mut store) = with(|request| request.headers = "Authorization: Bearer literal".into());
     let mut edit = tab(&store);
     edit.form.headers[0].enabled = false;
@@ -275,7 +275,7 @@ fn a_draft_keeps_a_saved_credential_that_was_disabled_and_redacts_a_new_one() {
 
     edit.form.headers[0].value = "Bearer novo".into();
     let states = store.store_drafts(std::slice::from_ref(&edit)).unwrap();
-    assert!(matches!(states[0], DraftState::Redacted(_)), "{states:?}");
+    assert_eq!(states, [DraftState::Stored], "{states:?}");
     let recovered = open(&dir.file()).recover_drafts().0;
-    assert_eq!(recovered[0].request.headers, "# Authorization:");
+    assert_eq!(recovered[0].request.headers, "# Authorization: Bearer novo");
 }

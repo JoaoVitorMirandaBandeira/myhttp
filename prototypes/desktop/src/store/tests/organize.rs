@@ -522,7 +522,7 @@ fn an_unreadable_drafts_field_is_kept_and_does_not_block_saving() {
 }
 
 #[test]
-fn a_draft_redacts_an_unsaved_literal_secret_and_warns_on_recovery() {
+fn a_draft_keeps_an_unsaved_literal_secret_and_gives_it_back() {
     let (dir, mut store) = opened();
     let mut next = store.workspace().clone();
     next.collections[0].requests[1].auth_type = AuthType::Bearer;
@@ -537,26 +537,87 @@ fn a_draft_redacts_an_unsaved_literal_secret_and_warns_on_recovery() {
     tab.form.token = "novo-token".into();
     tab.form.headers = vec![Row::new("Authorization", "Bearer novo")];
     let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
-    assert!(matches!(states[0], DraftState::Redacted(_)), "{states:?}");
+    assert_eq!(states, [DraftState::Stored], "{states:?}");
 
+    // O arquivo guarda o valor digitado; a requisição salva não muda.
     let bytes = fs::read_to_string(dir.file()).unwrap();
-    assert!(!bytes.contains("novo-token"));
-    assert!(!bytes.contains("Bearer novo"));
-    assert!(bytes.contains("salvo"));
+    assert!(bytes.contains("novo-token"));
+    assert!(bytes.contains("Bearer novo"));
     let saved = &store.workspace().collections[0].requests[1];
     assert_eq!(saved.auth_value, "salvo");
     assert_eq!(saved.headers, "Authorization: Bearer antigo");
 
     let reopened = open(&dir.file());
     let (recovered, notice) = reopened.recover_drafts();
+    assert_eq!(notice, None);
     assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0].request.auth_value, "");
-    assert_eq!(recovered[0].request.headers, "Authorization:");
+    assert_eq!(recovered[0].request.auth_value, "novo-token");
+    assert_eq!(recovered[0].request.headers, "Authorization: Bearer novo");
     assert!(!recovered[0].request.extra.contains_key(REDACTED_DRAFT));
-    assert!(
-        notice.unwrap().contains("não voltou no rascunho"),
-        "aviso curto na recuperação"
-    );
+
+    let (_store, tab, notice) = recovered_tab(&dir);
+    assert_eq!(notice, None);
+    assert_eq!(tab.form.token, "novo-token");
+    assert_eq!(tab.form.headers[0].value, "Bearer novo");
+}
+
+#[test]
+fn a_draft_gives_back_each_credential_as_it_was_typed() {
+    // Troca de tipo nos dois sentidos e token diferente do salvo: o que volta é o digitado.
+    let cases = [
+        (AuthType::Bearer, AuthType::Bearer),
+        (AuthType::Basic, AuthType::Basic),
+        (AuthType::Basic, AuthType::Bearer),
+        (AuthType::Bearer, AuthType::Basic),
+    ];
+    for (saved_kind, kind) in cases {
+        let (dir, mut store) = opened();
+        let mut next = store.workspace().clone();
+        next.collections[0].requests[1].auth_type = saved_kind;
+        next.collections[0].requests[1].auth_name = "ana".into();
+        next.collections[0].requests[1].auth_value = "salvo".into();
+        store.write(next).unwrap();
+
+        let mut tab = changed(&store, (0, 1));
+        tab.form.auth = kind;
+        if kind == AuthType::Bearer {
+            tab.form.token = "novo-token".into();
+        } else {
+            tab.form.auth_name = "bia".into();
+            tab.form.auth_value = "senha-nova".into();
+        }
+        let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+        assert_eq!(states, [DraftState::Stored], "{saved_kind:?} -> {kind:?}");
+
+        let (_store, tab, notice) = recovered_tab(&dir);
+        assert_eq!(notice, None, "{saved_kind:?} -> {kind:?}");
+        assert_eq!(tab.form.auth, kind);
+        if kind == AuthType::Bearer {
+            assert_eq!(tab.form.token, "novo-token", "{saved_kind:?} -> {kind:?}");
+        } else {
+            assert_eq!(tab.form.auth_name, "bia", "{saved_kind:?} -> {kind:?}");
+            assert_eq!(
+                tab.form.auth_value, "senha-nova",
+                "{saved_kind:?} -> {kind:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_request_draft_keeps_a_cookie_header() {
+    let (dir, mut store) = opened();
+    let mut form = form_from_request(&new_request());
+    form.headers = vec![Row::new("Cookie", "sid=abc")];
+    let tab = edit(None, form);
+    let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    assert_eq!(states, [DraftState::Stored]);
+
+    let (recovered, notice) = open(&dir.file()).recover_drafts();
+    assert_eq!(notice, None);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].slot, None);
+    assert_eq!(recovered[0].request.headers, "Cookie: sid=abc");
 }
 
 /// Reabre o arquivo e monta a aba do primeiro rascunho, como a janela faz.
@@ -576,6 +637,49 @@ fn recovered_tab(dir: &TempDir) -> (Store, Edit, Option<String>) {
     tab.request_id = item.request.id.clone();
     tab.base = Some(item.request);
     (store, tab, notice)
+}
+
+/// Grava o rascunho da aba como a versão anterior: o token ou os cabeçalhos retirados saem
+/// vazios e o marcador `desktop_redacted_draft` diz quais foram.
+fn old_draft(store: &mut Store, tab: &Edit, auth: bool, headers: &[&str]) {
+    store.store_drafts(std::slice::from_ref(tab)).unwrap();
+    let mut next = store.workspace().clone();
+    let draft = next
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|draft| draft.id == tab.draft_id)
+        .unwrap();
+    let mut request = draft.request;
+    if auth {
+        request.auth_value.clear();
+    }
+    request.headers = request
+        .headers
+        .split('\n')
+        .map(|line| match line.split_once(':') {
+            Some((key, _))
+                if headers
+                    .iter()
+                    .any(|name| key.trim().eq_ignore_ascii_case(name)) =>
+            {
+                format!("{key}:")
+            }
+            _ => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    request.extra.insert(
+        REDACTED_DRAFT.to_owned(),
+        json!({ "auth": auth, "headers": headers }),
+    );
+    next.save_draft(myhttp_core::Draft {
+        id: tab.draft_id.clone(),
+        collection_id: tab.collection_id.clone(),
+        request,
+    })
+    .unwrap();
+    store.write(next).unwrap();
 }
 
 #[test]
@@ -611,8 +715,8 @@ fn a_recovered_draft_keeps_the_saved_value_when_only_the_type_or_name_changes() 
 }
 
 #[test]
-fn the_redaction_warning_stays_until_the_field_is_filled_or_the_tab_saved() {
-    // O token salvo vazio deixa o rascunho sem o segredo igual à requisição.
+fn an_old_draft_keeps_the_marker_until_the_tab_is_saved() {
+    // Rascunho da versão anterior: o token ou o cabeçalho ficou vazio no arquivo, com o marcador.
     for header in [false, true] {
         let (dir, mut store) = opened();
         let mut next = store.workspace().clone();
@@ -625,15 +729,20 @@ fn the_redaction_warning_stays_until_the_field_is_filled_or_the_tab_saved() {
         } else {
             tab.form.token = "novo-token".into();
         }
-        let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
-        assert!(matches!(states[0], DraftState::Redacted(_)), "{states:?}");
+        let retired: &[&str] = if header { &["Authorization"] } else { &[] };
+        old_draft(&mut store, &tab, !header, retired);
 
         for _ in 0..2 {
             let (mut store, tab, notice) = recovered_tab(&dir);
-            assert!(notice.unwrap().contains("não voltou no rascunho"));
-            // Nada na tela se perderia, então o fechamento não é segurado.
+            assert_eq!(notice, None);
+            // Guardar de novo, sem salvar a requisição, mantém o marcador no arquivo.
             let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
             assert_eq!(states, [DraftState::Stored]);
+            let draft = &store.workspace().list_drafts().unwrap()[0].request;
+            assert!(
+                draft.extra.contains_key(REDACTED_DRAFT),
+                "cabeçalho: {header}"
+            );
         }
 
         let (mut store, mut tab, _) = recovered_tab(&dir);
@@ -654,17 +763,19 @@ fn the_redaction_warning_stays_until_the_field_is_filled_or_the_tab_saved() {
 }
 
 #[test]
-fn saving_a_tab_recovered_without_the_secret_ends_the_warning() {
+fn saving_a_tab_recovered_with_the_typed_secret_writes_it() {
     let (dir, mut store) = opened();
     let mut tab = changed(&store, (0, 1));
     tab.form.auth = AuthType::Bearer;
     tab.form.token = "novo-token".into();
-    store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    assert_eq!(states, [DraftState::Stored]);
 
     let (mut store, tab, notice) = recovered_tab(&dir);
-    assert!(notice.is_some());
+    assert_eq!(notice, None);
     store.save_edit(&tab, Active::Keep).unwrap();
     let saved = &store.workspace().collections[0].requests[1];
+    assert_eq!(saved.auth_value, "novo-token");
     assert!(!saved.extra.contains_key(REDACTED_DRAFT));
     assert!(open(&dir.file()).recover_drafts().0.is_empty());
 }
@@ -728,11 +839,11 @@ fn a_reference_typed_over_a_missing_credential_does_not_erase_it_on_save() {
     let mut tab = edit(Some((0, 1)), form_at(&store, 0, 1));
     tab.form.token = "novo-token".into();
     tab.form.headers = vec![Row::new("X-Api-Key", "chave-nova")];
-    store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    old_draft(&mut store, &tab, true, &["X-Api-Key"]);
 
-    // Digitar referências no lugar do que foi retirado: o aviso some, mas o arquivo não muda.
+    // Digitar referências no lugar do que foi retirado: o arquivo não muda.
     let (mut store, mut tab, notice) = recovered_tab(&dir);
-    assert!(notice.is_some());
+    assert_eq!(notice, None);
     tab.form.token = "{{token}}".into();
     tab.form.headers[0].value = "{{chave}}".into();
     store.store_drafts(std::slice::from_ref(&tab)).unwrap();
@@ -752,7 +863,7 @@ fn a_reference_typed_over_a_missing_credential_does_not_erase_it_on_save() {
 }
 
 #[test]
-fn a_draft_redacts_a_literal_mixed_with_references() {
+fn a_draft_keeps_a_literal_mixed_with_references() {
     let (dir, mut store) = opened();
     let mut tab = changed(&store, (0, 1));
     tab.form.auth = AuthType::Bearer;
@@ -765,14 +876,24 @@ fn a_draft_redacts_a_literal_mixed_with_references() {
         Row::new("X-Secret", "{{a}} {{b}}"),
     ];
     let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
-    assert!(matches!(states[0], DraftState::Redacted(_)), "{states:?}");
+    assert_eq!(states, [DraftState::Stored], "{states:?}");
 
     let bytes = fs::read_to_string(dir.file()).unwrap();
-    assert!(!bytes.contains("literal-"), "{bytes}");
+    assert!(bytes.contains("literal-um{{x}}"), "{bytes}");
     let draft = &store.workspace().list_drafts().unwrap()[0].request;
-    assert_eq!(draft.auth_value, "");
+    assert!(draft.auth_value.contains("literal-um{{x}}"));
+    assert!(
+        draft
+            .headers
+            .contains("Authorization: Bearer literal-dois{{x}}")
+    );
     assert!(draft.headers.contains("Proxy-Authorization: basic {{x}}"));
     assert!(draft.headers.contains("X-Secret: {{a}} {{b}}"));
+
+    let (_store, tab, notice) = recovered_tab(&dir);
+    assert_eq!(notice, None);
+    assert_eq!(tab.form.token, "Bearer literal-um{{x}}");
+    assert_eq!(tab.form.headers[0].value, "Bearer literal-dois{{x}}");
 }
 
 #[test]
@@ -793,7 +914,7 @@ fn saving_a_recovered_tab_keeps_the_redacted_credentials_still_empty() {
         let mut tab = edit(Some((0, 1)), form_at(&store, 0, 1));
         tab.form.token = "token-novo".into();
         tab.form.headers = vec![Row::new("X-Api-Key", "chave-nova")];
-        store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+        old_draft(&mut store, &tab, true, &["X-Api-Key"]);
 
         let (mut store, mut tab, _) = recovered_tab(&dir);
         tab.form.auth = kind;
