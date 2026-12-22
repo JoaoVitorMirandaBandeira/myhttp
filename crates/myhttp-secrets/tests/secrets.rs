@@ -927,3 +927,107 @@ fn export_redacts_inherited_api_headers_in_requests_and_drafts() {
         "X-Custom: publico"
     );
 }
+
+#[test]
+fn export_uses_the_rules_of_the_collection_that_now_holds_a_moved_draft_request() {
+    let request = json!({
+        "id": "r",
+        "url": "https://example.invalid/?original=sintetico-um&atual=sintetico-dois&livre=visivel"
+    });
+    let doc = json!({
+        "collections": [
+            {"id": "orig", "auth_type": "API key na URL", "auth_name": "original", "requests": []},
+            {"id": "atual", "auth_type": "API key na URL", "auth_name": "atual",
+             "requests": [{"id": "r"}]}
+        ],
+        "drafts": [{"id": "d", "collection_id": "orig", "request": request}]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    assert_eq!(
+        export.document["drafts"][0]["request"]["url"],
+        "https://example.invalid/?original=&atual=&livre=visivel"
+    );
+    assert_eq!(export.stripped_count, 2);
+}
+
+#[test]
+fn export_removes_sensitive_query_values_from_urls_stored_in_variables() {
+    let doc = json!({
+        "collections": [{
+            "id": "c",
+            "auth_type": "API key na URL",
+            "auth_name": "chave",
+            "variables": {
+                "baseUrl": "https://example.invalid/?chave=sintetico-um&token=sintetico-dois&q=visivel",
+                "outra": "https://example.invalid/?token=sintetico-tres&q=visivel",
+                "texto": "prefixo https://example.invalid/?token=sintetico-quatro"
+            }
+        }],
+        "environments": [{
+            "id": "e",
+            "variables": {
+                "baseUrl": "https://example.invalid/?chave=sintetico-cinco&api_key=sintetico-seis&q=visivel",
+                "valor": "sintetico-nao-url"
+            }
+        }]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let variables = &export.document["collections"][0]["variables"];
+    assert_eq!(
+        variables["baseUrl"],
+        "https://example.invalid/?chave=&token=&q=visivel"
+    );
+    assert_eq!(
+        variables["outra"],
+        "https://example.invalid/?token=&q=visivel"
+    );
+    assert_eq!(
+        variables["texto"],
+        "prefixo https://example.invalid/?token=sintetico-quatro"
+    );
+    // Fora de uma coleção, valem só os nomes sensíveis padrão.
+    let environment = &export.document["environments"][0]["variables"];
+    assert_eq!(
+        environment["baseUrl"],
+        "https://example.invalid/?chave=sintetico-cinco&api_key=&q=visivel"
+    );
+    assert_eq!(environment["valor"], "sintetico-nao-url");
+    assert_eq!(export.stripped_count, 4);
+}
+
+#[test]
+fn export_clears_disabled_and_secret_desktop_variables() {
+    let doc = json!({
+        "version": 2,
+        "desktop_disabled_variables": [
+            {"name": "token", "value": "sintetico-um", "secret": false},
+            {"name": "publico", "value": "sintetico-dois", "secret": true},
+            {"name": "publico", "value": "sintetico-tres", "secret": false},
+            {"name": "referencia", "value": "myhttp-secret://env/CI_TOKEN", "secret": true}
+        ],
+        "desktop_secret_variables": ["baseUrl"],
+        "environments": [{
+            "id": "e",
+            "variables": {
+                "baseUrl": "https://example.invalid",
+                "token": "sintetico-quatro",
+                "publico": "sintetico-cinco"
+            }
+        }]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let disabled = &export.document["desktop_disabled_variables"];
+    assert_eq!(disabled[0]["value"], "");
+    assert_eq!(disabled[1]["value"], "");
+    assert_eq!(disabled[2]["value"], "sintetico-tres");
+    assert_eq!(disabled[3]["value"], "myhttp-secret://env/CI_TOKEN");
+    let variables = &export.document["environments"][0]["variables"];
+    assert_eq!(variables["baseUrl"], "");
+    assert_eq!(variables["token"], "");
+    assert_eq!(variables["publico"], "sintetico-cinco");
+    assert_eq!(export.stripped_count, 4);
+    assert_eq!(export.preserved_references, 1);
+}

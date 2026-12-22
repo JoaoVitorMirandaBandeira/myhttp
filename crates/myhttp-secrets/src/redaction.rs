@@ -116,15 +116,46 @@ pub fn sanitize_workspace_for_export(document: &Value) -> SanitizedExport {
     let collections = document["collections"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
+    let secret_names = desktop_secret_names(document);
     sanitize_document(
         &mut sanitized,
         "workspace",
         &mut export,
         &mut ApiKeyNames::default(),
         collections,
+        &secret_names,
     );
     export.document = sanitized;
     export
+}
+
+/// Nomes listados como secretos pela janela Rust, em `desktop_secret_variables`.
+fn desktop_secret_names(document: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    collect_secret_names(document, &mut names);
+    names
+}
+
+fn collect_secret_names(node: &Value, names: &mut Vec<String>) {
+    match node {
+        Value::Array(items) => {
+            for item in items {
+                collect_secret_names(item, names);
+            }
+        }
+        Value::Object(fields) => {
+            if let Some(list) = fields
+                .get("desktop_secret_variables")
+                .and_then(Value::as_array)
+            {
+                names.extend(list.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
+            for value in fields.values() {
+                collect_secret_names(value, names);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) const API_HEADER_RULE: &str = "API key no header";
@@ -172,6 +203,7 @@ fn is_ancestor_folder(path: &str, request_folder: &str) -> bool {
 }
 
 /// Nomes que um rascunho pode herdar: os da coleção dele ou, sem vínculo confiável, os de todas.
+/// Se a requisição citada saiu da coleção original, valem também as regras da coleção atual.
 pub(crate) fn draft_rule_names(
     draft: &Map<String, Value>,
     collections: &[Value],
@@ -179,12 +211,33 @@ pub(crate) fn draft_rule_names(
 ) -> Vec<String> {
     let id = draft.get("collection_id").and_then(Value::as_str);
     let known = id.is_some() && collections.iter().any(|c| c["id"].as_str() == id);
+    let request_id = draft["request"]["id"].as_str().filter(|id| !id.is_empty());
+    let moved = known
+        && request_id.is_some_and(|request_id| {
+            collections
+                .iter()
+                .find(|c| c["id"].as_str() == id)
+                .is_none_or(|c| !collection_holds_request(c, request_id))
+        });
     collections
         .iter()
-        .filter(|c| !known || c["id"].as_str() == id)
+        .filter(|c| {
+            !known
+                || c["id"].as_str() == id
+                || (moved
+                    && request_id.is_some_and(|request_id| collection_holds_request(c, request_id)))
+        })
         .filter_map(Value::as_object)
         .flat_map(|fields| rule_names(fields, rule, None))
         .collect()
+}
+
+fn collection_holds_request(collection: &Value, request_id: &str) -> bool {
+    collection["requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|request| request["id"].as_str() == Some(request_id))
 }
 
 fn sanitize_document(
@@ -193,6 +246,7 @@ fn sanitize_document(
     export: &mut SanitizedExport,
     names: &mut ApiKeyNames,
     collections: &[Value],
+    secret_names: &[String],
 ) {
     match node {
         Value::Array(items) => {
@@ -203,6 +257,7 @@ fn sanitize_document(
                     export,
                     names,
                     collections,
+                    secret_names,
                 );
             }
         }
@@ -246,21 +301,26 @@ fn sanitize_document(
                         if let Some(variables) = value.as_object_mut() {
                             for (name, variable) in variables {
                                 let location = format!("{location}.{name}");
-                                sanitize_value(
-                                    variable,
-                                    is_sensitive_variable_name(name),
-                                    &location,
-                                    export,
-                                );
-                                // Uma URL base guardada em variável também pode levar a senha.
+                                let sensitive = is_sensitive_variable_name(name)
+                                    || secret_names.iter().any(|secret| secret == name);
+                                sanitize_value(variable, sensitive, &location, export);
+                                // Uma URL guardada em variável também pode levar credenciais.
                                 if let Value::String(text) = variable
-                                    && let Some(stripped) = strip_userinfo(text)
+                                    && SecretRef::parse(text).is_err()
+                                    && is_url_value(text)
                                 {
-                                    *text = stripped;
-                                    record_removal(&location, export);
+                                    *text = sanitize_url(
+                                        text.as_str(),
+                                        &names.query,
+                                        &location,
+                                        export,
+                                    );
                                 }
                             }
                         }
+                    }
+                    "desktop_disabled_variables" => {
+                        sanitize_disabled_variables(value, &location, export)
                     }
                     "requests" if !request_names.is_empty() => {
                         let requests = value.as_array_mut().into_iter().flatten();
@@ -268,20 +328,55 @@ fn sanitize_document(
                             requests.zip(&mut request_names).enumerate()
                         {
                             let location = format!("{location}[{index}]");
-                            sanitize_document(request, &location, export, names, collections);
+                            sanitize_document(
+                                request,
+                                &location,
+                                export,
+                                names,
+                                collections,
+                                secret_names,
+                            );
                         }
                     }
                     "headers" => sanitize_headers(value, &names.headers, &location, export),
                     "auth_value" | "token" | "password" | "api_key" => {
                         sanitize_value(value, true, &location, export);
                     }
-                    _ => sanitize_document(value, &location, export, names, collections),
+                    _ => sanitize_document(
+                        value,
+                        &location,
+                        export,
+                        names,
+                        collections,
+                        secret_names,
+                    ),
                 }
             }
             names.headers.truncate(inherited_headers);
             names.query.truncate(inherited_query);
         }
         _ => {}
+    }
+}
+
+/// Esvazia o valor de variáveis desativadas marcadas como secretas ou com nome sensível.
+fn sanitize_disabled_variables(value: &mut Value, location: &str, export: &mut SanitizedExport) {
+    let Some(entries) = value.as_array_mut() else {
+        return;
+    };
+    for (index, entry) in entries.iter_mut().enumerate() {
+        let Some(fields) = entry.as_object_mut() else {
+            continue;
+        };
+        let sensitive = fields.get("secret").and_then(Value::as_bool) == Some(true)
+            || fields
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(is_sensitive_variable_name);
+        if let Some(value) = fields.get_mut("value") {
+            let location = format!("{location}[{index}].value");
+            sanitize_value(value, sensitive, &location, export);
+        }
     }
 }
 
@@ -304,32 +399,54 @@ fn sanitize_query_fields(
 
     if let Some(Value::String(url)) = fields.get_mut("url") {
         let location = format!("{location}.url");
-        let mut query_part = |query: &str, in_fragment: bool| {
-            let pairs: Vec<String> = query
-                .split('&')
-                .map(|pair| sanitize_pair(pair, in_fragment, auth_names, &location, export))
-                .collect();
-            pairs.join("&")
-        };
-        let (address, fragment) = match url.split_once('#') {
-            Some((address, fragment)) => (address, Some(fragment)),
-            None => (url.as_str(), None),
-        };
-        let mut sanitized = match address.split_once('?') {
-            Some((base, query)) => format!("{base}?{}", query_part(query, false)),
-            None => address.to_owned(),
-        };
-        // O fragmento também pode levar credenciais, como em `#access_token=...`.
-        if let Some(fragment) = fragment {
-            sanitized.push('#');
-            sanitized.push_str(&query_part(fragment, true));
-        }
-        if let Some(stripped) = strip_userinfo(&sanitized) {
-            sanitized = stripped;
-            record_removal(&location, export);
-        }
-        *url = sanitized;
+        *url = sanitize_url(url.as_str(), auth_names, &location, export);
     }
+}
+
+/// Esvazia parâmetros sensíveis da URL e tira a credencial da autoridade, sem recodificar o restante.
+fn sanitize_url(
+    url: &str,
+    auth_names: &[String],
+    location: &str,
+    export: &mut SanitizedExport,
+) -> String {
+    let mut query_part = |query: &str, in_fragment: bool| {
+        let pairs: Vec<String> = query
+            .split('&')
+            .map(|pair| sanitize_pair(pair, in_fragment, auth_names, location, export))
+            .collect();
+        pairs.join("&")
+    };
+    let (address, fragment) = match url.split_once('#') {
+        Some((address, fragment)) => (address, Some(fragment)),
+        None => (url, None),
+    };
+    let mut sanitized = match address.split_once('?') {
+        Some((base, query)) => format!("{base}?{}", query_part(query, false)),
+        None => address.to_owned(),
+    };
+    // O fragmento também pode levar credenciais, como em `#access_token=...`.
+    if let Some(fragment) = fragment {
+        sanitized.push('#');
+        sanitized.push_str(&query_part(fragment, true));
+    }
+    if let Some(stripped) = strip_userinfo(&sanitized) {
+        sanitized = stripped;
+        record_removal(location, export);
+    }
+    sanitized
+}
+
+/// Indica que o valor inteiro é uma URL com esquema, e não texto com uma URL no meio.
+fn is_url_value(value: &str) -> bool {
+    let value = value.trim();
+    value.split_once("://").is_some_and(|(scheme, rest)| {
+        !scheme.is_empty()
+            && !rest.is_empty()
+            && !scheme.contains(|character: char| {
+                character.is_whitespace() || matches!(character, '/' | '?' | '#')
+            })
+    })
 }
 
 /// Devolve a URL sem `usuario:senha@`, ou `None` quando não há o que remover. Credenciais
