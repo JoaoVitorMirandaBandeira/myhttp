@@ -5,6 +5,7 @@
 //! repetida aqui.
 
 use std::{
+    cell::LazyCell,
     collections::{BTreeMap, HashMap, HashSet},
     sync::LazyLock,
 };
@@ -13,7 +14,7 @@ use myhttp_core::{
     AuthType, BodyType, Collection, Environment, PrepareError, PreparedRequest, Request, Scope,
     Workspace,
 };
-use regex::Regex;
+use regex::{Captures, Regex};
 
 use super::{
     Edit, EnvForm, NodeRef, ScopeForm, Store, apply_scope, collect_variables, drafts, new_request,
@@ -61,11 +62,21 @@ pub fn sensitive_name(name: &str) -> bool {
     SENSITIVE_PARTS.iter().any(|part| name.contains(part))
 }
 
-/// Nomes referenciados num texto, com a mesma expressão do núcleo.
-fn references(text: &str) -> impl Iterator<Item = &str> {
-    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\{\{\s*([^{}]+?)\s*\}\}").expect("expressão de variável válida")
+/// A mesma expressão do núcleo.
+static REFERENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{\{\s*([^{}]+?)\s*\}\}").expect("expressão de variável válida"));
+
+/// Como `sensitive_name`, sobre o nome de cabeçalho já resolvido. Um nome que não resolve
+/// pode ser o de uma credencial, e conta como sensível.
+pub fn sensitive_header<'a>(name: &str, value: impl Fn(&str) -> Option<&'a str>) -> bool {
+    let resolved = REFERENCE.replace_all(name, |capture: &Captures<'_>| {
+        value(capture[1].trim()).map_or_else(|| capture[0].to_owned(), str::to_owned)
     });
+    resolved.contains("{{") || sensitive_name(&resolved)
+}
+
+/// Nomes referenciados num texto.
+fn references(text: &str) -> impl Iterator<Item = &str> {
     REFERENCE
         .captures_iter(text)
         .filter_map(|capture| Some(capture.get(1)?.as_str().trim()))
@@ -368,9 +379,13 @@ impl Scopes {
                         .filter_map(|line| line.split_once('=')),
                 )
                 .chain(query_pairs(&request.url));
+            // Só resolve as variáveis se algum nome usar uma.
+            let values = LazyCell::new(|| self.values(false, None));
             fields.extend(
                 pairs
-                    .filter(|(name, _)| sensitive_name(name))
+                    .filter(|(name, _)| {
+                        sensitive_header(name, |variable| values.get(variable).map(String::as_str))
+                    })
                     .map(|(_, value)| value),
             );
         }

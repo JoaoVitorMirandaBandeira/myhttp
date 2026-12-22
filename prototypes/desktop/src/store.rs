@@ -18,7 +18,7 @@ mod scopes;
 mod structure;
 
 pub use drafts::{DraftState, Edit, new_id};
-pub use preview::{EffectiveAuth, Inspected, Screen, sensitive_name};
+pub use preview::{EffectiveAuth, Inspected, Screen, sensitive_header, sensitive_name};
 pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
     scope_target, uses_name,
@@ -37,6 +37,20 @@ pub struct Row {
     pub value: String,
     pub description: String,
     pub enabled: bool,
+    /// Chave ou valor digitados na tabela, e não na URL. Não é gravado.
+    pub from_table: bool,
+}
+
+/// A tabela é refeita quando o texto de origem muda. Um par que continua igual mantém a
+/// origem que tinha; os outros ficam com `default`.
+pub fn keep_origins(previous: &[Row], next: &mut [Row], default: bool) {
+    let mut left: Vec<&Row> = previous.iter().collect();
+    for row in next {
+        row.from_table = left
+            .iter()
+            .position(|old| old.key == row.key && old.value == row.value)
+            .map_or(default, |at| left.remove(at).from_table);
+    }
 }
 
 impl Row {
@@ -46,6 +60,7 @@ impl Row {
             value: value.to_owned(),
             description: String::new(),
             enabled: true,
+            from_table: false,
         }
     }
 
@@ -235,10 +250,17 @@ fn decode_outside_references(text: &str) -> Option<String> {
     }
 }
 
-/// Divide a URL da tela em endereço e `params`. A partir da primeira linha com variável
-/// cuja chave já estava em `params`, a query volta para lá, na mesma ordem. O que já
-/// estava escrito na URL do arquivo continua cru.
-fn split_params(url: &str, original: &Request) -> Result<(String, String), String> {
+/// Divide a URL da tela em endereço e `params`. Vai para `params` a linha com variável que
+/// veio da tabela ou cuja chave já estava lá, e os literais novos depois da primeira delas.
+/// O que foi escrito direto na URL, agora ou no arquivo, continua cru.
+///
+/// `from_table` e a ordem devolvida, que é a das linhas depois de gravadas, contam só as
+/// linhas não vazias da query.
+fn split_params(
+    url: &str,
+    original: &Request,
+    from_table: &[bool],
+) -> Result<(String, String, Vec<usize>), String> {
     let has_reference = |text: &str| text.contains("{{");
     let keys: Vec<String> = lines_to_rows(&original.params, '=')
         .into_iter()
@@ -246,20 +268,33 @@ fn split_params(url: &str, original: &Request) -> Result<(String, String), Strin
         .collect();
     let written = encode_outside_references(&original.url, unsafe_in_url);
     let mut written: Vec<_> = query_pairs(&written).collect();
-    let rows: Vec<_> = query_pairs(url).collect();
-    let first = rows.iter().position(|&(key, value)| {
-        if let Some(at) = written.iter().position(|&pair| pair == (key, value)) {
-            written.remove(at);
-            return false;
-        }
-        (has_reference(key) || has_reference(value))
-            && decode_outside_references(key).is_some_and(|key| keys.contains(&key))
-    });
-    let Some(first) = first else {
-        return Ok((url.to_owned(), String::new()));
-    };
+    let mut kept = Vec::new();
     let mut params = Vec::new();
-    for &(key, value) in &rows[first..] {
+    let (mut kept_order, mut params_order) = (Vec::new(), Vec::new());
+    let mut seen = 0;
+    for (key, value) in query_pairs(url) {
+        let at = (!key.is_empty() || !value.is_empty()).then_some(seen);
+        seen += usize::from(at.is_some());
+        let typed_in_table = at.is_some_and(|at| from_table.get(at) == Some(&true));
+        let written_at = written.iter().position(|&pair| pair == (key, value));
+        if let Some(at) = written_at {
+            written.remove(at);
+        }
+        let reference = has_reference(key) || has_reference(value);
+        let raw = written_at.is_some()
+            || (reference
+                && !(typed_in_table
+                    || decode_outside_references(key).is_some_and(|key| keys.contains(&key))));
+        // Antes da primeira linha de `params`, os literais também ficam na URL.
+        if raw || (!reference && params.is_empty()) {
+            kept.push(if value.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{key}={value}")
+            });
+            kept_order.extend(at);
+            continue;
+        }
         let decoded = decode_outside_references(key).zip(decode_outside_references(value));
         let (key, value) = decoded
             .filter(|(key, value)| {
@@ -271,22 +306,18 @@ fn split_params(url: &str, original: &Request) -> Result<(String, String), Strin
                 format!("O parâmetro \"{key}\" não pode ser gravado junto dos que usam variáveis.")
             })?;
         params.push(format!("{key}={value}"));
+        params_order.extend(at);
     }
+    if params.is_empty() {
+        return Ok((url.to_owned(), String::new(), kept_order));
+    }
+    kept_order.append(&mut params_order);
     let (head, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
     let base = head.split_once('?').map_or(head, |(base, _)| base);
-    let kept = rows[..first]
-        .iter()
-        .map(|&(key, value)| {
-            if value.is_empty() {
-                key.to_owned()
-            } else {
-                format!("{key}={value}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("&");
+    let kept = kept.join("&");
     let glue = if kept.is_empty() { "" } else { "?" };
-    Ok((format!("{base}{glue}{kept}{fragment}"), params.join("\n")))
+    let url = format!("{base}{glue}{kept}{fragment}");
+    Ok((url, params.join("\n"), kept_order))
 }
 
 fn describe(rows: &mut [Row], request: &Request, list: &str) {
@@ -440,6 +471,8 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
         request.method = form.method.clone();
     }
 
+    // As linhas na ordem em que o arquivo as devolverá, que é a das descrições.
+    let mut params = form.params.clone();
     if form.url != loaded.url || content(&form.params) != content(&loaded.params) {
         check_rows(&form.params, "parâmetros", None)?;
         let table = content(&form.params)
@@ -464,10 +497,15 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
             let suffix = original.url.find('?').map_or("", |at| &original.url[at..]);
             request.url = encode_outside_references(base, unsafe_in_url) + suffix;
         } else {
-            // A query passa a ficar na URL, para não sair duplicada. Só volta para `params`
-            // o que veio de lá com variável, que o núcleo codifica depois de resolver.
+            // A query passa a ficar na URL, para não sair duplicada. Só vai para `params` o
+            // que tem variável e não foi escrito na URL, para o núcleo codificar depois de
+            // resolver.
             let url = encode_outside_references(form.url.trim(), unsafe_in_url);
-            (request.url, request.params) = split_params(&url, original)?;
+            let rows: Vec<&Row> = form.params.iter().filter(|row| !row.is_blank()).collect();
+            let from_table: Vec<bool> = rows.iter().map(|row| row.from_table).collect();
+            let order;
+            (request.url, request.params, order) = split_params(&url, original, &from_table)?;
+            params = order.into_iter().map(|at| rows[at].clone()).collect();
         }
     }
 
@@ -531,7 +569,7 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
     }
 
     for (list, new, old) in [
-        ("params", &form.params, &loaded.params),
+        ("params", &params, &loaded.params),
         ("headers", &form.headers, &loaded.headers),
     ] {
         if descriptions(new) != descriptions(old) {

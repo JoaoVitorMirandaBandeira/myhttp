@@ -26,12 +26,7 @@ impl Workbench {
     }
 
     /// Valor final das variáveis da requisição, com a precedência do núcleo.
-    pub fn effective_values(
-        &self,
-        id: usize,
-        masked: bool,
-        cx: &App,
-    ) -> HashMap<SharedString, SharedString> {
+    pub fn effective_values(&self, id: usize, cx: &App) -> HashMap<SharedString, SharedString> {
         let draft = &self.drafts[id];
         let Ok(scopes) = self.store.scopes(
             draft.slot,
@@ -41,12 +36,8 @@ impl Workbench {
         ) else {
             return HashMap::new();
         };
-        let request = draft
-            .edit(cx)
-            .ok()
-            .and_then(|edit| self.store.edited(&edit).ok());
         scopes
-            .values(masked, request.as_ref())
+            .values(false, None)
             .into_iter()
             .map(|(name, value)| (name.into(), value.into()))
             .collect()

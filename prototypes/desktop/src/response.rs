@@ -69,12 +69,18 @@ pub struct HistoryEntry {
 }
 
 impl Workbench {
-    pub fn send(&mut self, cx: &mut Context<Self>) {
+    pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.current_request() else {
             return;
         };
+        if matches!(self.drafts[id].response, ResponseState::Sending(_)) {
+            return;
+        }
+        // Um verbo digitado e ainda não confirmado é o que se envia; se for inválido, nada
+        // é enviado e o motivo fica na barra.
+        self.confirm_custom_method(id, window, cx);
         let draft = &self.drafts[id];
-        if matches!(draft.response, ResponseState::Sending(_)) {
+        if draft.editing_custom_method {
             return;
         }
         let environment_name = self.environment_name(cx);
@@ -107,9 +113,7 @@ impl Workbench {
         let mode = if self.live_http {
             SendMode::Http(prepared)
         } else {
-            SendMode::Simulated(
-                prepared.and_then(|request| simulate_prepared(&request, &environment_name)),
-            )
+            SendMode::Simulated(prepared.and_then(|request| simulate_prepared(&request)))
         };
         let send_context = SendContext {
             environment: self.active_environment,

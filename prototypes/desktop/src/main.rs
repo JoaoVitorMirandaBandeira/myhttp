@@ -31,7 +31,6 @@ use gpui_kit::{
         input::{Escape as InputEscape, Input, InputEvent, InputState},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         select::{Select, SelectEvent, SelectItem, SelectState},
-        tooltip::Tooltip,
         window_paddings,
     },
     prelude::*,
@@ -219,6 +218,22 @@ pub fn try_update_method(
     }
 }
 
+/// Confirma o texto do campo de verbo personalizado, se ele estiver aberto. Salvar e enviar
+/// passam por aqui: um verbo inválido mantém o campo aberto e impede os dois.
+fn commit_method(
+    editing: &mut bool,
+    current: &mut HttpMethod,
+    error_slot: &mut Option<String>,
+    candidate: &str,
+) -> Result<bool, MethodError> {
+    if !*editing {
+        return Ok(false);
+    }
+    let changed = try_update_method(current, error_slot, candidate)?;
+    *editing = false;
+    Ok(changed)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MethodChoice {
     Verb(HttpMethod),
@@ -336,7 +351,7 @@ impl Draft {
                     this.touch(index, cx);
                 }
                 InputEvent::PressEnter { .. } if this.active == Some(TabKey::Request(index)) => {
-                    this.send(cx)
+                    this.send(window, cx)
                 }
                 InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
@@ -669,7 +684,7 @@ impl Workbench {
                 {
                     self.cancel(cx);
                 } else {
-                    self.send(cx);
+                    self.send(window, cx);
                 }
             }
             "s" => self.save_current(window, cx),
@@ -1210,10 +1225,12 @@ impl Workbench {
         }
         let candidate = self.drafts[index].custom_method_input.read(cx).value();
         let draft = &mut self.drafts[index];
-        if let Ok(changed) =
-            try_update_method(&mut draft.method, &mut draft.method_error, &candidate)
-        {
-            draft.editing_custom_method = false;
+        if let Ok(changed) = commit_method(
+            &mut draft.editing_custom_method,
+            &mut draft.method,
+            &mut draft.method_error,
+            &candidate,
+        ) {
             let select = draft.method_select.clone();
             if changed {
                 self.touch(index, cx);
@@ -1406,8 +1423,7 @@ impl Workbench {
         };
         let sending = matches!(draft.response, ResponseState::Sending(_));
         let url = draft.url.read(cx).value();
-        let resolved = resolve(&url, &self.effective_values(request_id, false, cx));
-        let url_tip = resolve(&url, &self.effective_values(request_id, true, cx)).text;
+        let resolved = resolve(&url, &self.effective_values(request_id, cx));
         let missing = resolved.missing;
         let styled_url = !resolved.references.is_empty()
             && !draft.url.read(cx).focus_handle(cx).is_focused(window);
@@ -1597,9 +1613,6 @@ impl Workbench {
                                                 .children(segments),
                                         )
                                     })
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(url_tip.clone()).build(window, cx)
-                                    })
                                     .child(
                                         Input::new(&draft.url)
                                             .appearance(false)
@@ -1642,11 +1655,11 @@ impl Workbench {
                             })
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if sending { "Cancelar" } else { "Enviar" })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if matches!(this.draft().response, ResponseState::Sending(_)) {
                                     this.cancel(cx);
                                 } else {
-                                    this.send(cx);
+                                    this.send(window, cx);
                                 }
                             })),
                     ),
@@ -1722,7 +1735,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.touch(id, cx);
-        self.pair_editor_mut(id, kind).sync_masks(window, cx);
         if kind == PairKind::Params
             && let Some(query) = self.pair_editor(id, kind).url_query(cx)
         {
@@ -1734,6 +1746,16 @@ impl Workbench {
             }
         }
         cx.notify();
+    }
+
+    /// O nome de um cabeçalho pode vir de uma variável, que muda fora do editor: as
+    /// máscaras são refeitas a cada desenho.
+    fn sync_header_masks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.current_request() else {
+            return;
+        };
+        let values = self.effective_values(id, cx);
+        self.drafts[id].headers.sync_masks(&values, window, cx);
     }
 
     fn authorization(&self, cx: &Context<Self>) -> Div {
@@ -1825,6 +1847,7 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_header_masks(window, cx);
         let client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
         let padding = window_paddings(window);
         let viewport = window.viewport_size();
@@ -1833,7 +1856,7 @@ impl Render for Workbench {
         let side_by_side = self.side_by_side && !narrow;
         let missing_url = self.current_request().is_some_and(|id| {
             let url = self.drafts[id].url.read(cx).value();
-            !resolve(&url, &self.effective_values(id, false, cx))
+            !resolve(&url, &self.effective_values(id, cx))
                 .missing
                 .is_empty()
         });
@@ -2206,7 +2229,28 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpMethod, try_update_method};
+    use super::{HttpMethod, commit_method, try_update_method};
+
+    #[test]
+    fn a_typed_verb_is_committed_before_it_is_used() {
+        let mut current = HttpMethod::parse("GET").unwrap();
+        let mut error = None;
+        let mut editing = true;
+
+        assert!(commit_method(&mut editing, &mut current, &mut error, "GET /").is_err());
+        assert!(editing, "um verbo inválido não pode liberar o envio");
+        assert_eq!(current.as_str(), "GET");
+        assert!(error.is_some());
+
+        assert!(commit_method(&mut editing, &mut current, &mut error, "head").unwrap());
+        assert!(!editing);
+        assert_eq!(current.as_str(), "HEAD");
+        assert!(error.is_none());
+
+        // Com o campo fechado, o texto que sobrou nele não vale.
+        assert!(!commit_method(&mut editing, &mut current, &mut error, "put").unwrap());
+        assert_eq!(current.as_str(), "HEAD");
+    }
 
     #[test]
     fn parses_and_normalizes_preset_and_custom_http_methods() {

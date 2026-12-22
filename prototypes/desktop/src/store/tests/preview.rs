@@ -1,7 +1,11 @@
 //! Envio, inspeção e escopos.
 
 use super::{
-    super::preview::{MASK, UsedVariable},
+    super::{
+        keep_origins,
+        preview::{MASK, UsedVariable},
+        sensitive_header,
+    },
     *,
 };
 
@@ -205,6 +209,168 @@ fn a_reference_written_in_the_url_stays_raw_when_params_has_the_same_key() {
     let edit = with_url(&store, "fim=1", "fim=2");
     let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
     assert_eq!(sent.url.query(), Some("q=x&y=1&q=a%26b&fim=2"));
+}
+
+/// Acrescenta um par ao fim da URL e da tabela; `from_table` diz por onde ele entrou.
+fn appended(store: &Store, key: &str, value: &str, from_table: bool) -> Edit {
+    let mut edit = tab(store, 0);
+    edit.form.url = format!("{}&{key}={value}", edit.form.url);
+    edit.form.params.push(Row {
+        from_table,
+        ..Row::new(key, value)
+    });
+    edit
+}
+
+#[test]
+fn a_pair_created_in_the_table_is_encoded_and_one_typed_in_the_url_stays_raw() {
+    let (dir, mut store) = scoped();
+    let mut next = store.workspace().clone();
+    let request = &mut next.collections[0].requests[0];
+    request.url = "http://localhost/a?fixo=1".into();
+    request.params = "".into();
+    request.variables.insert("valor".into(), "a&b".into());
+    store.write(next).unwrap();
+    let query = |store: &Store, edit: &Edit| {
+        let sent = store.prepare(edit, &screen(store)).ok().unwrap();
+        sent.url.query().unwrap().to_owned()
+    };
+
+    let typed = appended(&store, "q", "{{valor}}", false);
+    assert_eq!(query(&store, &typed), "fixo=1&q=a&b");
+    let created = appended(&store, "q", "{{valor}}", true);
+    assert_eq!(query(&store, &created), "fixo=1&q=a%26b");
+
+    store.save_edit(&created, Active::Keep).unwrap();
+    let store = open(&dir.file());
+    let saved = &store.workspace().collections[0].requests[0];
+    assert_eq!(saved.url, "http://localhost/a?fixo=1");
+    assert_eq!(saved.params, "q={{valor}}");
+    assert_eq!(query(&store, &tab(&store, 0)), "fixo=1&q=a%26b");
+}
+
+#[test]
+fn a_renamed_pair_goes_to_params_without_taking_the_raw_ones_along() {
+    let (dir, mut store) = scoped();
+    let mut next = store.workspace().clone();
+    let request = &mut next.collections[0].requests[0];
+    request.url = "http://localhost/a".into();
+    request.params = "q={{valor}}".into();
+    request.variables.insert("valor".into(), "a&b".into());
+    request.variables.insert("cru".into(), "x&y=1".into());
+    store.write(next).unwrap();
+
+    // `q` vira `r` na tabela; depois dele, `b` é digitado na URL.
+    let mut edit = with_url(&store, "q={{valor}}", "r={{valor}}&b={{cru}}&fim=1");
+    edit.form.params[0].from_table = true;
+    for row in &mut edit.form.params {
+        row.description = format!("sobre {}", row.key);
+    }
+    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
+    assert_eq!(sent.url.query(), Some("b=x&y=1&r=a%26b&fim=1"));
+
+    // Gravar e enviar de novo o que ficou na tela não muda nada.
+    store.save_edit(&edit, Active::Keep).unwrap();
+    let store = open(&dir.file());
+    let saved = &store.workspace().collections[0].requests[0];
+    assert_eq!(saved.url, "http://localhost/a?b={{cru}}");
+    assert_eq!(saved.params, "r={{valor}}\nfim=1");
+    // A ordem mudou ao gravar, e cada descrição acompanhou o seu parâmetro.
+    let reopened = tab(&store, 0).form.params;
+    assert_eq!(reopened.len(), 3);
+    for row in reopened {
+        assert_eq!(row.description, format!("sobre {}", row.key));
+    }
+    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
+    assert_eq!(sent.url.query(), Some("b=x&y=1&r=a%26b&fim=1"));
+}
+
+#[test]
+fn literals_of_the_file_url_stay_raw_after_a_pair_that_goes_to_params() {
+    let (dir, mut store) = scoped();
+    let mut next = store.workspace().clone();
+    let request = &mut next.collections[0].requests[0];
+    request.url = "http://localhost/a?a=1&flag&p=%FF".into();
+    request.params = "".into();
+    request.variables.insert("valor".into(), "a&b".into());
+    store.write(next).unwrap();
+
+    let mut edit = with_url(&store, "a=1", "a={{valor}}");
+    edit.form.params[0].from_table = true;
+    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
+    assert_eq!(sent.url.query(), Some("flag&p=%FF&a=a%26b"));
+
+    store.save_edit(&edit, Active::Keep).unwrap();
+    let store = open(&dir.file());
+    let saved = &store.workspace().collections[0].requests[0];
+    assert_eq!(saved.url, "http://localhost/a?flag&p=%FF");
+    assert_eq!(saved.params, "a={{valor}}");
+}
+
+#[test]
+fn a_rebuilt_table_keeps_where_each_pair_was_typed() {
+    let previous = [
+        Row::new("q", "1"),
+        Row {
+            from_table: true,
+            ..Row::new("q", "1")
+        },
+    ];
+    let next = || {
+        [
+            Row::new("q", "1"),
+            Row::new("q", "1"),
+            Row::new("novo", "2"),
+        ]
+    };
+    for default in [false, true] {
+        let mut rows = next();
+        keep_origins(&previous, &mut rows, default);
+        assert_eq!(rows.map(|row| row.from_table), [false, true, default]);
+    }
+}
+
+#[test]
+fn a_header_name_is_judged_after_its_variables_are_resolved() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    let variables = &mut screen.environment.as_mut().unwrap().variables;
+    for (name, value) in [
+        ("cabecalho", "Authorization"),
+        ("sufixo", "Api-Key"),
+        ("indireto", "{{cabecalho}}"),
+        ("comum", "Accept"),
+        ("cred", "muito-secreto"),
+    ] {
+        variables.push(Variable {
+            name: name.into(),
+            value: value.into(),
+            enabled: true,
+            secret: false,
+        });
+    }
+    for (header_name, masked) in [
+        ("{{cabecalho}}", true),
+        ("X-{{sufixo}}", true),
+        ("{{ indireto }}", true),
+        ("{{comum}}", false),
+        // Sem resolver, não dá para saber se é uma credencial.
+        ("{{sumiu}}", true),
+    ] {
+        let mut edit = tab(&store, 0);
+        edit.form.headers = vec![Row::new(header_name, "{{cred}}")];
+        let inspected = store.inspect(&edit, &screen).unwrap();
+        let cred = used(&inspected, "cred");
+        assert_eq!(cred.sensitive, masked, "{header_name}");
+        assert_eq!(cred.value == MASK, masked, "{header_name}");
+    }
+
+    // O editor decide pela mesma função.
+    let values = |name: &str| (name == "comum").then_some("Accept");
+    assert!(!sensitive_header("{{comum}}", values));
+    assert!(sensitive_header("{{sumiu}}", values));
+    assert!(sensitive_header("{{comum", values));
+    assert!(!sensitive_header("Content-Type", values));
 }
 
 #[test]

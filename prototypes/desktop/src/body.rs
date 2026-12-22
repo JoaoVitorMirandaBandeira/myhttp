@@ -247,7 +247,7 @@ impl Workbench {
         let request = self.current_request().expect("aba de requisição");
         let draft = &self.drafts[request];
         let body = &draft.body;
-        let variables = self.effective_values(request, false, cx);
+        let variables = self.effective_values(request, cx);
         let environment_name = self.environment_name(cx);
         let content_type = body.automatic_content_type();
         let controls = div()

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use gpui_kit::{
     component::{
@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 
 use crate::body::{file_name, pick_file};
-use crate::store::{Row, query_pairs, sensitive_name};
+use crate::store::{Row, keep_origins, query_pairs, sensitive_header};
 use crate::{Choice, ChoiceState, Icon, IconName, Workbench, action, choice, field, theme::*};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub struct PairRow {
     pub value: Entity<InputState>,
     description: Entity<InputState>,
     pub enabled: bool,
+    /// Chave ou valor digitados aqui, e não na URL.
+    from_table: bool,
     masked: bool,
     /// O usuário pediu para ver o valor de um cabeçalho sensível.
     revealed: bool,
@@ -112,18 +114,19 @@ impl PairEditor {
                 .unwrap_or_default()
         };
         if self.bulk {
-            return Some(
-                parse(&self.raw.read(cx).value(), self.separator)?
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (key, value, enabled))| Row {
-                        key: key.to_owned(),
-                        value: value.to_owned(),
-                        description: description(index),
-                        enabled,
-                    })
-                    .collect(),
-            );
+            let mut rows: Vec<Row> = parse(&self.raw.read(cx).value(), self.separator)?
+                .into_iter()
+                .enumerate()
+                .map(|(index, (key, value, enabled))| Row {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                    description: description(index),
+                    enabled,
+                    from_table: false,
+                })
+                .collect();
+            keep_origins(&self.origins(cx), &mut rows, true);
+            return Some(rows);
         }
         Some(
             self.rows
@@ -134,9 +137,34 @@ impl PairEditor {
                     value: row.value.read(cx).value().to_string(),
                     description: description(index),
                     enabled: row.enabled,
+                    from_table: row.from_table,
                 })
                 .collect(),
         )
+    }
+
+    /// Pares das linhas e a origem de cada um, para mantê-la quando a tabela é refeita.
+    fn origins(&self, cx: &App) -> Vec<Row> {
+        self.rows
+            .iter()
+            .map(|row| Row {
+                key: row.key.read(cx).value().to_string(),
+                value: row.value.read(cx).value().to_string(),
+                enabled: row.enabled,
+                from_table: row.from_table,
+                ..Row::default()
+            })
+            .collect()
+    }
+
+    fn mark_typed(&mut self, input: EntityId) {
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| [row.key.entity_id(), row.value.entity_id()].contains(&input))
+        {
+            row.from_table = true;
+        }
     }
 
     fn row(
@@ -148,7 +176,8 @@ impl PairEditor {
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) -> PairRow {
-        let masked = self.kind == PairKind::Headers && sensitive_name(key);
+        // Um nome com variável começa oculto, até `sync_masks` resolvê-lo.
+        let masked = self.kind == PairKind::Headers && sensitive_header(key, |_| None);
         let [key, value, description] = [
             ("chave", key, false),
             ("valor", value, masked),
@@ -167,8 +196,12 @@ impl PairEditor {
             cx.subscribe_in(
                 state,
                 window,
-                move |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => this.pairs_changed(request, kind, window, cx),
+                move |this, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.pair_editor_mut(request, kind)
+                            .mark_typed(input.entity_id());
+                        this.pairs_changed(request, kind, window, cx);
+                    }
                     InputEvent::Focus | InputEvent::Blur => cx.notify(),
                     _ => {}
                 },
@@ -198,6 +231,7 @@ impl PairEditor {
             value,
             description,
             enabled,
+            from_table: false,
             masked,
             revealed: false,
             _subscriptions: subscriptions,
@@ -211,16 +245,29 @@ impl PairEditor {
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) {
+        // Só se chega aqui vindo da edição em lote, que é a tabela em texto.
+        let mut origins: Vec<Row> = rows
+            .iter()
+            .map(|&(key, value, _)| Row {
+                key: key.to_owned(),
+                value: value.to_owned(),
+                ..Row::default()
+            })
+            .collect();
+        keep_origins(&self.origins(cx), &mut origins, true);
         self.rows = rows
             .into_iter()
+            .zip(origins)
             .enumerate()
-            .map(|(i, (key, value, enabled))| {
+            .map(|(i, ((key, value, enabled), origin))| {
                 let description = self
                     .rows
                     .get(i)
                     .map(|p| p.description.read(cx).value())
                     .unwrap_or_default();
-                self.row(key, value, &description, enabled, window, cx)
+                let mut row = self.row(key, value, &description, enabled, window, cx);
+                row.from_table = origin.from_table;
+                row
             })
             .collect();
     }
@@ -238,11 +285,27 @@ impl PairEditor {
             .filter(|row| row.enabled)
             .map(|row| row.description.read(cx).value())
             .collect();
-        let active: Vec<_> = query_pairs(url)
+        let previous: Vec<Row> = self
+            .origins(cx)
+            .into_iter()
+            .filter(|row| row.enabled)
+            .collect();
+        let mut origins: Vec<Row> = query_pairs(url)
+            .map(|(key, value)| Row {
+                key: key.to_owned(),
+                value: value.to_owned(),
+                ..Row::default()
+            })
+            .collect();
+        keep_origins(&previous, &mut origins, false);
+        let active: Vec<_> = origins
+            .into_iter()
             .enumerate()
-            .map(|(i, (key, value))| {
+            .map(|(i, origin)| {
                 let description = descriptions.get(i).map_or("", |s| s.as_ref());
-                self.row(key, value, description, true, window, cx)
+                let mut row = self.row(&origin.key, &origin.value, description, true, window, cx);
+                row.from_table = origin.from_table;
+                row
             })
             .collect();
         self.rows.retain(|row| !row.enabled);
@@ -293,13 +356,24 @@ impl PairEditor {
             .as_mut()
     }
 
-    /// Mascara os valores de cabeçalhos de credencial que não foram revelados.
-    pub fn sync_masks(&mut self, window: &mut Window, cx: &mut App) {
+    /// Mascara os valores de cabeçalhos de credencial que não foram revelados. `values`
+    /// resolve as variáveis do nome.
+    pub fn sync_masks(
+        &mut self,
+        values: &HashMap<SharedString, SharedString>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         if self.kind != PairKind::Headers {
             return;
         }
         for row in &mut self.rows {
-            let masked = !row.revealed && sensitive_name(&row.key.read(cx).value());
+            let masked = !row.revealed
+                && sensitive_header(&row.key.read(cx).value(), |name| {
+                    values
+                        .get(&SharedString::new(name))
+                        .map(|value| value.as_ref())
+                });
             if masked != row.masked {
                 row.masked = masked;
                 row.value
@@ -525,8 +599,7 @@ impl PairEditor {
                                 )
                             } else {
                                 input_cell(&row.value, 1., true, window, cx).when(
-                                    kind == PairKind::Headers
-                                        && sensitive_name(&row.key.read(cx).value()),
+                                    row.masked || row.revealed,
                                     |cell| {
                                         cell.child(
                                             action("show-header")
@@ -539,16 +612,13 @@ impl PairEditor {
                                                 } else {
                                                     "Mostrar"
                                                 })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        let editor =
-                                                            this.pair_editor_mut(request, kind);
-                                                        editor.rows[i].revealed =
-                                                            !editor.rows[i].revealed;
-                                                        editor.sync_masks(window, cx);
-                                                        cx.notify();
-                                                    },
-                                                )),
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let editor =
+                                                        this.pair_editor_mut(request, kind);
+                                                    editor.rows[i].revealed =
+                                                        !editor.rows[i].revealed;
+                                                    cx.notify();
+                                                })),
                                         )
                                     },
                                 )

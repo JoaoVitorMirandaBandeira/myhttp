@@ -84,17 +84,12 @@ pub enum Payload {
 pub struct SimulatedRequest<'a> {
     pub method: &'a str,
     pub url: &'a str,
-    pub missing_url_variable: Option<&'a str>,
-    pub environment: &'a str,
     pub headers: &'a [(String, String)],
     pub payload: Payload,
 }
 
 /// Entrega à API demo o que o núcleo preparou; o `Content-Type` diz como ler o corpo.
-pub fn simulate_prepared(
-    request: &PreparedRequest,
-    environment: &str,
-) -> Result<Exchange, SendError> {
+pub fn simulate_prepared(request: &PreparedRequest) -> Result<Exchange, SendError> {
     let headers: Vec<(String, String)> = request
         .headers
         .iter()
@@ -134,23 +129,12 @@ pub fn simulate_prepared(
     simulate(SimulatedRequest {
         method: request.method.as_str(),
         url: request.url.as_str(),
-        missing_url_variable: None,
-        environment,
         headers: &headers,
         payload,
     })
 }
 
 pub fn simulate(request: SimulatedRequest<'_>) -> Result<Exchange, SendError> {
-    if let Some(variable) = request.missing_url_variable {
-        return Err(SendError {
-            title: "Variável não definida",
-            detail: format!(
-                "{variable} não existe em \"{}\". Defina a variável no ambiente ou troque de ambiente.",
-                request.environment
-            ),
-        });
-    }
     let url = url::Url::parse(request.url)
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
@@ -363,8 +347,6 @@ mod tests {
         simulate(SimulatedRequest {
             method,
             url: &format!("http://localhost:8080{path}"),
-            missing_url_variable: None,
-            environment: "Local",
             headers: &[("Authorization".into(), format!("Bearer {token}"))],
             payload,
         })
@@ -420,22 +402,10 @@ mod tests {
     }
 
     #[test]
-    fn deletion_has_no_body_and_missing_url_variables_have_no_http_status() {
+    fn deletion_has_no_body() {
         let deleted = send("DELETE", "/usuarios/7", "", Payload::Object(Ok(json!({}))));
         assert_eq!(deleted.status, 204);
         assert!(deleted.original.is_empty());
-        let error = simulate(SimulatedRequest {
-            method: "GET",
-            url: "{{baseUrl}}/contas/42",
-            missing_url_variable: Some("{{baseUrl}}"),
-            environment: "Sem ambiente",
-            headers: &[],
-            payload: Payload::Object(Ok(json!({}))),
-        })
-        .err()
-        .unwrap();
-        assert_eq!(error.title, "Variável não definida");
-        assert!(error.detail.contains("\"Sem ambiente\""));
     }
 
     #[test]
@@ -456,7 +426,7 @@ mod tests {
                 ],
                 body: Some(body.into()),
             };
-            simulate_prepared(&request, "Local").ok().unwrap()
+            simulate_prepared(&request).ok().unwrap()
         };
         for (content_type, body) in [
             ("application/json", r#"{"titular":"Ana"}"#),
