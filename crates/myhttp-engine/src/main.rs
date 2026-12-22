@@ -79,6 +79,25 @@ fn command() -> Command {
         .subcommand(Command::new("export-insomnia").about(
             "Escreve no stdout o JSON v4 do Insomnia, sem credenciais, e as perdas no stderr.",
         ))
+            Command::new("export-files")
+                .about("Exporta o workspace, sem credenciais nem rascunhos, como arquivos versionáveis.")
+                .arg(
+                    Arg::new("directory")
+                        .value_name("DIRETORIO")
+                        .value_parser(value_parser!(PathBuf))
+                        .required(true),
+                ),
+        )
+        .subcommand(
+            Command::new("import-files")
+                .about("Cria um workspace v2 a partir de um diretório exportado.")
+                .arg(
+                    Arg::new("directory")
+                        .value_name("DIRETORIO")
+                        .value_parser(value_parser!(PathBuf))
+                        .required(true),
+                ),
+        )
         .subcommand(Command::new("inspect").about("Valida o formato sem gravar ou enviar tráfego."))
         .subcommand(
             Command::new("migrate").about("Migra do formato v1 para v2 e guarda um backup."),
@@ -415,6 +434,21 @@ fn run(args: ArgMatches) -> Result<(), String> {
     if args.subcommand_name() == Some("export-insomnia") {
         return run_export_insomnia(path);
     }
+    if let Some(("export-files", options)) = args.subcommand() {
+        let directory = options
+            .get_one::<PathBuf>("directory")
+            .expect("diretório é obrigatório");
+        return run_export_files(path, directory);
+    }
+    if let Some(("import-files", options)) = args.subcommand() {
+        let directory = options
+            .get_one::<PathBuf>("directory")
+            .expect("diretório é obrigatório");
+        let workspace = Workspace::import_files(directory).map_err(|error| error.to_string())?;
+        save_new(&workspace, path)?;
+        println!("Workspace importado.");
+        return Ok(());
+    }
     if args.subcommand_name() == Some("migrate") {
         match migrate_workspace(path).map_err(|err| err.to_string())? {
             Migration::Migrated { backup } => {
@@ -565,6 +599,23 @@ fn run_import_openapi(source: &Path, destination: &Path) -> Result<(), String> {
     for note in &import.notes {
         println!("Aviso: {note}");
     }
+    Ok(())
+}
+
+fn run_export_files(source: &Path, directory: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(source).map_err(|error| error.to_string())?;
+    let document: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "O workspace contém JSON inválido.".to_owned())?;
+    let sanitized = sanitize_workspace_for_export(&document);
+    let encoded = serde_json::to_vec(&sanitized.document).map_err(|error| error.to_string())?;
+    let workspace = Workspace::from_json(&encoded).map_err(|error| error.to_string())?;
+    workspace
+        .export_files(directory)
+        .map_err(|error| error.to_string())?;
+    println!(
+        "Workspace exportado. {} valor(es) sensível(is) removido(s).",
+        sanitized.stripped_count
+    );
     Ok(())
 }
 

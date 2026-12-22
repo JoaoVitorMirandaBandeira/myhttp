@@ -1,4 +1,5 @@
 mod curl;
+mod files;
 mod import;
 mod insomnia;
 mod insomnia_export;
@@ -14,6 +15,7 @@ pub use curl::{
     CurlError, CurlImport, decode_form_component, encode_form_component, import_curl,
     is_header_name, split_curl_words, without_variables,
 };
+pub use files::FilesError;
 pub use import::{
     FieldKind, ImportError, ImportIssue, ImportNote, ImportedItem, NoteScope, PostmanImport,
     import_postman, import_postman_value,
