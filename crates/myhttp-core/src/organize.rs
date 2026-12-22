@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
-use crate::workspace::{Collection, Folder, Request, Workspace, new_id};
+use crate::workspace::{AuthType, Collection, Folder, Request, Workspace, new_id};
 
 const FOLDER_SEP: &str = " / ";
 
@@ -45,7 +45,7 @@ pub struct Draft {
     pub request: Request,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct DraftEntry {
     value: serde_json::Value,
     recognized: Option<Draft>,
@@ -56,6 +56,9 @@ impl Workspace {
         let name = normalize_name(name)?;
         let id = new_id();
         self.collections.push(Collection {
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
             id: id.clone(),
             name,
             folders: Vec::new(),
@@ -132,6 +135,10 @@ impl Workspace {
         // Caminho implícito (só em Request.folder) passa a ser declarado.
         let id = new_id();
         self.collections[col].folders.push(Folder {
+            variables: Default::default(),
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
             id: id.clone(),
             path,
             extra: BTreeMap::new(),
@@ -602,6 +609,10 @@ impl Workspace {
                 }
                 if seen.insert(current.clone()) {
                     out.push(Folder {
+                        variables: Default::default(),
+                        auth_type: AuthType::Inherit,
+                        auth_name: String::new(),
+                        auth_value: String::new(),
                         id: String::new(),
                         path: current.clone(),
                         extra: BTreeMap::new(),
@@ -708,7 +719,7 @@ fn normalize_folder_field(path: impl Into<String>) -> Result<String, OrganizeErr
     normalize_folder_path(trimmed)
 }
 
-fn is_same_or_descendant(path: &str, ancestor: &str) -> bool {
+pub(crate) fn is_same_or_descendant(path: &str, ancestor: &str) -> bool {
     if path == ancestor {
         return true;
     }

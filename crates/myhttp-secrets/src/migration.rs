@@ -19,6 +19,35 @@ use crate::store::SecretStore;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub enum SecretLocation {
+    CollectionAuth {
+        collection_id: String,
+        collection_name: String,
+        auth_type: String,
+    },
+    FolderAuth {
+        collection_id: String,
+        folder_id: String,
+        path: String,
+        auth_type: String,
+    },
+    FolderVariable {
+        collection_id: String,
+        folder_id: String,
+        path: String,
+        key: String,
+    },
+    RequestVariable {
+        collection_id: String,
+        request_id: String,
+        request_name: String,
+        key: String,
+    },
+    DraftRequestVariable {
+        draft_id: String,
+        request_id: String,
+        request_name: String,
+        key: String,
+    },
     RequestAuth {
         collection_id: String,
         request_id: String,
@@ -80,25 +109,7 @@ pub struct MigrationOutcome {
 struct FoundSecret {
     candidate: MigrationCandidate,
     plaintext: SecretValue,
-    target: TargetSlot,
-}
-
-enum TargetSlot {
-    RequestAuth {
-        collection_index: usize,
-        request_index: usize,
-    },
-    DraftRequestAuth {
-        draft_index: usize,
-    },
-    EnvironmentVar {
-        environment_index: usize,
-        key: String,
-    },
-    CollectionVar {
-        collection_index: usize,
-        key: String,
-    },
+    target: String,
 }
 
 /// Inspeciona o workspace em modo somente leitura e monta o plano revisável de migração.
@@ -159,7 +170,10 @@ pub fn apply_workspace_migration(
             let label = format!("myhttp · {}", item.candidate.id);
             store.set(&id, &label, &item.plaintext)?;
             written.push(id);
-            apply_reference(&mut document, &item.target, &reference)?;
+            let slot = document
+                .pointer_mut(&item.target)
+                .ok_or(SecretError::InvalidWorkspace)?;
+            *slot = Value::String(reference.to_string());
         }
 
         if !written.is_empty() {
@@ -206,266 +220,221 @@ fn new_keyring_id() -> io::Result<String> {
     Ok(id)
 }
 
+#[derive(Default)]
+struct Scan {
+    found: Vec<FoundSecret>,
+    already_migrated: usize,
+    used_ref_ids: BTreeSet<String>,
+    // IDs de candidato são reservados mesmo sem segredo a migrar: um item já migrado continua
+    // ocupando o seu, e os repetidos não mudam de identificador entre uma execução e outra.
+    used_candidate_ids: BTreeSet<String>,
+}
+
+impl Scan {
+    fn scope(
+        &mut self,
+        node: &Value,
+        path: &str,
+        prefix: &str,
+        auth: Option<SecretLocation>,
+        variable: impl Fn(&str) -> SecretLocation,
+    ) -> Result<(), SecretError> {
+        if let Some(vars) = node.get("variables").and_then(Value::as_object) {
+            for (key, value) in vars {
+                let location = variable(key);
+                let id = match location {
+                    SecretLocation::EnvironmentVariable { .. }
+                    | SecretLocation::CollectionVariable { .. } => format!("{prefix}:{key}"),
+                    _ => format!("{prefix}:var:{key}"),
+                };
+                let id = reserve_unique(&id, &mut self.used_candidate_ids);
+                let Some(raw) = value.as_str() else { continue };
+                if SecretRef::parse(raw).is_ok() {
+                    self.already_migrated += 1;
+                } else if is_sensitive_variable_name(key) {
+                    // JSON Pointer usa índices, pois os IDs de pastas podem se repetir.
+                    let escaped = key.replace('~', "~0").replace('/', "~1");
+                    self.add(
+                        raw,
+                        id,
+                        location,
+                        format!("{path}/variables/{escaped}"),
+                        format!("Variável sensível `{key}` em texto claro."),
+                    )?;
+                }
+            }
+        }
+        if let Some(location) = auth {
+            let id = match location {
+                SecretLocation::CollectionAuth { .. } => format!("auth:{prefix}"),
+                _ => format!("{prefix}:auth"),
+            };
+            let id = reserve_unique(&id, &mut self.used_candidate_ids);
+            let Some(raw) = node.get("auth_value").and_then(Value::as_str) else {
+                return Ok(());
+            };
+            if SecretRef::parse(raw).is_ok() {
+                self.already_migrated += 1;
+            } else {
+                self.add(
+                    raw,
+                    id,
+                    location,
+                    format!("{path}/auth_value"),
+                    "Credencial de autenticação em texto claro.".into(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add(
+        &mut self,
+        raw: &str,
+        id: String,
+        location: SecretLocation,
+        target: String,
+        reason: String,
+    ) -> Result<(), SecretError> {
+        // Uma referência simples deve continuar acompanhando o escopo ativo após a migração.
+        if raw.is_empty()
+            || raw
+                .trim()
+                .strip_prefix("{{")
+                .and_then(|v| v.strip_suffix("}}"))
+                .is_some_and(|key| !key.is_empty() && !key.contains(['{', '}']))
+        {
+            return Ok(());
+        }
+        let suggested_ref = unique_keyring_ref(&id, &mut self.used_ref_ids)?;
+        self.found.push(FoundSecret {
+            candidate: MigrationCandidate {
+                id,
+                location,
+                suggested_ref,
+                masked_preview: mask_secret_str(raw),
+                reason,
+            },
+            plaintext: SecretValue::new(raw),
+            target,
+        });
+        Ok(())
+    }
+}
+
 fn scan_workspace(document: &Value) -> Result<(Vec<FoundSecret>, usize), SecretError> {
     if !document.is_object() {
         return Err(SecretError::InvalidWorkspace);
     }
-    let mut found = Vec::new();
-    let mut already_migrated = 0_usize;
-    let mut used_ref_ids = BTreeSet::new();
-    // IDs de candidato são reservados antes de qualquer `continue`: um item já migrado continua
-    // ocupando o seu, e os repetidos não mudam de identificador entre uma execução e outra.
-    let mut used_candidate_ids = BTreeSet::new();
+    let mut scan = Scan::default();
+    for (ci, collection) in items(&document["collections"]) {
+        let col_id = str_or(collection.get("id"), &format!("col-{ci}"));
+        let col_name = str_or(collection.get("name"), &col_id);
+        let path = format!("/collections/{ci}");
+        scan.scope(
+            collection,
+            &path,
+            &format!("col:{col_id}"),
+            Some(SecretLocation::CollectionAuth {
+                collection_id: col_id.clone(),
+                collection_name: col_name.clone(),
+                auth_type: str_or(collection.get("auth_type"), "Herdar"),
+            }),
+            |key| SecretLocation::CollectionVariable {
+                collection_id: col_id.clone(),
+                collection_name: col_name.clone(),
+                key: key.into(),
+            },
+        )?;
 
-    if let Some(collections) = document.get("collections").and_then(Value::as_array) {
-        for (col_idx, collection) in collections.iter().enumerate() {
-            let col_id = str_or(collection.get("id"), &format!("col-{col_idx}"));
-            let col_name = str_or(collection.get("name"), &col_id);
-
-            if let Some(vars) = collection.get("variables").and_then(Value::as_object) {
-                for (key, value) in vars {
-                    let id =
-                        reserve_unique(&format!("col:{col_id}:{key}"), &mut used_candidate_ids);
-                    let Some(raw) = value.as_str() else {
-                        continue;
-                    };
-                    if raw.is_empty() {
-                        continue;
-                    }
-                    if SecretRef::parse(raw).is_ok() {
-                        already_migrated += 1;
-                        continue;
-                    }
-                    if !is_sensitive_variable_name(key) {
-                        continue;
-                    }
-                    let suggested_ref = unique_keyring_ref(&id, &mut used_ref_ids)?;
-                    found.push(FoundSecret {
-                        candidate: MigrationCandidate {
-                            id,
-                            location: SecretLocation::CollectionVariable {
-                                collection_id: col_id.clone(),
-                                collection_name: col_name.clone(),
-                                key: key.clone(),
-                            },
-                            suggested_ref,
-                            masked_preview: mask_secret_str(raw),
-                            reason: format!(
-                                "Variável sensível `{key}` em texto claro na coleção `{col_name}`."
-                            ),
-                        },
-                        plaintext: SecretValue::new(raw),
-                        target: TargetSlot::CollectionVar {
-                            collection_index: col_idx,
-                            key: key.clone(),
-                        },
-                    });
-                }
-            }
-
-            if let Some(requests) = collection.get("requests").and_then(Value::as_array) {
-                for (req_idx, request) in requests.iter().enumerate() {
-                    let req_id = str_or(request.get("id"), &format!("req-{req_idx}"));
-                    let req_name = str_or(request.get("name"), &req_id);
-                    let id = reserve_unique(&format!("req:{req_id}:auth"), &mut used_candidate_ids);
-                    let auth_type = str_or(request.get("auth_type"), "Nenhuma");
-                    if auth_type == "Nenhuma" {
-                        continue;
-                    }
-                    let Some(raw) = request.get("auth_value").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if raw.is_empty() {
-                        continue;
-                    }
-                    if SecretRef::parse(raw).is_ok() {
-                        already_migrated += 1;
-                        continue;
-                    }
-                    let suggested_ref = unique_keyring_ref(&id, &mut used_ref_ids)?;
-                    found.push(FoundSecret {
-                        candidate: MigrationCandidate {
-                            id,
-                            location: SecretLocation::RequestAuth {
-                                collection_id: col_id.clone(),
-                                request_id: req_id,
-                                request_name: req_name.clone(),
-                                auth_type: auth_type.clone(),
-                            },
-                            suggested_ref,
-                            masked_preview: mask_secret_str(raw),
-                            reason: format!(
-                                "Credencial `{auth_type}` em texto claro na requisição `{req_name}`."
-                            ),
-                        },
-                        plaintext: SecretValue::new(raw),
-                        target: TargetSlot::RequestAuth {
-                            collection_index: col_idx,
-                            request_index: req_idx,
-                        },
-                    });
-                }
-            }
+        for (fi, folder) in items(&collection["folders"]) {
+            let folder_id = str_or(folder.get("id"), &format!("folder-{fi}"));
+            let folder_path = str_or(folder.get("path"), &folder_id);
+            scan.scope(
+                folder,
+                &format!("{path}/folders/{fi}"),
+                &format!("folder:{col_id}:{folder_path}"),
+                Some(SecretLocation::FolderAuth {
+                    collection_id: col_id.clone(),
+                    folder_id: folder_id.clone(),
+                    path: folder_path.clone(),
+                    auth_type: str_or(folder.get("auth_type"), "Herdar"),
+                }),
+                |key| SecretLocation::FolderVariable {
+                    collection_id: col_id.clone(),
+                    folder_id: folder_id.clone(),
+                    path: folder_path.clone(),
+                    key: key.into(),
+                },
+            )?;
         }
-    }
-
-    if let Some(drafts) = document.get("drafts").and_then(Value::as_array) {
-        for (draft_idx, draft) in drafts.iter().enumerate() {
-            let Some(draft_obj) = draft.as_object() else {
-                continue;
-            };
-            let Some(request) = draft_obj.get("request").and_then(Value::as_object) else {
-                continue;
-            };
-            let Some(draft_id) = draft_obj.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let id = reserve_unique(&format!("draft:{draft_id}:auth"), &mut used_candidate_ids);
-            let req_id = str_or(request.get("id"), &format!("draft-{draft_idx}"));
+        for (ri, request) in items(&collection["requests"]) {
+            let req_id = str_or(request.get("id"), &format!("req-{ri}"));
             let req_name = str_or(request.get("name"), &req_id);
-            let auth_type = str_or(request.get("auth_type"), "Nenhuma");
-            if auth_type == "Nenhuma" {
-                continue;
-            }
-            let Some(raw) = request.get("auth_value").and_then(Value::as_str) else {
-                continue;
-            };
-            if raw.is_empty() {
-                continue;
-            }
-            if SecretRef::parse(raw).is_ok() {
-                already_migrated += 1;
-                continue;
-            }
-            let suggested_ref = unique_keyring_ref(&id, &mut used_ref_ids)?;
-            found.push(FoundSecret {
-                candidate: MigrationCandidate {
-                    id,
-                    location: SecretLocation::DraftRequestAuth {
-                        draft_id: draft_id.to_owned(),
-                        request_id: req_id,
-                        request_name: req_name.clone(),
-                        auth_type: auth_type.clone(),
-                    },
-                    suggested_ref,
-                    masked_preview: mask_secret_str(raw),
-                    reason: format!(
-                        "Credencial `{auth_type}` em texto claro no rascunho `{draft_id}`."
-                    ),
+            scan.scope(
+                request,
+                &format!("{path}/requests/{ri}"),
+                &format!("req:{req_id}"),
+                Some(SecretLocation::RequestAuth {
+                    collection_id: col_id.clone(),
+                    request_id: req_id.clone(),
+                    request_name: req_name.clone(),
+                    auth_type: str_or(request.get("auth_type"), "Nenhuma"),
+                }),
+                |key| SecretLocation::RequestVariable {
+                    collection_id: col_id.clone(),
+                    request_id: req_id.clone(),
+                    request_name: req_name.clone(),
+                    key: key.into(),
                 },
-                plaintext: SecretValue::new(raw),
-                target: TargetSlot::DraftRequestAuth {
-                    draft_index: draft_idx,
-                },
-            });
+            )?;
         }
     }
-
-    if let Some(environments) = document.get("environments").and_then(Value::as_array) {
-        for (env_idx, environment) in environments.iter().enumerate() {
-            let env_id = str_or(environment.get("id"), &format!("env-{env_idx}"));
-            let env_name = str_or(environment.get("name"), &env_id);
-            if let Some(vars) = environment.get("variables").and_then(Value::as_object) {
-                for (key, value) in vars {
-                    let id =
-                        reserve_unique(&format!("env:{env_id}:{key}"), &mut used_candidate_ids);
-                    let Some(raw) = value.as_str() else {
-                        continue;
-                    };
-                    if raw.is_empty() {
-                        continue;
-                    }
-                    if SecretRef::parse(raw).is_ok() {
-                        already_migrated += 1;
-                        continue;
-                    }
-                    if !is_sensitive_variable_name(key) {
-                        continue;
-                    }
-                    let suggested_ref = unique_keyring_ref(&id, &mut used_ref_ids)?;
-                    found.push(FoundSecret {
-                        candidate: MigrationCandidate {
-                            id,
-                            location: SecretLocation::EnvironmentVariable {
-                                environment_id: env_id.clone(),
-                                environment_name: env_name.clone(),
-                                key: key.clone(),
-                            },
-                            suggested_ref,
-                            masked_preview: mask_secret_str(raw),
-                            reason: format!(
-                                "Variável sensível `{key}` em texto claro no ambiente `{env_name}`."
-                            ),
-                        },
-                        plaintext: SecretValue::new(raw),
-                        target: TargetSlot::EnvironmentVar {
-                            environment_index: env_idx,
-                            key: key.clone(),
-                        },
-                    });
-                }
-            }
-        }
+    for (di, draft) in items(&document["drafts"]) {
+        let Some(draft_id) = draft["id"].as_str() else {
+            continue;
+        };
+        let request = &draft["request"];
+        let req_id = str_or(request.get("id"), &format!("draft-{di}"));
+        let req_name = str_or(request.get("name"), &req_id);
+        scan.scope(
+            request,
+            &format!("/drafts/{di}/request"),
+            &format!("draft:{draft_id}"),
+            Some(SecretLocation::DraftRequestAuth {
+                draft_id: draft_id.into(),
+                request_id: req_id.clone(),
+                request_name: req_name.clone(),
+                auth_type: str_or(request.get("auth_type"), "Nenhuma"),
+            }),
+            |key| SecretLocation::DraftRequestVariable {
+                draft_id: draft_id.into(),
+                request_id: req_id.clone(),
+                request_name: req_name.clone(),
+                key: key.into(),
+            },
+        )?;
     }
-
-    Ok((found, already_migrated))
+    for (ei, environment) in items(&document["environments"]) {
+        let env_id = str_or(environment.get("id"), &format!("env-{ei}"));
+        let env_name = str_or(environment.get("name"), &env_id);
+        scan.scope(
+            environment,
+            &format!("/environments/{ei}"),
+            &format!("env:{env_id}"),
+            None,
+            |key| SecretLocation::EnvironmentVariable {
+                environment_id: env_id.clone(),
+                environment_name: env_name.clone(),
+                key: key.into(),
+            },
+        )?;
+    }
+    Ok((scan.found, scan.already_migrated))
 }
 
-fn apply_reference(
-    document: &mut Value,
-    target: &TargetSlot,
-    reference: &SecretRef,
-) -> Result<(), SecretError> {
-    let ref_value = Value::String(reference.to_string());
-    match target {
-        TargetSlot::RequestAuth {
-            collection_index,
-            request_index,
-        } => {
-            let slot = document
-                .get_mut("collections")
-                .and_then(|v| v.get_mut(*collection_index))
-                .and_then(|v| v.get_mut("requests"))
-                .and_then(|v| v.get_mut(*request_index))
-                .and_then(|v| v.get_mut("auth_value"))
-                .ok_or(SecretError::InvalidWorkspace)?;
-            *slot = ref_value;
-        }
-        TargetSlot::EnvironmentVar {
-            environment_index,
-            key,
-        } => {
-            let vars = document
-                .get_mut("environments")
-                .and_then(|v| v.get_mut(*environment_index))
-                .and_then(|v| v.get_mut("variables"))
-                .and_then(Value::as_object_mut)
-                .ok_or(SecretError::InvalidWorkspace)?;
-            vars.insert(key.clone(), ref_value);
-        }
-        TargetSlot::CollectionVar {
-            collection_index,
-            key,
-        } => {
-            let vars = document
-                .get_mut("collections")
-                .and_then(|v| v.get_mut(*collection_index))
-                .and_then(|v| v.get_mut("variables"))
-                .and_then(Value::as_object_mut)
-                .ok_or(SecretError::InvalidWorkspace)?;
-            vars.insert(key.clone(), ref_value);
-        }
-        TargetSlot::DraftRequestAuth { draft_index } => {
-            let slot = document
-                .get_mut("drafts")
-                .and_then(|v| v.get_mut(*draft_index))
-                .and_then(|v| v.get_mut("request"))
-                .and_then(|v| v.get_mut("auth_value"))
-                .ok_or(SecretError::InvalidWorkspace)?;
-            *slot = ref_value;
-        }
-    }
-    Ok(())
+fn items(value: &Value) -> impl Iterator<Item = (usize, &Value)> {
+    value.as_array().into_iter().flatten().enumerate()
 }
 
 fn unique_keyring_ref(

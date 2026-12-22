@@ -60,9 +60,9 @@ impl SecretRef {
             "keyring" => Self::keyring(target),
             "env" => Self::env(target),
             "session" => Self::session(target),
-            other => Err(SecretError::InvalidReference(format!(
-                "Provedor desconhecido `{other}`."
-            ))),
+            _ => Err(SecretError::InvalidReference(
+                "Provedor de credenciais desconhecido.".into(),
+            )),
         }
     }
 }

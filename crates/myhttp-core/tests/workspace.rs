@@ -52,7 +52,7 @@ fn rejects_unknown_workspace_versions_and_circular_variables() {
         .insert("scheme".into(), "{{baseUrl}}".into());
     assert!(matches!(
         workspace.prepare("request"),
-        Err(PrepareError::VariableCycle(_))
+        Err(PrepareError::VariableCycle { .. })
     ));
     assert!(matches!(
         workspace.prepare("absent"),
@@ -143,6 +143,9 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
     let workspace = Workspace {
         collections: vec![
             Collection {
+                auth_type: AuthType::Inherit,
+                auth_name: String::new(),
+                auth_value: String::new(),
                 extra: Default::default(),
                 id: "col-1".into(),
                 name: "Principal".into(),
@@ -153,6 +156,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                 ]),
                 requests: vec![
                     Request {
+                        variables: Default::default(),
                         id: "req-none".into(),
                         name: "Ping".into(),
                         method: "GET".into(),
@@ -168,6 +172,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         extra: Default::default(),
                     },
                     Request {
+                        variables: Default::default(),
                         id: "req-bearer".into(),
                         name: "Atualizar".into(),
                         method: "PUT".into(),
@@ -183,6 +188,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         extra: Default::default(),
                     },
                     Request {
+                        variables: Default::default(),
                         id: "req-basic".into(),
                         name: "Form".into(),
                         method: "POST".into(),
@@ -198,6 +204,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         extra: Default::default(),
                     },
                     Request {
+                        variables: Default::default(),
                         id: "req-api-header".into(),
                         name: "Header Key".into(),
                         method: "POST".into(),
@@ -213,6 +220,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         extra: Default::default(),
                     },
                     Request {
+                        variables: Default::default(),
                         id: "req-api-query".into(),
                         name: "Query Key".into(),
                         method: "DELETE".into(),
@@ -230,6 +238,9 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                 ],
             },
             Collection {
+                auth_type: AuthType::Inherit,
+                auth_name: String::new(),
+                auth_value: String::new(),
                 id: "col-2".into(),
                 name: "Vazia".into(),
                 folders: Vec::new(),
@@ -305,6 +316,9 @@ fn concurrent_saves_and_save_error_preserve_valid_workspace() {
 fn matches_python_core_preparation_equivalence() {
     let form_workspace = Workspace {
         collections: vec![Collection {
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
             id: "c1".into(),
             name: "Equivalence".into(),
             folders: Vec::new(),
@@ -312,6 +326,7 @@ fn matches_python_core_preparation_equivalence() {
             extra: Default::default(),
             requests: vec![
                 Request {
+                    variables: Default::default(),
                     id: "form-basic".into(),
                     name: "Form Basic".into(),
                     method: "POST".into(),
@@ -327,6 +342,7 @@ fn matches_python_core_preparation_equivalence() {
                     extra: Default::default(),
                 },
                 Request {
+                    variables: Default::default(),
                     id: "api-key-empty".into(),
                     name: "Empty Key".into(),
                     method: "GET".into(),

@@ -25,6 +25,8 @@ fn reference_parsing_and_secret_value_redaction() {
 
     assert!(SecretRef::parse("plaintext-token").is_err());
     assert!(SecretRef::parse("myhttp-secret://unknown/abc").is_err());
+    let error = SecretRef::parse("myhttp-secret://sintetico-privado/abc").unwrap_err();
+    assert!(!format!("{error}{error:?}").contains("sintetico-privado"));
     assert!(SecretRef::parse("myhttp-secret://keyring/a/b").is_err());
     assert!(SecretRef::parse("myhttp-secret://env/1INVALID").is_err());
 
@@ -505,4 +507,145 @@ fn migration_and_sanitization_cover_recognized_drafts_list_format() {
     let exported = serde_json::to_string(&sanitized.document).unwrap();
     assert!(!exported.contains("draft-secret-token-1234"));
     assert!(exported.contains("myhttp-secret://keyring/"));
+}
+
+#[test]
+fn migration_and_export_cover_folder_paths_local_variables_and_drafts() {
+    let doc = json!({
+        "version": 2,
+        "collections": [{
+            "id":"c", "name":"API", "auth_type":"Basic", "auth_name":"user",
+            "auth_value":"sintetico-colecao",
+            "folders":[
+                {"id":"f", "path":"A", "auth_type":"Bearer","auth_value":"sintetico-raiz",
+                 "variables":{"api_token":"sintetico-var-raiz"}},
+                {"id":"f", "path":"A / B", "auth_type":"API key na URL", "auth_name":"key",
+                 "auth_value":"sintetico-filha", "variables":{"api_token":"sintetico-var-filha"}},
+                {"id":"f", "path":"C", "auth_type":"API key no header","auth_name":"X-Custom",
+                 "auth_value":"{{api_token}}"}
+            ],
+            "requests":[{"id":"r", "auth_type":"Herdar",
+                "variables":{"token/privado~1":"sintetico-local", "base":"publico"}}]
+        }],
+        "drafts":[{"id":"d", "request":{"id":"r", "auth_type":"Nenhuma",
+            "variables":{"senha":"sintetico-rascunho", "token":"myhttp-secret://env/TEST_TOKEN"}}}]
+    });
+    let export = sanitize_workspace_for_export(&doc);
+    assert!(!export.document.to_string().contains("sintetico-"));
+    assert_eq!(export.preserved_references, 1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let plan = plan_workspace_migration(&bytes, None).unwrap();
+    assert_eq!(plan.candidates.len(), 7);
+    assert_eq!(plan.already_migrated, 1);
+    assert!(!format!("{plan:?}").contains("sintetico-"));
+    let selected = plan
+        .candidates
+        .iter()
+        .filter(|c| {
+            matches!(&c.location,
+                myhttp_secrets::SecretLocation::FolderVariable { path, .. } if path == "A / B"
+            )
+        })
+        .map(|c| c.id.clone())
+        .collect();
+    let store = MemorySecretStore::new();
+    let partial = apply_workspace_migration(&path, Some(&selected), &store).unwrap();
+    assert_eq!(partial.migrated_count, 1);
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+    let partial = read();
+    assert_eq!(
+        partial["collections"][0]["folders"][0]["variables"]["api_token"],
+        "sintetico-var-raiz"
+    );
+
+    let outcome = apply_workspace_migration(&path, None, &store).unwrap();
+    assert_eq!(outcome.migrated_count, 6);
+    let migrated = read();
+    assert!(!migrated.to_string().contains("sintetico-"));
+    assert_eq!(
+        migrated["collections"][0]["folders"][2]["auth_value"],
+        "{{api_token}}"
+    );
+    assert_eq!(
+        migrated["collections"][0]["requests"][0]["variables"]["base"],
+        "publico"
+    );
+    for slot in [
+        "/collections/0/auth_value",
+        "/collections/0/folders/0/auth_value",
+        "/collections/0/folders/0/variables/api_token",
+        "/collections/0/folders/1/auth_value",
+        "/collections/0/folders/1/variables/api_token",
+        "/collections/0/requests/0/variables/token~1privado~01",
+        "/drafts/0/request/variables/senha",
+    ] {
+        let raw = migrated.pointer(slot).unwrap().as_str().unwrap();
+        let SecretRef::Keyring { id } = SecretRef::parse(raw).unwrap() else {
+            panic!("referência fora do cofre");
+        };
+        assert_eq!(
+            store.get(&id).unwrap().unwrap().expose(),
+            doc.pointer(slot).unwrap().as_str().unwrap()
+        );
+        assert_eq!(export.document.pointer(slot).unwrap(), "");
+    }
+    assert_eq!(
+        sanitize_workspace_for_export(&migrated).preserved_references,
+        8
+    );
+    assert_eq!(
+        apply_workspace_migration(&path, None, &store)
+            .unwrap()
+            .migrated_count,
+        0
+    );
+}
+
+#[test]
+fn export_redacts_inherited_api_headers_in_requests_and_drafts() {
+    let doc = json!({
+        "collections": [{
+            "id":"c", "auth_type":"API key no header", "auth_name":"X-Collection",
+            "folders":[{"path":"A", "auth_type":"API key no header", "auth_name":"X-Custom"}],
+            "requests":[
+                {"folder":"A / Implícita", "auth_type":"Herdar",
+                 "headers":"x-CUSTOM: sintetico-pasta\nAccept: application/json"},
+                {"auth_type":"Herdar", "headers":{"X-Collection":"sintetico-colecao", "Accept":"text/plain"}},
+                {"folder":"A", "auth_type":"Nenhuma", "headers":"# X-Custom: sintetico-inativo"},
+                {"auth_type":"API key no header", "auth_name":"X-Local", "headers":"X-Local: sintetico-local"}
+            ]
+        }, {
+            "id":"outra", "requests":[{"headers":"X-Custom: publico"}]
+        }],
+        "drafts":[
+            {"id":"d", "collection_id":"c", "request":{"folder":"A", "auth_type":"Herdar", "headers":[
+                ["X-Custom", "sintetico-par"],
+                {"key":"x-collection", "value":"sintetico-objeto"},
+                {"name":"X-Custom", "value":"myhttp-secret://env/TEST_TOKEN"}
+            ]}},
+            {"id":"d2", "collection_id":"ausente", "request":{"auth_type":"Herdar",
+                "headers":{"X-Custom":"sintetico-orfao"}}},
+            {"id":"d3", "collection_id":"outra", "request":{"headers":"X-Custom: publico"}}
+        ]
+    });
+    let export = sanitize_workspace_for_export(&doc);
+    assert!(!export.document.to_string().contains("sintetico-"));
+    assert_eq!(
+        export.document["drafts"][2]["request"]["headers"],
+        "X-Custom: publico"
+    );
+    assert_eq!(export.stripped_count, 7);
+    assert_eq!(export.preserved_references, 1);
+    let requests = &export.document["collections"][0]["requests"];
+    assert_eq!(requests[0]["headers"], "Accept: application/json");
+    assert_eq!(requests[1]["headers"]["Accept"], "text/plain");
+    assert_eq!(
+        export.document["collections"][1]["requests"][0]["headers"],
+        "X-Custom: publico"
+    );
 }
