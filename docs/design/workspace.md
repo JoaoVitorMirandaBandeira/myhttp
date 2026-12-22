@@ -137,10 +137,11 @@ O cabeçalho tem 44 px, com o título da seção em 600 e um botão **+** de 28 
 
 **Histórico**
 
-- Sem **+**. Lista os envios do mais recente ao mais antigo, até 30 itens.
-- Cada item tem duas linhas. A primeira mostra o método, o nome da requisição e o status à direita, em `SUCCESS` para 2xx e `DANGER` para os demais, ou "erro" quando não houve resposta HTTP. A segunda mostra a hora `HH:MM:SS` e o nome do ambiente, em mono de 11 px `TEXT_MUTED`.
-- Clicar reabre a requisição. Vazio: "Nenhum envio ainda. Clique em Enviar em uma requisição."
-- O histórico não grava valores de variáveis secretas.
+- Sem **+**. Lista os envios reais, do mais recente ao mais antigo; a simulação não é registrada.
+- No topo: filtros por coleção, método e status (2xx a 5xx e falha), a retenção (quantidade e idade) e **Apagar tudo**. Apagar tudo e reduzir a retenção pedem confirmação.
+- Cada item mostra método, nome e status (ou a categoria da falha), a URL limpa e, por fim, momento, duração e ambiente. O **×** ao lado apaga só aquele item.
+- Clicar abre uma cópia em aba nova, para revisão, sem enviar nem alterar a original. A aba avisa o que ficou de fora e se o ambiente ativo é outro.
+- O histórico não grava corpos, credenciais nem valores de variáveis secretas.
 
 ### Abas abertas (40 px, `BG_TABSTRIP`)
 

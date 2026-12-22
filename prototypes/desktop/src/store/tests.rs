@@ -6,9 +6,12 @@ use std::{
 
 use super::*;
 
+mod disabled;
+mod history;
 mod import;
 mod organize;
 mod preview;
+mod upload;
 
 impl Store {
     /// Salva um formulário direto numa posição, como uma aba sem rascunho recuperado.
@@ -19,6 +22,7 @@ impl Store {
         active: Active,
     ) -> Result<(usize, usize), String> {
         self.save_edit(&edit(slot, form.clone()), active)
+            .map(|saved| saved.slot)
     }
 }
 
@@ -387,29 +391,23 @@ fn params_are_shown_in_the_url_without_changing_what_is_sent() {
 fn content_that_the_file_cannot_represent_is_refused() {
     let original = new_request();
     let base = form_from_request(&original);
-    let disabled = Row {
-        enabled: false,
-        ..Row::new("a", "1")
-    };
-    let refused: [fn(&mut Form, Row); 8] = [
-        |form, disabled| form.headers = vec![disabled],
-        |form, disabled| form.params = vec![disabled],
-        |form, disabled| {
-            form.body_kind = BodyKind::UrlEncoded;
-            form.urlencoded = vec![disabled];
+    let refused: [fn(&mut Form); 5] = [
+        |form| form.headers = vec![Row::new("", "sem nome")],
+        // Seria lido de volta como desativado.
+        |form| form.headers = vec![Row::new("# a", "1")],
+        |form| {
+            form.body_kind = BodyKind::FormData;
+            form.multipart = vec![MultipartRow::text("", "sem nome")];
         },
-        |form, _| form.headers = vec![Row::new("", "sem nome")],
-        |form, _| form.body_kind = BodyKind::FormData,
-        |form, _| form.body_kind = BodyKind::Binary,
-        |form, _| form.body_kind = BodyKind::GraphQl,
-        |form, _| {
+        |form| form.body_kind = BodyKind::GraphQl,
+        |form| {
             form.body_kind = BodyKind::Raw;
             form.raw_format = 2;
         },
     ];
     for change in refused {
         let mut form = base.clone();
-        change(&mut form, disabled.clone());
+        change(&mut form);
         assert!(apply_form(&original, &form).is_err(), "{form:?}");
     }
 
@@ -459,7 +457,13 @@ fn malformed_lines_from_a_file_are_kept_as_they_are() {
     original.params = "solto".into();
     let mut form = form_from_request(&original);
     assert_eq!(form.headers[0], Row::new("", "linha solta"));
-    assert_eq!(form.headers[1], Row::new("# X", "y"));
+    assert_eq!(
+        form.headers[1],
+        Row {
+            enabled: false,
+            ..Row::new("X", "y")
+        }
+    );
     form.name = "Outro".into();
     let saved = apply_form(&original, &form).unwrap();
     assert_eq!(saved.method, original.method);
@@ -571,4 +575,73 @@ fn the_argument_replaces_the_default_path() {
         Some("/casa/.local/share/myhttp/desktop.json".into())
     );
     assert_eq!(path(None, None, None), None);
+}
+
+#[test]
+fn variable_names_that_references_cannot_use_are_not_saved() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    let mut store = open(&dir.file());
+    let before = fs::read(dir.file()).unwrap();
+    for name in ["a\"b", "a{b", "a}b", "a\nb", " a", "a ", "\ta"] {
+        let form = EnvForm {
+            name: "Local".into(),
+            variables: vec![Variable {
+                name: name.into(),
+                value: "x".into(),
+                enabled: true,
+                secret: false,
+            }],
+        };
+        let error = store
+            .save_environment(Some(0), &form, Active::Keep)
+            .unwrap_err();
+        assert!(error.contains("Nome de variável inválido"), "{error}");
+        assert_eq!(fs::read(dir.file()).unwrap(), before);
+    }
+
+    let collection = NodeRef::Collection("c1".into());
+    let folder = NodeRef::Folder {
+        collection: "c1".into(),
+        path: "Contas".into(),
+    };
+    for node in [collection, folder] {
+        for name in ["a\"b", " a", "a ", "\ta"] {
+            let mut form = store.scope_form(&node).unwrap();
+            form.variables = vec![(name.into(), "x".into())];
+            let error = store.save_scope(&node, &form, Active::Keep).unwrap_err();
+            assert!(error.contains("Nome de variável inválido"), "{error}");
+            assert_eq!(fs::read(dir.file()).unwrap(), before);
+        }
+    }
+
+    assert!(variable_name_error("nome do cliente").is_none());
+    assert!(variable_name_error("x-api-key").is_none());
+    assert!(variable_name_error("a\"b").is_some());
+}
+
+#[test]
+fn the_window_accepts_exactly_the_names_of_the_core() {
+    for name in [
+        "",
+        "  ",
+        "a",
+        "nome do cliente",
+        "x-api-key",
+        " a",
+        "a ",
+        "\ta",
+        "a\"b",
+        "a\nb",
+        "a\rb",
+        "a{",
+        "}b",
+        "a'b",
+    ] {
+        assert_eq!(
+            variable_name_error(name).is_none(),
+            myhttp_core::is_variable_name(name),
+            "{name:?}"
+        );
+    }
 }

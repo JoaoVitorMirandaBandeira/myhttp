@@ -155,7 +155,7 @@ impl Workbench {
         if let TabKey::Request(id) = target {
             self.touch(id, cx);
         } else {
-            self.close_warned = false;
+            self.close_warning.edited();
             cx.notify();
         }
     }

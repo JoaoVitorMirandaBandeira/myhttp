@@ -132,6 +132,58 @@ fn variables_of_the_request_win_over_the_environment() {
 }
 
 #[test]
+fn a_saved_invalid_name_only_blocks_the_requests_that_use_it() {
+    let (_dir, mut store) = scoped();
+    let mut next = store.workspace().clone();
+    let variables = &mut next.environments[0].variables;
+    variables.insert("a\"b".into(), "x".into());
+    variables.insert(" solto ".into(), "y".into());
+    variables.insert(String::new(), "sem nome".into());
+    variables.insert("via".into(), "{{a\"b}}".into());
+    store.write(next).unwrap();
+
+    let screen = screen(&store);
+    assert!(store.prepare(&tab(&store, 0), &screen).is_ok());
+
+    for reference in ["{{a\"b}}", "{{via}}", "{{solto}}"] {
+        let mut edit = tab(&store, 0);
+        edit.form.headers = vec![Row::new("X-Uso", reference)];
+        let error = refusal(&store, &edit, &screen);
+        assert!(
+            error.detail.contains("Nome de variável inválido"),
+            "{reference}: {}",
+            error.detail
+        );
+        let inspected = store.inspect(&edit, &screen).unwrap();
+        assert!(inspected.errors.contains(&error.detail), "{reference}");
+    }
+
+    // Digitado na tela e ainda não salvo, continua recusado.
+    let mut typed = screen.clone();
+    let variables = &mut typed.environment.as_mut().unwrap().variables;
+    variables.push(Variable {
+        name: "novo\"".into(),
+        value: "z".into(),
+        enabled: true,
+        secret: false,
+    });
+    assert!(store.prepare(&tab(&store, 0), &typed).is_err());
+
+    // Salvar o ambiente também continua recusando.
+    let mut form = screen.environment.unwrap();
+    form.name = "Outro nome".into();
+    let error = store
+        .save_environment(Some(0), &form, Active::Keep)
+        .unwrap_err();
+    assert!(error.contains("sem nome"), "{error}");
+    form.variables.retain(|variable| !variable.name.is_empty());
+    let error = store
+        .save_environment(Some(0), &form, Active::Keep)
+        .unwrap_err();
+    assert!(error.contains("Nome de variável inválido"), "{error}");
+}
+
+#[test]
 fn methods_and_bodies_of_the_core_are_sent_and_the_others_explain_why() {
     let (_dir, store) = scoped();
     let mut post = tab(&store, 0);
