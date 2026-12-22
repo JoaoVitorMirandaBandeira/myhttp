@@ -273,6 +273,31 @@ fn a_proxy_password_is_refused_and_never_written() {
 }
 
 #[test]
+fn a_hand_edited_setting_that_cannot_send_is_reported_on_open_and_stays_editable() {
+    let directory = TempDir::new();
+    let network = directory.open();
+    // Gravar algo cria o arquivo, que então é editado à mão.
+    network.set_cookies_enabled(false);
+    let path = file(&network);
+    let before = fs::read_to_string(&path).unwrap();
+    let edited = before.replace("\"proxy\":\"\"", "\"proxy\":\"https://127.0.0.1:3128\"");
+    assert_ne!(edited, before);
+    fs::write(&path, edited).unwrap();
+
+    let reopened = directory.open();
+    let error = reopened.error().expect("a tela avisa ao abrir");
+    assert!(error.starts_with("Falha de proxy: "), "{error}");
+    assert_eq!(reopened.settings().proxy, "https://127.0.0.1:3128");
+    assert!(reopened.clients().is_err());
+    // Gravar cookies não apaga o aviso.
+    reopened.persist();
+    assert_eq!(reopened.error().as_deref(), Some(error.as_str()));
+
+    reopened.save(Settings::default()).unwrap();
+    assert_eq!(reopened.error(), None);
+}
+
+#[test]
 fn an_unreadable_file_blocks_sending_and_writing() {
     let directory = TempDir::new();
     let path = file(&directory.open());

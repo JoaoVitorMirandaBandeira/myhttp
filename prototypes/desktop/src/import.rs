@@ -242,7 +242,16 @@ impl Workbench {
                                 this.choose_duplicates(position, answers, window, cx);
                             })),
                     )
-                    .child(div().min_w_0().child(duplicate.label.clone()))
+                    // O nome também marca a caixa, pela mesma rotina do clique nela.
+                    .child(
+                        div()
+                            .id(("import-duplicate-label", row))
+                            .min_w_0()
+                            .child(duplicate.label.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_duplicates(position, answers, window, cx);
+                            })),
+                    )
             });
         let hidden = total.saturating_sub(SHOWN_DUPLICATES);
         div()

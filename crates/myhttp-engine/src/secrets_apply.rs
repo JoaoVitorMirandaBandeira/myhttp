@@ -101,12 +101,20 @@ pub fn apply(
         },
     )?;
 
+    // Com backup, o arquivo já foi trocado: uma falha de escrita não desfaz a migração.
+    let applied = |error: io::Error| match &outcome.backup {
+        Some(backup) => format!(
+            "Falha ao escrever a saída: {error}. A migração já foi aplicada e o workspace foi alterado. Backup do arquivo anterior, com os valores em claro: {}. Confira com `secrets plan`.",
+            one_line(&backup.display().to_string())
+        ),
+        None => output_error(error),
+    };
     writeln!(
         out,
         "{} credencial(is) gravada(s) no cofre e trocada(s) por referências; {} mantida(s) em texto claro.",
         outcome.migrated_count, outcome.skipped_count
     )
-    .map_err(output_error)?;
+    .map_err(applied)?;
     let Some(backup) = &outcome.backup else {
         return Ok(());
     };
@@ -139,7 +147,7 @@ pub fn apply(
              3. Se algum foi compartilhado ou saiu desta máquina, troque (rotacione) os tokens."
         )
     };
-    report().map_err(output_error)
+    report().map_err(applied)
 }
 
 #[cfg(test)]
@@ -303,5 +311,45 @@ mod tests {
                 .contains("Nenhuma credencial")
         );
         assert_eq!(files(&path), ["workspace.json", "workspace.json.2.bak"]);
+    }
+
+    /// Saída que se comporta como pipe fechado no texto `refused` e aceita o resto.
+    struct Refusing {
+        refused: &'static str,
+    }
+
+    impl Write for Refusing {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if std::str::from_utf8(bytes).is_ok_and(|text| text.contains(self.refused)) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe fechado"));
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_failure_after_the_swap_says_the_migration_was_applied() {
+        // Uma falha no resumo e uma no relatório do backup, depois de o arquivo já ter mudado.
+        for refused in ["credencial(is) gravada(s)", "Backup do arquivo"] {
+            let (_directory, path, bytes) = workspace();
+            let ids = BTreeSet::from(["req:r:auth".to_owned()]);
+            let error = apply(
+                &path,
+                &ids,
+                false,
+                || Ok(Box::new(MemorySecretStore::new())),
+                &mut Refusing { refused },
+            )
+            .unwrap_err();
+            assert!(error.contains("já foi aplicada"), "{error}");
+            assert!(error.contains("workspace.json.bak"), "{error}");
+            assert!(error.contains("secrets plan"), "{error}");
+            assert!(!error.contains(TOKEN) && !error.contains(AUTH), "{error}");
+            assert_ne!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 }

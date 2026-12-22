@@ -51,7 +51,7 @@ use network_tab::NetworkPanel;
 use pairs::{PairEditor, PairKind};
 use response::{ResponseState, ResponseTab, ResponseView};
 use scope_tab::ScopeTab;
-use session::CloseWarning;
+use session::{CloseWarning, tab_opens};
 use store::{Active, Form, Store, auth_label};
 use tree::TreeState;
 
@@ -848,6 +848,12 @@ impl Workbench {
     }
 
     fn open_tab(&mut self, key: TabKey, cx: &mut Context<Self>) {
+        // Um ambiente descartado (nunca salvo) não volta a ter aba: o menu é o caminho.
+        if !tab_opens(key, |id| self.environments[id].removed) {
+            self.environment_popup = Some(EnvironmentPopup::Menu);
+            cx.notify();
+            return;
+        }
         let position = match self.open_tabs.iter().position(|&tab| tab == key) {
             Some(position) => position,
             None => {
