@@ -1,5 +1,8 @@
 use gpui_kit::{
-    component::theme::{Theme, ThemeMode},
+    component::{
+        highlighter::ThemeStyle,
+        theme::{Theme, ThemeMode},
+    },
     *,
 };
 
@@ -65,7 +68,22 @@ pub fn apply(cx: &mut App) {
     highlight.style.editor_gutter_background = Some(rgb(BG_FIELD).into());
     highlight.style.editor_active_line = None;
     highlight.style.editor_invisible = Some(rgb(BORDER).into());
+    // Cores de sintaxe do JSON: chave, texto, número e booleano/nulo bem distintos
+    // e com contraste no fundo do editor (`BG_FIELD`).
+    highlight.style.syntax.property = Some(syntax_style(ACCENT_TEXT));
+    highlight.style.syntax.string = Some(syntax_style(SUCCESS));
+    highlight.style.syntax.string_escape = Some(syntax_style(SUCCESS));
+    highlight.style.syntax.number = Some(syntax_style(WARNING));
+    highlight.style.syntax.boolean = Some(syntax_style(DANGER));
+    highlight.style.syntax.constant = Some(syntax_style(DANGER));
     theme.tokens = (&theme.colors).into();
+}
+
+fn syntax_style(color: u32) -> ThemeStyle {
+    serde_json::from_value(serde_json::json!({
+        "color": format!("#{color:06x}"),
+    }))
+    .expect("cor de sintaxe válida")
 }
 
 pub fn method_color(method: &str) -> u32 {

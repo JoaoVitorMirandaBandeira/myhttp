@@ -129,14 +129,32 @@ fn validate_mask(input: &str, mut masked: String) -> Result<(), FormatJsonError>
     }
 }
 
-/// Reindenta `input` com 2 espaços e retorna `Ok(Some(novo))` apenas quando o texto muda,
+/// Reindenta `input` com 4 espaços e retorna `Ok(Some(novo))` apenas quando o texto muda,
 /// `Ok(None)` quando já está formatado, ou `Err` quando não pode ser formatado com segurança.
 pub fn apply_format(input: &str) -> Result<Option<String>, FormatJsonError> {
     let formatted = format_json(input)?;
     Ok((formatted != input).then_some(formatted))
 }
 
-/// Reindenta um texto JSON com 2 espaços sem resolver `{{variáveis}}`.
+/// Formata um JSON colado quando o destino está vazio ou totalmente selecionado.
+///
+/// Texto inválido, vazio ou com referência que o formatador não preserve fica
+/// intacto (`None`). Devolve `Some` só quando há um texto formatado diferente.
+pub fn format_pasted_json(
+    existing: &str,
+    selection: std::ops::Range<usize>,
+    pasted: &str,
+) -> Option<String> {
+    let target_is_free =
+        existing.is_empty() || (selection.start == 0 && selection.end == existing.len());
+    if !target_is_free || pasted.trim_matches(JSON_WHITESPACE).is_empty() {
+        return None;
+    }
+    let formatted = format_json(pasted).ok()?;
+    (formatted != pasted).then_some(formatted)
+}
+
+/// Reindenta um texto JSON com 4 espaços sem resolver `{{variáveis}}`.
 ///
 /// Preserva ordem das chaves, chaves repetidas, números exatamente como digitados,
 /// escapes em strings e referências `{{variavel}}` dentro ou fora de aspas.
@@ -150,7 +168,7 @@ pub fn format_json(input: &str) -> Result<String, FormatJsonError> {
 
 fn push_newline(out: &mut String, level: usize) {
     out.push('\n');
-    out.extend(std::iter::repeat_n("  ", level));
+    out.extend(std::iter::repeat_n("    ", level));
 }
 
 /// Reindenta o JSON já validado, copiando strings e `{{variáveis}}` byte a byte.
@@ -294,13 +312,13 @@ mod tests {
             formatted,
             concat!(
                 "{\n",
-                "  \"id\": {{id}},\n",
-                "  \"nome\": \"{{nome}}\",\n",
-                "  \"url\": \"{{baseUrl}}/contas/{{ id }}\",\n",
-                "  \"tags\": [\n",
-                "    {{tag_principal}},\n",
-                "    \"{{tag_extra}}\"\n",
-                "  ]\n",
+                "    \"id\": {{id}},\n",
+                "    \"nome\": \"{{nome}}\",\n",
+                "    \"url\": \"{{baseUrl}}/contas/{{ id }}\",\n",
+                "    \"tags\": [\n",
+                "        {{tag_principal}},\n",
+                "        \"{{tag_extra}}\"\n",
+                "    ]\n",
                 "}"
             )
         );
@@ -311,7 +329,7 @@ mod tests {
     fn accepts_variable_before_closing_braces_of_nested_objects() {
         assert_eq!(
             format_json(r#"{"a":{"b":{{x}}}}"#).unwrap(),
-            "{\n  \"a\": {\n    \"b\": {{x}}\n  }\n}"
+            "{\n    \"a\": {\n        \"b\": {{x}}\n    }\n}"
         );
     }
 
@@ -323,14 +341,14 @@ mod tests {
             formatted,
             concat!(
                 "{\n",
-                "  \"z\": 1,\n",
-                "  \"a\": 2,\n",
-                "  \"z\": 3,\n",
-                "  \"a\": {\n",
-                "    \"segundo\": true,\n",
-                "    \"primeiro\": false,\n",
-                "    \"segundo\": null\n",
-                "  }\n",
+                "    \"z\": 1,\n",
+                "    \"a\": 2,\n",
+                "    \"z\": 3,\n",
+                "    \"a\": {\n",
+                "        \"segundo\": true,\n",
+                "        \"primeiro\": false,\n",
+                "        \"segundo\": null\n",
+                "    }\n",
                 "}"
             )
         );
@@ -344,11 +362,11 @@ mod tests {
             formatted,
             concat!(
                 "{\n",
-                "  \"inteiro_enorme\": 999999999999999999999999999999999999999999,\n",
-                "  \"zero_negativo\": -0,\n",
-                "  \"decimal_exato\": 12.3400,\n",
-                "  \"cientifico\": 1.50E+30,\n",
-                "  \"pequeno\": 2e-12\n",
+                "    \"inteiro_enorme\": 999999999999999999999999999999999999999999,\n",
+                "    \"zero_negativo\": -0,\n",
+                "    \"decimal_exato\": 12.3400,\n",
+                "    \"cientifico\": 1.50E+30,\n",
+                "    \"pequeno\": 2e-12\n",
                 "}"
             )
         );
@@ -369,7 +387,7 @@ mod tests {
             assert_eq!(format_json(number).unwrap(), number);
             assert_eq!(
                 format_json(&format!("{{\"a\":{number},\n\"b\":[{number}]}}")).unwrap(),
-                format!("{{\n  \"a\": {number},\n  \"b\": [\n    {number}\n  ]\n}}")
+                format!("{{\n    \"a\": {number},\n    \"b\": [\n        {number}\n    ]\n}}")
             );
         }
         // Uma variável de nome longo também gera uma máscara fora do intervalo
@@ -410,7 +428,7 @@ mod tests {
         let formatted = format_json(input).unwrap();
         assert_eq!(
             formatted,
-            "{\n  \"texto\": \"linha 1\\n\\\"{{nome}}\\\" \\/ \\\\\\t\\u00e9\\u00E9 \\uD83D\\uDE00\"\n}"
+            "{\n    \"texto\": \"linha 1\\n\\\"{{nome}}\\\" \\/ \\\\\\t\\u00e9\\u00E9 \\uD83D\\uDE00\"\n}"
         );
     }
 
@@ -422,7 +440,7 @@ mod tests {
         assert_eq!(format_json("[ \n\t ]").unwrap(), "[]");
         assert_eq!(
             format_json(r#"{"vazio_obj":{  },"vazio_arr":[  ]}"#).unwrap(),
-            "{\n  \"vazio_obj\": {},\n  \"vazio_arr\": []\n}"
+            "{\n    \"vazio_obj\": {},\n    \"vazio_arr\": []\n}"
         );
     }
 
@@ -447,8 +465,33 @@ mod tests {
         }
         assert_eq!(
             apply_format(r#"{"a":1}"#).unwrap(),
-            Some("{\n  \"a\": 1\n}".to_owned())
+            Some("{\n    \"a\": 1\n}".to_owned())
         );
+    }
+
+    #[test]
+    fn formats_valid_pasted_json_only_into_an_empty_or_fully_selected_body() {
+        let compact = r#"{"nome":{{faker.nome}},"idade":42,"ok":true}"#;
+        let formatted = format_pasted_json("", 0..0, compact).unwrap();
+        assert_eq!(
+            formatted,
+            "{\n    \"nome\": {{faker.nome}},\n    \"idade\": 42,\n    \"ok\": true\n}"
+        );
+        assert_eq!(
+            format_pasted_json("{\"antigo\":1}", 0.."{\"antigo\":1}".len(), compact),
+            Some(formatted.clone())
+        );
+
+        // Só mexe com o campo vazio ou com tudo selecionado.
+        assert_eq!(format_pasted_json("{}", 0..0, r#"{"a":1}"#), None);
+        assert_eq!(format_pasted_json("{}", 0..1, r#"{"a":1}"#), None);
+        // Texto inválido, vazio ou com variável malformada fica como foi colado.
+        assert_eq!(format_pasted_json("", 0..0, r#"{"a":}"#), None);
+        assert_eq!(format_pasted_json("", 0..0, "   \n"), None);
+        assert_eq!(format_pasted_json("", 0..0, r#"{"a":{{}}"#), None);
+        assert_eq!(format_pasted_json("", 0..0, r#"{"a":{{x}}{{y}}}"#), None);
+        // Já formatado não precisa trocar.
+        assert_eq!(format_pasted_json("", 0..0, &formatted), None);
     }
 
     #[test]

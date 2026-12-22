@@ -30,7 +30,7 @@ pub const EXAMPLES: [Example; 5] = [
         method: "POST",
         url: "{{baseUrl}}/contas",
         headers: "Accept: application/json\nContent-Type: application/json",
-        body: "{\n  \"titular\": \"Ana Souza\",\n  \"plano\": \"basico\"\n}",
+        body: "{\n    \"titular\": \"Ana Souza\",\n    \"plano\": \"basico\"\n}",
     },
     Example {
         group: "Usuários",
@@ -46,7 +46,7 @@ pub const EXAMPLES: [Example; 5] = [
         method: "PUT",
         url: "{{baseUrl}}/usuarios/7",
         headers: "Accept: application/json",
-        body: "{\n  \"nome\": \"Bruno Lima\"\n}",
+        body: "{\n    \"nome\": \"Bruno Lima\"\n}",
     },
     Example {
         group: "Usuários",
@@ -218,7 +218,10 @@ impl Exchange {
         let preview = response.preview(DEFAULT_PREVIEW_BYTES);
         let original = preview.text.unwrap_or_default();
         let is_json = preview.pretty_json.is_some();
-        let mut formatted = preview.pretty_json.unwrap_or_else(|| original.clone());
+        let mut formatted = preview.pretty_json.map_or_else(
+            || original.clone(),
+            |pretty| crate::json_format::format_json(&pretty).unwrap_or(pretty),
+        );
         let format_clipped = is_json
             && formatted
                 .match_indices('\n')
@@ -288,7 +291,10 @@ impl Exchange {
         let original = body.as_ref().map(Value::to_string).unwrap_or_default();
         let formatted = body
             .as_ref()
-            .map(|body| serde_json::to_string_pretty(body).unwrap())
+            .map(|body| {
+                crate::json_format::format_json(&body.to_string())
+                    .unwrap_or_else(|_| body.to_string())
+            })
             .unwrap_or_default();
         headers.extend([
             ("Content-Length", original.len().to_string()),
@@ -356,6 +362,7 @@ mod tests {
         assert_eq!(transport.redirects, [hop]);
 
         let simulated = Exchange::new(200, Some(json!({"a": 1})));
+        assert_eq!(simulated.formatted, "{\n    \"a\": 1\n}");
         assert_eq!(simulated.body(), br#"{"a":1}"#);
         assert!(simulated.transport.is_none());
     }
@@ -391,7 +398,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["one", "two"]
         );
-        assert!(exchange.formatted.contains("\"ready\": true"));
+        assert_eq!(exchange.formatted, "{\n    \"ready\": true\n}");
         assert_eq!(exchange.bytes, Some(body));
     }
 

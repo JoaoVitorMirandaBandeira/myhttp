@@ -508,7 +508,9 @@ impl Workbench {
                     rows.iter()
                         .skip(block * ROWS_PER_BLOCK)
                         .take(ROWS_PER_BLOCK)
-                        .map(|row| text_line(text, row, json, wrap, matches, current)),
+                        .map(|row| {
+                            text_line(text, row, json, exchange.is_json, wrap, matches, current)
+                        }),
                 )
             };
 
@@ -841,12 +843,17 @@ fn text_line(
     text: &str,
     row: &TextRow,
     json: bool,
+    colored_json: bool,
     wrap: bool,
     matches: &[Range<usize>],
     current: usize,
 ) -> Div {
     let line = &text[row.range.clone()];
-    let colors = if json { json_colors(line) } else { Vec::new() };
+    let colors = if colored_json {
+        json_colors(line)
+    } else {
+        Vec::new()
+    };
     let highlights: Vec<(Range<usize>, HighlightStyle)> =
         row_highlights(&row.range, &colors, matches, current)
             .into_iter()
