@@ -29,3 +29,11 @@ Para repetir em X11 com 200%, execute o binário com `env -u WAYLAND_DISPLAY GPU
 O tema validado é o escuro do myhttp. Em janela larga, o rodapé alterna a disposição dos painéis. Abaixo de 1180 px lógicos, os painéis ficam empilhados e o trilho abre a navegação lateral. Em ambos os casos, a sessão de teste usa respostas simuladas.
 
 O ELF local tem como `NEEDED` no `readelf -d` `libxcb.so.1`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, `libgcc_s.so.1`, `libm.so.6` e `libc.so.6`. O `ldd` acrescenta as dependências transitivas `libXau.so.6`, `libXdmcp.so.6` e `libxcb-xkb.so.1`. Wayland (`libwayland-client.so`), Vulkan (`libvulkan.so.1`) e EGL (`libEGL.so.1`) aparecem no binário como carregamento dinâmico, não como `NEEDED`. O job `desktop` do CI instala em Ubuntu 24.04 `build-essential`, `pkg-config`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxcb1-dev`, `libx11-dev`, `libwayland-dev`, `libfontconfig-dev`, `libfreetype-dev` e `libvulkan-dev` para compilar e testar o protótipo. A máquina de referência tem o carregador Vulkan e drivers Mesa. A instalação em máquina limpa, o pacote de distribuição e as medições de distribuição pertencem à #12.
+
+### Riscos da escolha do GPUI
+
+- A interface depende da feature `gpui-pre` do `gpui-kit 0.12` (`prototypes/desktop/Cargo.toml` e `Cargo.lock`).
+- Vulkan (`libvulkan.so.1`) e EGL (`libEGL.so.1`) são carregados dinamicamente, não como `NEEDED`; a máquina de referência tem carregador Vulkan e drivers Mesa.
+- O RSS mediano na abertura ficou entre 231,8 e 238,0 MiB (232,5 MiB no Wayland nativo); a interface ainda não foi medida por tamanho de coleção.
+- O binário foi medido apenas no perfil `dev` com `debug = 0` (167,6 MiB; 98,3 MiB após `strip`), não em release.
+- A fala do Orca e uma sessão dedicada do Xorg ainda não foram validadas.

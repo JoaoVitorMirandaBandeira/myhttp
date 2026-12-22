@@ -24,6 +24,7 @@ STAGES = (
 
 class SmokeHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    authorization_received = False
 
     def log_message(self, *args):
         pass
@@ -32,6 +33,8 @@ class SmokeHandler(BaseHTTPRequestHandler):
         if self.path != "/protegido":
             self.send_error(404)
             return
+        if self.headers.get("Authorization") == f"Bearer {SYNTHETIC_TOKEN}":
+            SmokeHandler.authorization_received = True
         body = b'{"erro":"credencial-invalida"}'
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Bearer realm="smoke"')
@@ -122,6 +125,15 @@ def main(argv=None):
             encoding="utf-8",
         )
 
+    def execute(arguments):
+        try:
+            return run_engine(binary, arguments), None
+        except subprocess.TimeoutExpired:
+            return None, "tempo limite excedido"
+        except OSError as error:
+            reason = error.strerror or type(error).__name__
+            return None, f"falha ao executar o binário: {reason}"
+
     if not binary.is_file():
         print(f"Binário não encontrado: {binary}", file=sys.stderr)
         return 1
@@ -143,18 +155,25 @@ def main(argv=None):
             failed = False
 
             started = time.perf_counter()
-            result = run_engine(
-                binary,
+            result, error = execute(
                 [
                     "--workspace",
                     str(destination),
                     "import-postman",
                     str(source),
-                ],
+                ]
             )
-            passed = result.returncode == 0 and destination.is_file()
-            details = {"exit_code": result.returncode}
-            if not passed:
+            passed = (
+                result is not None
+                and result.returncode == 0
+                and destination.is_file()
+            )
+            details = {
+                "exit_code": result.returncode if result is not None else None
+            }
+            if error is not None:
+                details["error"] = error
+            elif not passed:
                 details["error"] = redact(result.stderr.strip())[-500:]
             record("import-postman", passed, started, details)
             if not passed:
@@ -163,25 +182,45 @@ def main(argv=None):
                 return 1
 
             started = time.perf_counter()
-            mode = stat.S_IMODE(destination.stat().st_mode)
+            mode = None
+            workspace = {}
+            saved_error = None
             try:
+                mode = stat.S_IMODE(destination.stat().st_mode)
                 workspace = json.loads(destination.read_text(encoding="utf-8"))
+            except OSError:
+                saved_error = "falha ao ler o workspace"
             except json.JSONDecodeError:
-                workspace = {}
-            collections = workspace.get("collections") or []
-            requests = collections[0].get("requests", []) if collections else []
-            if requests:
-                request_id = requests[0].get("id")
+                saved_error = "workspace não contém JSON válido"
+            else:
+                if not isinstance(workspace, dict):
+                    saved_error = "workspace JSON não é um objeto"
+                    workspace = {}
+            collections = workspace.get("collections")
+            if not isinstance(collections, list):
+                collections = []
+            requests = []
+            if collections and isinstance(collections[0], dict):
+                candidate = collections[0].get("requests")
+                if isinstance(candidate, list):
+                    requests = candidate
+            if requests and isinstance(requests[0], dict):
+                candidate_id = requests[0].get("id")
+                if isinstance(candidate_id, str) and candidate_id:
+                    request_id = candidate_id
             passed = (
-                mode == 0o600
+                saved_error is None
+                and mode == 0o600
                 and workspace.get("version") == 2
                 and bool(request_id)
             )
             details = {
-                "permission": f"{mode:04o}",
+                "permission": f"{mode:04o}" if mode is not None else None,
                 "workspace_version": workspace.get("version"),
                 "requests": len(requests),
             }
+            if saved_error is not None:
+                details["error"] = saved_error
             record("saved-file", passed, started, details)
             if not passed:
                 write_evidence()
@@ -189,10 +228,20 @@ def main(argv=None):
                 return 1
 
             started = time.perf_counter()
-            result = run_engine(binary, ["--workspace", str(destination), "inspect"])
-            passed = result.returncode == 0 and "1 requisição" in result.stdout
-            details = {"exit_code": result.returncode}
-            if not passed:
+            result, error = execute(
+                ["--workspace", str(destination), "inspect"]
+            )
+            details = {
+                "exit_code": result.returncode if result is not None else None
+            }
+            passed = (
+                result is not None
+                and result.returncode == 0
+                and "1 requisição" in (result.stdout or "")
+            )
+            if error is not None:
+                details["error"] = error
+            elif not passed:
                 details["error"] = redact(result.stderr.strip())[-500:]
             record("inspect", passed, started, details)
             if not passed:
@@ -201,16 +250,22 @@ def main(argv=None):
                 return 1
 
             started = time.perf_counter()
-            result = run_engine(
-                binary, ["--workspace", str(destination), "check", request_id]
+            result, error = execute(
+                ["--workspace", str(destination), "check", request_id]
             )
+            details = {
+                "exit_code": result.returncode if result is not None else None
+            }
             passed = (
-                result.returncode == 0
-                and "GET ·" in result.stdout
-                and "pronta." in result.stdout
+                result is not None
+                and result.returncode == 0
+                and "GET ·" in (result.stdout or "")
+                and "pronta." in (result.stdout or "")
             )
-            details = {"exit_code": result.returncode, "method": "GET"}
-            if not passed:
+            details["method"] = "GET"
+            if error is not None:
+                details["error"] = error
+            elif not passed:
                 details["error"] = redact(result.stderr.strip())[-500:]
             record("check", passed, started, details)
             if not passed:
@@ -218,9 +273,9 @@ def main(argv=None):
                 print(f"Falha em check: {details}", file=sys.stderr)
                 return 1
 
+            SmokeHandler.authorization_received = False
             started = time.perf_counter()
-            result = run_engine(
-                binary,
+            result, error = execute(
                 [
                     "--workspace",
                     str(destination),
@@ -229,30 +284,53 @@ def main(argv=None):
                     "--json",
                     "--timeout-ms",
                     "5000",
-                ],
+                ]
             )
-            details = {"exit_code": result.returncode}
-            passed = result.returncode == 0
-            if passed:
+            details = {
+                "exit_code": result.returncode if result is not None else None
+            }
+            passed = result is not None and result.returncode == 0
+            if error is not None:
+                details["error"] = error
+                passed = False
+            elif passed:
                 try:
                     response = json.loads(result.stdout)
                 except json.JSONDecodeError:
+                    response = None
+                    details["error"] = "resposta não contém JSON válido"
+                if not isinstance(response, dict):
                     response = {}
+                    details.setdefault(
+                        "error", "resposta JSON não é um objeto"
+                    )
                 status = response.get("status")
                 version = response.get("version", "")
+                auth_challenge = response.get("auth_challenge")
+                body_bytes = response.get("body_bytes", 0)
+                authorization_received = SmokeHandler.authorization_received
                 passed = (
-                    status == 401
+                    "error" not in details
+                    and status == 401
                     and isinstance(version, str)
                     and version.startswith("HTTP/")
-                    and response.get("auth_challenge") is True
-                    and response.get("body_bytes", 0) > 0
+                    and auth_challenge is True
+                    and isinstance(body_bytes, int)
+                    and not isinstance(body_bytes, bool)
+                    and body_bytes > 0
+                    and authorization_received
                 )
+                if not authorization_received and "error" not in details:
+                    details["error"] = (
+                        "cabeçalho Authorization esperado não chegou"
+                    )
                 details.update(
                     {
                         "http_status": status,
                         "http_version": version,
-                        "auth_challenge": response.get("auth_challenge"),
-                        "body_bytes": response.get("body_bytes"),
+                        "auth_challenge": auth_challenge,
+                        "body_bytes": body_bytes,
+                        "authorization_received": authorization_received,
                     }
                 )
             else:

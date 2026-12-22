@@ -1,7 +1,13 @@
+import os
 from pathlib import Path
 import unittest
 
-from tools.benchmark import measure_peak_rss_kib, percentile, summarize_times
+from tools.benchmark import (
+    GNU_TIME,
+    measure_peak_rss_kib,
+    percentile,
+    summarize_times,
+)
 
 
 class PercentileTests(unittest.TestCase):
@@ -22,6 +28,11 @@ class PercentileTests(unittest.TestCase):
 
 class RssMeasurementTests(unittest.TestCase):
     def test_measurement_ignores_parent_peak_rss(self):
+        if not (GNU_TIME.is_file() and os.access(GNU_TIME, os.X_OK)):
+            message = "GNU time ausente em /usr/bin/time; instale o pacote time"
+            if os.environ.get("MYHTTP_REQUIRE_TIME"):
+                self.fail(message)
+            self.skipTest(message)
         hog = bytearray(100 * 1024 * 1024)
         for offset in range(0, len(hog), 4096):
             hog[offset] = 1
