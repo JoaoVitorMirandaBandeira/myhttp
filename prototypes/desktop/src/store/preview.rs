@@ -13,7 +13,7 @@ use std::{
 use http::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
 use myhttp_core::{
     AuthType, BodyType, Collection, Environment, PrepareError, PreparedField, PreparedRequest,
-    PreparedUpload, Request, Scope, Upload, UploadField, Workspace,
+    PreparedUpload, Request, Scope, Upload, UploadField, Workspace, read_pair_lines,
 };
 use regex::{Captures, Regex};
 
@@ -76,6 +76,14 @@ pub fn sensitive_header<'a>(name: &str, value: impl Fn(&str) -> Option<&'a str>)
         value(capture[1].trim()).map_or_else(|| capture[0].to_owned(), str::to_owned)
     });
     resolved.contains("{{") || sensitive_name(&resolved)
+}
+
+/// Linhas ativas e a posição de cada uma; as desativadas não são resolvidas no envio.
+fn active_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    // O separador não muda o que está desativado.
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| read_pair_lines(line, '=').any(|pair| pair.enabled))
 }
 
 /// Nomes referenciados num texto.
@@ -617,12 +625,12 @@ impl Scopes {
             }
         };
         field(&request.url, &|probe, reference| probe.url = reference);
-        for (index, line) in request.headers.lines().enumerate() {
+        for (index, line) in active_lines(&request.headers) {
             field(line, &|probe, reference| {
                 probe.headers = format!("{}h:{reference}", "\n".repeat(index));
             });
         }
-        for (index, line) in request.params.lines().enumerate() {
+        for (index, line) in active_lines(&request.params) {
             field(line, &|probe, reference| {
                 probe.params = format!("{}p={reference}", "\n".repeat(index));
             });
@@ -640,7 +648,7 @@ impl Scopes {
         match request.body_type {
             BodyType::None => {}
             BodyType::Form => {
-                for (index, line) in request.body.lines().enumerate() {
+                for (index, line) in active_lines(&request.body) {
                     field(line, &|probe, reference| {
                         probe.body_type = BodyType::Form;
                         probe.body = format!("{}k={reference}", "\n".repeat(index));
