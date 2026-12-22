@@ -106,6 +106,19 @@ Coleções mantêm a hierarquia de pastas, variáveis, cabeçalhos e os modos de
 
 O comando lista, por item, o que não foi importado ou foi ajustado: scripts (nunca executados), autenticações sem suporte (definidas como Nenhuma), corpos form-data, binários e GraphQL, exemplos de resposta, itens desativados e pastas renomeadas. O relatório não mostra valores de campos. Os valores importados ficam no arquivo com permissão `0600`.
 
+### Importar e exportar no Insomnia
+
+Só a exportação JSON v4 do Insomnia é aceita; o YAML v5 é recusado. Como na importação do Postman, o destino precisa ser um arquivo novo.
+
+```sh
+cargo run --locked -p myhttp-engine -- --workspace /caminho/workspace-novo.json import-insomnia insomnia.json
+cargo run --locked -p myhttp-engine -- --workspace /caminho/workspace.json export-insomnia > insomnia.json
+```
+
+Cada workspace vira uma coleção, com pastas, variáveis e autenticação Bearer, Basic e API key. O ambiente base vira as variáveis da coleção, e cada subambiente vira um ambiente; ele só fica ativo se for o único. `{{ _.nome }}` vira `{{nome}}`. Tags `{% %}` ficam como texto e nunca são executadas. O relatório lista o que foi ignorado ou ajustado. No myhttp o ambiente vence a pasta; nomes definidos nos dois são informados, e vale conferir o valor usado em cada ferramenta.
+
+A exportação escreve o JSON no stdout e as perdas no stderr. Credenciais de autenticação e variáveis, cabeçalhos e parâmetros reconhecidos como sensíveis são sempre removidos. Em autenticação e em variáveis de nome sensível, referências como `{{senha}}` também saem vazias. O corpo das requisições, o caminho das URLs e variáveis com outros nomes **não** são verificados: revise o arquivo antes de compartilhar.
+
 ### Referência do protótipo
 
 - `myhttp/core.py` modela requisições, variáveis, importação e persistência sem depender do GTK.
