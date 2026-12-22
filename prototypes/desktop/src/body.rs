@@ -125,24 +125,19 @@ impl BodyDraft {
         let mut subscriptions = vec![
             cx.subscribe(&raw, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    let draft = &mut this.drafts[id];
-                    draft.body.raw_format_error = None;
-                    draft.dirty = true;
-                    cx.notify();
+                    this.drafts[id].body.raw_format_error = None;
+                    this.touch(id, cx);
                 }
             }),
             cx.subscribe(&gql_query, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.drafts[id].dirty = true;
-                    cx.notify();
+                    this.touch(id, cx);
                 }
             }),
             cx.subscribe(&gql_variables, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    let draft = &mut this.drafts[id];
-                    draft.body.gql_format_error = None;
-                    draft.dirty = true;
-                    cx.notify();
+                    this.drafts[id].body.gql_format_error = None;
+                    this.touch(id, cx);
                 }
             }),
         ];
@@ -160,8 +155,7 @@ impl BodyDraft {
                         input.set_placeholder(FORMATS[i].3, window, cx);
                         input.set_highlighter(FORMATS[i].1, cx);
                     });
-                    draft.dirty = true;
-                    cx.notify();
+                    this.touch(id, cx);
                 }
             },
         ));
@@ -283,6 +277,7 @@ impl Workbench {
             draft.body.raw.clone()
         };
         let current = editor.read(cx).value();
+        let mut formatted_text = false;
         match apply_format(&current) {
             Ok(Some(formatted)) => {
                 if graphql {
@@ -290,7 +285,7 @@ impl Workbench {
                 } else {
                     draft.body.raw_format_error = None;
                 }
-                draft.dirty = true;
+                formatted_text = true;
                 editor.update(cx, |state, cx| state.replace_all(formatted, window, cx));
             }
             Ok(None) => {
@@ -308,6 +303,9 @@ impl Workbench {
                     draft.body.raw_format_error = Some(message);
                 }
             }
+        }
+        if formatted_text {
+            self.touch(request, cx);
         }
         cx.notify();
     }
@@ -332,10 +330,8 @@ impl Workbench {
                     .checked(body.kind == kind)
                     .text_color(rgb(if body.kind == kind { TEXT } else { TEXT_MUTED }))
                     .on_change(cx.listener(move |this, _, _, cx| {
-                        let draft = &mut this.drafts[request];
-                        draft.body.kind = kind;
-                        draft.dirty = true;
-                        cx.notify();
+                        this.drafts[request].body.kind = kind;
+                        this.touch(request, cx);
                     }))
             }))
             .when(body.kind == BodyKind::Raw, |row| {
@@ -556,10 +552,8 @@ impl Workbench {
                         )
                         .on_click(cx.listener(move |_, _, _, cx| {
                             pick_file(cx, move |this, path, cx| {
-                                let draft = &mut this.drafts[request];
-                                draft.body.binary = Some(path);
-                                draft.dirty = true;
-                                cx.notify();
+                                this.drafts[request].body.binary = Some(path);
+                                this.touch(request, cx);
                             })
                         })),
                 )

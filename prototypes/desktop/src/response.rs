@@ -296,7 +296,7 @@ impl Workbench {
                             .text_size(px(11.))
                             .child(format!("{} · {}", entry.at, entry.environment)),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.select(request, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.reopen(request, cx)))
             }))
     }
 

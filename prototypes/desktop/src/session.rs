@@ -1,0 +1,295 @@
+//! Abas de requisição ao longo do tempo: rascunho automático, recuperação, fechamento e
+//! o que muda nelas quando a árvore muda.
+
+use std::time::Duration;
+
+use gpui_kit::{component::IndexPath, prelude::*, *};
+
+use crate::{
+    AUTH_TYPES, Draft, TabKey, Workbench,
+    dialog::Dialog,
+    response::ResponseState,
+    store::{self, Change, DraftState, Edit, NodeRef},
+};
+
+/// Tempo sem digitar até guardar o rascunho.
+const AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
+
+impl Draft {
+    /// O que a aba tem para salvar ou guardar.
+    pub fn edit(&self, cx: &App) -> Result<Edit, String> {
+        Ok(Edit {
+            draft_id: self.draft_id.clone(),
+            slot: self.slot,
+            request_id: self.request_id.clone(),
+            collection_id: self.collection_id.clone(),
+            base: self.base.clone(),
+            form: self.form(cx)?,
+        })
+    }
+
+    /// A aba volta a ser igual ao arquivo.
+    pub fn settle(&mut self) {
+        self.dirty = false;
+        self.edited = false;
+        self.base = None;
+        self.draft_notice = None;
+    }
+
+    /// Há algo que se perderia sem salvar.
+    pub fn unsaved(&self) -> bool {
+        !self.removed && self.dirty && self.edited
+    }
+
+    /// Mantém no seletor a autenticação do arquivo, que o rascunho tinha trocado.
+    fn offer_auth(&mut self, kind: &'static str, window: &mut Window, cx: &mut App) {
+        if self.preserved_auth.is_some() {
+            return;
+        }
+        self.preserved_auth = Some(kind);
+        let selected = usize::from(self.auth == store::AuthChoice::Bearer);
+        let mut options = AUTH_TYPES.to_vec();
+        options.push(kind);
+        self.auth_select.update(cx, |select, cx| {
+            select.set_items(options, window, cx);
+            select.set_selected_index(Some(IndexPath::default().row(selected)), window, cx);
+        });
+    }
+}
+
+impl Workbench {
+    /// Marca a aba como alterada e reinicia a espera do rascunho automático.
+    pub fn touch(&mut self, id: usize, cx: &mut Context<Self>) {
+        let draft = &mut self.drafts[id];
+        draft.dirty = true;
+        draft.edited = true;
+        self.close_warned = false;
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
+    pub fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        // Substituir a tarefa cancela a espera anterior.
+        self.autosave = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(AUTOSAVE_DELAY).await;
+            let _ = view.update(cx, |this, cx| {
+                this.flush_drafts(cx);
+            });
+        }));
+    }
+
+    /// Guarda as abas alteradas e devolve as que não ficaram guardadas.
+    pub fn flush_drafts(&mut self, cx: &mut Context<Self>) -> Vec<usize> {
+        let mut ids = Vec::new();
+        let mut edits = Vec::new();
+        let mut kept_out = Vec::new();
+        for (id, draft) in self.drafts.iter_mut().enumerate() {
+            if !draft.unsaved() {
+                continue;
+            }
+            match draft.edit(cx) {
+                Ok(edit) => {
+                    ids.push(id);
+                    edits.push(edit);
+                }
+                Err(reason) => {
+                    draft.draft_notice = Some(reason);
+                    kept_out.push(id);
+                }
+            }
+        }
+        // Sem nada a gravar, um aviso de falha anterior já não vale.
+        if edits.is_empty() {
+            self.draft_error = None;
+        } else {
+            match self.store.store_drafts(&edits) {
+                Ok(states) => {
+                    self.draft_error = None;
+                    for (id, state) in ids.into_iter().zip(states) {
+                        let draft = &mut self.drafts[id];
+                        match state {
+                            DraftState::Stored => draft.draft_notice = None,
+                            DraftState::Clean => draft.settle(),
+                            DraftState::Blocked(reason) => {
+                                draft.draft_notice = Some(reason);
+                                kept_out.push(id);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.draft_error = Some(format!(
+                        "Os rascunhos não foram guardados. {error} As edições continuam na janela."
+                    ));
+                    kept_out.extend(ids);
+                }
+            }
+        }
+        cx.notify();
+        kept_out
+    }
+
+    /// Guarda os rascunhos antes de fechar a janela. Se algo se perderia, segura o
+    /// primeiro fechamento e avisa.
+    pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let lost = self.flush_drafts(cx);
+        if lost.is_empty() || self.close_warned {
+            return true;
+        }
+        self.close_warned = true;
+        let names: Vec<_> = lost
+            .into_iter()
+            .map(|id| format!("\"{}\"", self.drafts[id].name.read(cx).value()))
+            .collect();
+        self.save_error = Some(format!(
+            "Há alterações sem rascunho em {}. Salve, ou feche de novo para sair e perdê-las.",
+            names.join(", ")
+        ));
+        false
+    }
+
+    /// Reabre as abas dos rascunhos do arquivo. Devolve se alguma foi aberta.
+    pub fn restore_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (recovered, notice) = self.store.recover_drafts();
+        self.save_error = notice;
+        let mut first = None;
+        for item in recovered {
+            let id = self.drafts.len();
+            let mut draft = Draft::new(id, item.slot, &item.request, window, cx);
+            if let Some((collection, request)) = item.slot {
+                let saved = &self.store.workspace().collections[collection].requests[request];
+                if let Some(kind) = store::preserved_auth(saved.auth_type) {
+                    draft.offer_auth(kind, window, cx);
+                }
+            }
+            draft.draft_id = item.draft_id;
+            draft.request_id = item.request.id.clone();
+            draft.collection_id = item.collection_id;
+            draft.base = Some(item.request);
+            draft.dirty = true;
+            draft.edited = true;
+            self.drafts.push(draft);
+            self.select(id, cx);
+            first.get_or_insert(id);
+        }
+        if let Some(id) = first {
+            self.select(id, cx);
+        }
+        first.is_some()
+    }
+
+    /// Fecha a aba, perguntando antes se ela tem alterações.
+    pub fn request_close(&mut self, key: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        if let TabKey::Request(id) = key
+            && self.drafts[id].unsaved()
+        {
+            self.open_dialog(
+                Dialog::Close {
+                    draft: id,
+                    highlighted: 0,
+                },
+                window,
+                cx,
+            );
+            return;
+        }
+        self.close_tab(key, cx);
+    }
+
+    pub fn save_and_close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.select(id, cx);
+        if self.save_request(id, window, cx) {
+            self.close_tab(TabKey::Request(id), cx);
+        }
+    }
+
+    /// Descarta o rascunho e a edição; a aba de uma requisição salva volta ao arquivo.
+    pub fn discard_and_close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.store.discard_draft(&self.drafts[id].draft_id) {
+            self.save_error = Some(format!("O rascunho não foi descartado. {error}"));
+            cx.notify();
+            return;
+        }
+        self.close_tab(TabKey::Request(id), cx);
+        match self.drafts[id].slot {
+            Some((collection, request)) => {
+                let saved =
+                    self.store.workspace().collections[collection].requests[request].clone();
+                // A posição na lista é o que as inscrições e o histórico guardam.
+                self.drafts[id] = Draft::new(id, Some((collection, request)), &saved, window, cx);
+            }
+            None => self.drafts[id].removed = true,
+        }
+        cx.notify();
+    }
+
+    /// Reabre uma aba citada pelo histórico.
+    pub fn reopen(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.drafts[id].removed {
+            self.save_error = Some("Essa requisição não existe mais.".to_owned());
+            cx.notify();
+        } else {
+            self.select(id, cx);
+        }
+    }
+
+    /// Grava uma mudança na árvore e ajusta as abas. Devolve o item criado.
+    pub fn change(
+        &mut self,
+        change: Change,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<NodeRef>, String> {
+        let outcome = self.store.change(&change)?;
+        self.save_error = None;
+        for id in 0..self.drafts.len() {
+            let draft = &mut self.drafts[id];
+            if draft.removed {
+                continue;
+            }
+            // Excluída a coleção de destino, a requisição nova vai para a primeira.
+            if let Change::Delete(NodeRef::Collection(deleted)) = &change
+                && draft.collection_id.as_ref() == Some(deleted)
+            {
+                draft.collection_id = None;
+            }
+            let Some(slot) = draft.slot else {
+                continue;
+            };
+            if let Some(slot) = outcome.slot(slot) {
+                draft.slot = Some(slot);
+            } else {
+                draft.removed = true;
+                if matches!(draft.response, ResponseState::Sending(_)) {
+                    draft.response = ResponseState::Cancelled;
+                }
+                self.close_tab(TabKey::Request(id), cx);
+            }
+        }
+        if let Change::Rename(NodeRef::Request(renamed), _) = &change {
+            self.show_saved_name(renamed, window, cx);
+        }
+        if let Some(moved) = &outcome.moved {
+            self.tree.folder_moved(moved);
+        }
+        // Os rascunhos das abas abertas podem precisar de nova gravação.
+        self.schedule_autosave(cx);
+        cx.notify();
+        Ok(outcome.created)
+    }
+
+    fn show_saved_name(&mut self, request_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        for draft in self.drafts.iter().filter(|draft| !draft.removed) {
+            let Some((collection, request)) = draft.slot else {
+                continue;
+            };
+            let saved = &self.store.workspace().collections[collection].requests[request];
+            if saved.id == request_id {
+                let name = saved.name.clone();
+                draft
+                    .name
+                    .update(cx, |input, cx| input.set_value(name, window, cx));
+            }
+        }
+    }
+}

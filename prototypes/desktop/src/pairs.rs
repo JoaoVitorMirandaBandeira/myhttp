@@ -171,8 +171,7 @@ impl PairEditor {
                         && let Some(form) = this.pair_editor_mut(request, kind).form_row(row)
                     {
                         form.file_mode = *label == "Arquivo";
-                        this.drafts[request].dirty = true;
-                        cx.notify();
+                        this.touch(request, cx);
                     }
                 });
             FormKind {
@@ -501,8 +500,7 @@ impl PairEditor {
                                                     .form_row(row_id)
                                                 {
                                                     form.path = Some(path);
-                                                    this.drafts[request].dirty = true;
-                                                    cx.notify();
+                                                    this.touch(request, cx);
                                                 }
                                             });
                                         })),
