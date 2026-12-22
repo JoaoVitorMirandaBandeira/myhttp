@@ -1,34 +1,22 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::collections::HashMap;
 
 use gpui_kit::{
     component::{
         checkbox::Checkbox,
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
-        select::{Select, SelectEvent},
     },
     prelude::*,
     *,
 };
 
-use crate::body::{file_name, pick_file};
 use crate::store::{Row, keep_origins, query_pairs, sensitive_header};
-use crate::{Choice, ChoiceState, Icon, IconName, Workbench, action, choice, field, theme::*};
+use crate::{Workbench, action, field, theme::*};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PairKind {
     Params,
     Headers,
-    FormData,
     UrlEncoded,
-}
-
-const FIELD_TYPES: [&str; 2] = ["Texto", "Arquivo"];
-
-struct FormKind {
-    select: ChoiceState,
-    file_mode: bool,
-    path: Option<PathBuf>,
-    _subscription: Subscription,
 }
 
 pub struct PairEditor {
@@ -55,7 +43,6 @@ pub struct PairRow {
     /// O usuário pediu para ver o valor de um cabeçalho sensível.
     revealed: bool,
     _subscriptions: [Subscription; 3],
-    form: Option<FormKind>,
 }
 
 impl PairEditor {
@@ -207,25 +194,6 @@ impl PairEditor {
                 },
             )
         });
-        let form = (kind == PairKind::FormData).then(|| {
-            let select = choice(&FIELD_TYPES, 0, window, cx);
-            let row = key.entity_id();
-            let subscription =
-                cx.subscribe(&select, move |this, _, event: &SelectEvent<Choice>, cx| {
-                    if let SelectEvent::Confirm(Some(label)) = event
-                        && let Some(form) = this.pair_editor_mut(request, kind).form_row(row)
-                    {
-                        form.file_mode = *label == "Arquivo";
-                        this.touch(request, cx);
-                    }
-                });
-            FormKind {
-                select,
-                file_mode: false,
-                path: None,
-                _subscription: subscription,
-            }
-        });
         PairRow {
             key,
             value,
@@ -235,7 +203,6 @@ impl PairEditor {
             masked,
             revealed: false,
             _subscriptions: subscriptions,
-            form,
         }
     }
 
@@ -346,14 +313,6 @@ impl PairEditor {
                 .collect::<Vec<_>>()
                 .join("&"),
         )
-    }
-
-    fn form_row(&mut self, row: EntityId) -> Option<&mut FormKind> {
-        self.rows
-            .iter_mut()
-            .find(|p| p.key.entity_id() == row)?
-            .form
-            .as_mut()
     }
 
     /// Mascara os valores de cabeçalhos de credencial que não foram revelados. `values`
@@ -528,9 +487,6 @@ impl PairEditor {
                     table_header()
                         .child(fixed_cell(40., false))
                         .child(header_cell("Chave", 1.))
-                        .when(kind == PairKind::FormData, |head| {
-                            head.child(fixed_cell(110., true).child("Tipo"))
-                        })
                         .child(header_cell("Valor", 1.))
                         .child(header_cell("Descrição", 1.2))
                         .child(fixed_cell(40., true)),
@@ -550,80 +506,24 @@ impl PairEditor {
                             ),
                         )
                         .child(input_cell(&row.key, 1., true, window, cx))
-                        .when_some(row.form.as_ref(), |line, form| {
-                            line.child(
-                                fixed_cell(110., true).child(
-                                    Select::new(&form.select)
-                                        .appearance(false)
-                                        .w_full()
-                                        .accessibility_label("Tipo do campo"),
-                                ),
-                            )
-                        })
-                        .child(
-                            if let Some(form) = row.form.as_ref().filter(|form| form.file_mode) {
-                                let row_id = row.key.entity_id();
-                                flexible_cell(1.).child(
-                                    action("pick-file")
-                                        .min_w_0()
-                                        .gap_2()
-                                        .text_color(rgb(if form.path.is_some() {
-                                            TEXT
-                                        } else {
-                                            ACCENT_TEXT
-                                        }))
-                                        .child(
-                                            Icon::new(IconName::Paperclip)
-                                                .size(px(14.))
-                                                .flex_none(),
-                                        )
-                                        .child(
-                                            div().min_w_0().truncate().child(
-                                                form.path
-                                                    .as_deref()
-                                                    .map(file_name)
-                                                    .unwrap_or_else(|| "Selecionar arquivo".into()),
-                                            ),
-                                        )
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            pick_file(cx, move |this, path, cx| {
-                                                if let Some(form) = this
-                                                    .pair_editor_mut(request, kind)
-                                                    .form_row(row_id)
-                                                {
-                                                    form.path = Some(path);
-                                                    this.touch(request, cx);
-                                                }
-                                            });
+                        .child(input_cell(&row.value, 1., true, window, cx).when(
+                            row.masked || row.revealed,
+                            |cell| {
+                                cell.child(
+                                    action("show-header")
+                                        .flex_none()
+                                        .px_1()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(ACCENT_TEXT))
+                                        .child(if row.revealed { "Ocultar" } else { "Mostrar" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let editor = this.pair_editor_mut(request, kind);
+                                            editor.rows[i].revealed = !editor.rows[i].revealed;
+                                            cx.notify();
                                         })),
                                 )
-                            } else {
-                                input_cell(&row.value, 1., true, window, cx).when(
-                                    row.masked || row.revealed,
-                                    |cell| {
-                                        cell.child(
-                                            action("show-header")
-                                                .flex_none()
-                                                .px_1()
-                                                .text_size(px(12.))
-                                                .text_color(rgb(ACCENT_TEXT))
-                                                .child(if row.revealed {
-                                                    "Ocultar"
-                                                } else {
-                                                    "Mostrar"
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let editor =
-                                                        this.pair_editor_mut(request, kind);
-                                                    editor.rows[i].revealed =
-                                                        !editor.rows[i].revealed;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    },
-                                )
                             },
-                        )
+                        ))
                         .child(input_cell(&row.description, 1.2, false, window, cx))
                         .child(
                             fixed_cell(40., true).child(
