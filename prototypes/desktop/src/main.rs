@@ -5,12 +5,16 @@ mod json_format;
 mod live_http;
 mod pairs;
 mod response;
+mod store;
 mod theme;
 
-use std::{borrow::Cow, collections::VecDeque, fmt};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
+    fmt,
+};
 
-use body::BodyDraft;
-use demo::EXAMPLES;
+use body::{BodyDraft, BodyKind};
 use environments::{Environment, EnvironmentPopup, mask_token, resolve};
 use gpui_kit::{
     assets::IconName,
@@ -31,6 +35,7 @@ use gpui_kit::{
 };
 use pairs::{PairEditor, PairKind};
 use response::{HistoryEntry, ResponseState, ResponseTab, ResponseView};
+use store::{Active, AuthChoice, Form, Node, Store};
 
 use theme::*;
 
@@ -244,7 +249,10 @@ const AUTH_TYPES: [&str; 2] = ["Sem autenticação", "Bearer token"];
 
 struct Draft {
     name: Entity<InputState>,
-    folder: Option<&'static str>,
+    /// Posição (coleção, requisição) no arquivo; ausente até o primeiro salvamento.
+    slot: Option<(usize, usize)>,
+    /// Requisição nova que já aparece na árvore.
+    in_tree: bool,
     dirty: bool,
     _name_subscription: Subscription,
     method: HttpMethod,
@@ -253,7 +261,9 @@ struct Draft {
     editing_custom_method: bool,
     method_error: Option<String>,
     auth_select: ChoiceState,
-    bearer: bool,
+    auth: AuthChoice,
+    /// Tipo de autenticação do arquivo que a janela não edita.
+    preserved_auth: Option<&'static str>,
     _edit_subscriptions: Vec<Subscription>,
     url: Entity<InputState>,
     parameters: PairEditor,
@@ -268,11 +278,16 @@ struct Draft {
 }
 
 impl Draft {
-    fn new(index: usize, window: &mut Window, cx: &mut Context<Workbench>) -> Self {
-        let example = EXAMPLES.get(index);
-        let name = cx.new(|cx| {
-            InputState::new(window, cx).default_value(example.map_or("Nova requisição", |e| e.name))
-        });
+    fn new(
+        index: usize,
+        slot: Option<(usize, usize)>,
+        request: &myhttp_core::Request,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) -> Self {
+        let form = store::form_from_request(request);
+        let preserved_auth = store::preserved_auth(request.auth_type);
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(form.name.clone()));
         let name_subscription = cx.subscribe(&name, move |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.drafts[index].dirty = true;
@@ -282,7 +297,7 @@ impl Draft {
         let url = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Digite a URL")
-                .default_value(example.map_or("{{baseUrl}}/", |e| e.url))
+                .default_value(form.url.clone())
         });
         let url_subscription = cx.subscribe_in(
             &url,
@@ -301,28 +316,27 @@ impl Draft {
                 _ => {}
             },
         );
-        let method = HttpMethod::parse(example.map_or("GET", |e| e.method))
-            .expect("método inicial de exemplo válido");
+        // `form.method` já é um verbo válido; o erro avisa que o arquivo trazia outro.
+        let method_error = HttpMethod::parse(&request.method)
+            .err()
+            .map(|error| format!("{error} O valor do arquivo é mantido se o método não mudar."));
+        let method = HttpMethod::parse(&form.method)
+            .unwrap_or_else(|_| HttpMethod(SharedString::new_static("GET")));
         let (choices, selected_method) = method_choices(&method);
         let method_select =
             cx.new(|cx| SelectState::new(choices, Some(selected_method), window, cx));
         let custom_method_input = cx.new(|cx| InputState::new(window, cx).placeholder("Ex.: HEAD"));
-        let auth_select = choice(&AUTH_TYPES, usize::from(example.is_some()), window, cx);
-        let token = cx.new(|cx| InputState::new(window, cx).default_value("{{token}}"));
-        let description = if index == 0 {
-            "Inclui limites da conta"
-        } else {
-            ""
+        let mut auth_options = AUTH_TYPES.to_vec();
+        auth_options.extend(preserved_auth);
+        let selected_auth = match form.auth {
+            AuthChoice::None => 0,
+            AuthChoice::Bearer => 1,
+            AuthChoice::Keep => 2,
         };
-        let parameters = PairEditor::new(
-            index,
-            PairKind::Params,
-            example.map_or("", |e| e.params),
-            window,
-            cx,
-        );
-        parameters.set_first_description(description, window, cx);
-        let body = BodyDraft::new(index, example.map(|e| e.body), window, cx);
+        let auth_select = choice(&auth_options, selected_auth, window, cx);
+        let token = cx.new(|cx| InputState::new(window, cx).default_value(form.token.clone()));
+        let parameters = PairEditor::new(index, PairKind::Params, &form.params, window, cx);
+        let body = BodyDraft::new(index, &form, window, cx);
         let edit_subscriptions = vec![
             cx.subscribe_in(
                 &method_select,
@@ -366,7 +380,13 @@ impl Draft {
                 &auth_select,
                 move |this, _, event: &SelectEvent<Choice>, cx| {
                     if let SelectEvent::Confirm(Some(auth)) = event {
-                        this.drafts[index].bearer = *auth == AUTH_TYPES[1];
+                        this.drafts[index].auth = if *auth == AUTH_TYPES[0] {
+                            AuthChoice::None
+                        } else if *auth == AUTH_TYPES[1] {
+                            AuthChoice::Bearer
+                        } else {
+                            AuthChoice::Keep
+                        };
                         this.drafts[index].dirty = true;
                         cx.notify();
                     }
@@ -381,27 +401,23 @@ impl Draft {
         ];
         Self {
             name,
-            folder: example.map(|e| e.group),
-            dirty: example.is_none(),
+            slot,
+            in_tree: false,
+            dirty: slot.is_none(),
             _name_subscription: name_subscription,
             method,
             method_select,
             custom_method_input,
             editing_custom_method: false,
-            method_error: None,
+            method_error,
             auth_select,
-            bearer: example.is_some(),
+            auth: form.auth,
+            preserved_auth,
             _edit_subscriptions: edit_subscriptions,
             url,
             parameters,
             token,
-            headers: PairEditor::new(
-                index,
-                PairKind::Headers,
-                example.map_or("", |e| e.headers),
-                window,
-                cx,
-            ),
+            headers: PairEditor::new(index, PairKind::Headers, &form.headers, window, cx),
             body,
             request_tab: RequestTab::Params,
             response_tab: ResponseTab::Body,
@@ -409,6 +425,32 @@ impl Draft {
             response: ResponseState::Idle,
             _url_subscription: url_subscription,
         }
+    }
+
+    /// O que está na tela, para comparar com o arquivo e gravar.
+    fn form(&self, cx: &App) -> Result<Form, String> {
+        let rows = |editor: &PairEditor, place: &str| {
+            editor
+                .snapshot(cx)
+                .ok_or_else(|| format!("Corrija a edição em lote de {place}."))
+        };
+        Ok(Form {
+            name: self.name.read(cx).value().to_string(),
+            method: self.method.as_str().to_owned(),
+            url: self.url.read(cx).value().to_string(),
+            params: rows(&self.parameters, "parâmetros")?,
+            headers: rows(&self.headers, "cabeçalhos")?,
+            body_kind: self.body.kind,
+            raw_format: self.body.raw_format,
+            raw: self.body.raw.read(cx).value().to_string(),
+            urlencoded: if self.body.kind == BodyKind::UrlEncoded {
+                rows(&self.body.urlencoded, "corpo urlencoded")?
+            } else {
+                Vec::new()
+            },
+            auth: self.auth,
+            token: self.token.read(cx).value().to_string(),
+        })
     }
 }
 
@@ -435,6 +477,12 @@ enum TabKey {
     Environment(usize),
 }
 
+/// Busca atual e requisições já abertas, por posição no arquivo.
+struct TreeQuery {
+    filter: String,
+    opened: HashMap<(usize, usize), usize>,
+}
+
 struct StackedPanel {
     state: Entity<ResizableState>,
     preferred: Option<Pixels>,
@@ -443,17 +491,23 @@ struct StackedPanel {
 
 struct Workbench {
     filter: Entity<InputState>,
+    store: Store,
+    /// Falha do último salvamento.
+    save_error: Option<String>,
+    /// Só as requisições já abertas ou criadas; a lista apenas cresce.
     drafts: Vec<Draft>,
     open_tabs: Vec<TabKey>,
     active: Option<TabKey>,
     environments: Vec<Environment>,
     active_environment: Option<usize>,
+    /// O ambiente ativo foi escolhido na janela e ainda não foi gravado.
+    active_environment_touched: bool,
     environment_popup: Option<EnvironmentPopup>,
     section: Section,
     focus: FocusHandle,
     narrow_sidebar: bool,
-    collection_open: bool,
-    folders_open: [bool; 3],
+    /// Coleções e pastas recolhidas; caminho vazio é a própria coleção.
+    closed_folders: HashSet<(usize, String)>,
     side_by_side: bool,
     live_http: bool,
     stacked_panels: [StackedPanel; 4],
@@ -463,7 +517,7 @@ struct Workbench {
 }
 
 impl Workbench {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar requisições"));
         let filter_subscription = cx.subscribe_in(
             &filter,
@@ -496,21 +550,39 @@ impl Workbench {
                 cx.stop_propagation();
             }
         });
-        Self {
+        let workspace = store.workspace();
+        let environments = workspace
+            .environments
+            .iter()
+            .enumerate()
+            .map(|(slot, environment)| {
+                let form = store::env_form(environment);
+                Environment::new(&form, Some(slot), window, cx)
+            })
+            .collect();
+        let active_environment = workspace
+            .environments
+            .iter()
+            .position(|environment| environment.id == workspace.active_environment);
+        let first_request = workspace
+            .collections
+            .iter()
+            .position(|collection| !collection.requests.is_empty());
+        let mut workbench = Self {
             filter,
-            drafts: (0..EXAMPLES.len())
-                .map(|index| Draft::new(index, window, cx))
-                .collect(),
-            open_tabs: vec![TabKey::Request(0), TabKey::Request(1)],
-            active: Some(TabKey::Request(0)),
-            environments: Environment::examples(window, cx),
-            active_environment: Some(0),
+            store,
+            save_error: None,
+            drafts: Vec::new(),
+            open_tabs: Vec::new(),
+            active: None,
+            environments,
+            active_environment,
+            active_environment_touched: false,
             environment_popup: None,
             section: Section::Collections,
             focus: cx.focus_handle(),
             narrow_sidebar: false,
-            collection_open: true,
-            folders_open: [true; 3],
+            closed_folders: HashSet::new(),
             side_by_side: false,
             live_http: false,
             stacked_panels: std::array::from_fn(|_| StackedPanel {
@@ -521,7 +593,34 @@ impl Workbench {
             history: VecDeque::new(),
             _filter_subscription: filter_subscription,
             _shortcut_subscription: shortcuts,
+        };
+        if let Some(collection) = first_request {
+            workbench.open_request(collection, 0, window, cx);
         }
+        workbench
+    }
+
+    /// Abre a requisição do arquivo, criando o rascunho na primeira vez.
+    fn open_request(
+        &mut self,
+        collection: usize,
+        request: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let slot = Some((collection, request));
+        let index = match self.drafts.iter().position(|draft| draft.slot == slot) {
+            Some(index) => index,
+            None => {
+                let index = self.drafts.len();
+                let request =
+                    self.store.workspace().collections[collection].requests[request].clone();
+                self.drafts
+                    .push(Draft::new(index, slot, &request, window, cx));
+                index
+            }
+        };
+        self.select(index, cx);
     }
 
     fn shortcut(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -537,7 +636,7 @@ impl Workbench {
                     self.send(cx);
                 }
             }
-            "s" => self.save_request(cx),
+            "s" => self.save_current(window, cx),
             "n" => self.new_request(false, window, cx),
             "w" => {
                 if let Some(index) = self
@@ -607,12 +706,10 @@ impl Workbench {
 
     fn new_request(&mut self, in_collection: bool, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.drafts.len();
-        let mut draft = Draft::new(index, window, cx);
+        let mut draft = Draft::new(index, None, &store::new_request(), window, cx);
         if in_collection {
-            draft.folder = Some("Sem pasta");
-            draft.dirty = false;
-            self.collection_open = true;
-            self.folders_open[2] = true;
+            draft.in_tree = true;
+            self.closed_folders.remove(&(0, String::new()));
         }
         self.drafts.push(draft);
         self.select(index, cx);
@@ -718,6 +815,8 @@ impl Workbench {
             .iter()
             .any(|draft| matches!(draft.response, ResponseState::Sending(_)));
         let color = if sending { WARNING } else { SUCCESS };
+        let status = if sending { "Enviando…" } else { "Pronto" };
+        let unsaved_environment = self.active_environment_unsaved();
         StatusBar::new()
             .h(px(28.))
             .flex_none()
@@ -732,7 +831,14 @@ impl Workbench {
                     .gap(px(6.))
                     .text_color(rgb(color))
                     .child(dot(6., color))
-                    .child(if sending { "Enviando…" } else { "Pronto" }),
+                    .child(status)
+                    .when(unsaved_environment, |line| {
+                        line.child(
+                            div()
+                                .text_color(rgb(WARNING))
+                                .child("· Ambiente ativo não salvo (Ctrl+S)"),
+                        )
+                    }),
             )
             .right(
                 action("layout")
@@ -875,95 +981,126 @@ impl Workbench {
 
     fn collection_tree(&self, cx: &Context<Self>) -> Div {
         let filter = self.filter.read(cx).value().trim().to_lowercase();
-        let searching = !filter.is_empty();
-        let expanded = self.collection_open || searching;
-        let matches = |draft: &Draft| {
-            draft.folder.is_some() && draft.name.read(cx).value().to_lowercase().contains(&filter)
-        };
-        div()
-            .flex()
-            .flex_col()
-            .child(
-                tree_button("collection", expanded, "Demo API")
-                    .pl_2()
-                    .font_weight(FontWeight::MEDIUM)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.collection_open = !this.collection_open;
-                        cx.notify();
-                    })),
+        let opened: HashMap<_, _> = self
+            .drafts
+            .iter()
+            .enumerate()
+            .filter_map(|(id, draft)| Some((draft.slot?, id)))
+            .collect();
+        let mut unsaved: Vec<_> = self
+            .drafts
+            .iter()
+            .enumerate()
+            .filter(|(_, draft)| draft.in_tree && draft.slot.is_none())
+            .filter(|(_, draft)| draft.name.read(cx).value().to_lowercase().contains(&filter))
+            .map(|(id, draft)| self.draft_row(id, draft, 1, cx))
+            .collect();
+        let query = TreeQuery { filter, opened };
+        let mut rows = Vec::new();
+        for (collection, node) in self.store.tree().iter().enumerate() {
+            // Requisições novas vão para a primeira coleção.
+            let extra = std::mem::take(&mut unsaved);
+            rows.extend(self.folder_rows(collection, node, 0, &query, extra, cx));
+        }
+        // Sem coleção, as novas ficam soltas até o primeiro salvamento.
+        rows.append(&mut unsaved);
+        let empty = rows.is_empty();
+        div().flex().flex_col().children(rows).when(empty, |tree| {
+            tree.child(
+                div()
+                    .p_2()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(if query.filter.is_empty() {
+                        "Nenhuma requisição ainda."
+                    } else {
+                        "Nenhuma requisição encontrada."
+                    }),
             )
-            .when(expanded, |tree| {
-                tree.children(
-                    ["Contas", "Usuários", "Sem pasta"]
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(folder, title)| {
-                            let items = self
-                                .drafts
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, draft)| draft.folder == Some(title) && matches(draft))
-                                .collect::<Vec<_>>();
-                            if items.is_empty() {
-                                return None;
-                            }
-                            let open = self.folders_open[folder] || searching;
-                            Some(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        tree_button(("folder", folder), open, title)
-                                            .pl(px(26.))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.folders_open[folder] =
-                                                    !this.folders_open[folder];
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .when(open, |list| {
-                                        list.children(items.into_iter().map(|(id, draft)| {
-                                            let selected = self.active == Some(TabKey::Request(id));
-                                            action(("request", id))
-                                                .accessibility_label(draft.name.read(cx).value())
-                                                .justify_start()
-                                                .h(px(30.))
-                                                .pl(px(44.))
-                                                .pr_2()
-                                                .gap(px(10.))
-                                                .text_color(rgb(if selected {
-                                                    TEXT
-                                                } else {
-                                                    TEXT_SECONDARY
-                                                }))
-                                                .when(selected, |button| {
-                                                    button.bg(rgb(BG_SELECTED))
-                                                })
-                                                .child(method_label(&draft.method))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(draft.name.read(cx).value()),
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.select(id, cx)
-                                                }))
-                                        }))
-                                    }),
-                            )
-                        }),
-                )
-            })
-            .when(!self.drafts.iter().any(matches), |tree| {
-                tree.child(
-                    div()
-                        .p_2()
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("Nenhuma requisição encontrada."),
-                )
-            })
+        })
+    }
+
+    /// Linhas de uma coleção ou pasta. Na busca, some o que não tem resultado.
+    fn folder_rows(
+        &self,
+        collection: usize,
+        node: &Node,
+        depth: usize,
+        query: &TreeQuery,
+        extra: Vec<AnyElement>,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let filter = query.filter.as_str();
+        let searching = !filter.is_empty();
+        let mut children = Vec::new();
+        for folder in &node.folders {
+            children.extend(self.folder_rows(collection, folder, depth + 1, query, Vec::new(), cx));
+        }
+        for &index in &node.requests {
+            let slot = (collection, index);
+            let request = &self.store.workspace().collections[collection].requests[index];
+            let id = query.opened.get(&slot).copied();
+            let name = id.map_or_else(
+                || SharedString::from(request.name.clone()),
+                |id| self.drafts[id].name.read(cx).value(),
+            );
+            if !name.to_lowercase().contains(filter) {
+                continue;
+            }
+            children.push(match id {
+                Some(id) => self.draft_row(id, &self.drafts[id], depth + 1, cx),
+                None => {
+                    let method = HttpMethod::parse(&request.method)
+                        .unwrap_or_else(|_| HttpMethod(SharedString::new_static("?")));
+                    request_row(
+                        SharedString::from(format!("request-{collection}-{index}")),
+                        name,
+                        &method,
+                        depth + 1,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_request(collection, index, window, cx)
+                    }))
+                    .into_any_element()
+                }
+            });
+        }
+        children.extend(extra);
+        if searching && children.is_empty() {
+            return Vec::new();
+        }
+        let key = (collection, node.path.clone());
+        let open = searching || !self.closed_folders.contains(&key);
+        let header = tree_button(
+            SharedString::from(format!("folder-{collection}-{}", node.path)),
+            open,
+            node.name.clone(),
+        )
+        .pl(px(8. + 18. * depth as f32))
+        .when(depth == 0, |button| button.font_weight(FontWeight::MEDIUM))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if !this.closed_folders.remove(&key) {
+                this.closed_folders.insert(key.clone());
+            }
+            cx.notify();
+        }));
+        let mut rows = vec![header.into_any_element()];
+        if open {
+            rows.extend(children);
+        }
+        rows
+    }
+
+    fn draft_row(&self, id: usize, draft: &Draft, depth: usize, cx: &Context<Self>) -> AnyElement {
+        request_row(
+            ("draft", id),
+            draft.name.read(cx).value(),
+            &draft.method,
+            depth,
+            self.active == Some(TabKey::Request(id)),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx)))
+        .into_any_element()
     }
 
     fn open_requests(&self, cx: &Context<Self>) -> Div {
@@ -1002,7 +1139,7 @@ impl Workbench {
                                     .text_size(px(10.))
                                     .text_color(rgb(TEXT_MUTED))
                                     .child("ENV"),
-                                false,
+                                self.environment_dirty(id, cx),
                             ),
                         };
                         let active = self.active == Some(key);
@@ -1146,18 +1283,163 @@ impl Workbench {
         cx.notify();
     }
 
-    fn save_request(&mut self, cx: &mut Context<Self>) {
-        if self.current_request().is_none() {
+    fn save_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active {
+            Some(TabKey::Request(id)) => self.save_request(id, window, cx),
+            Some(TabKey::Environment(id)) => self.save_environment(id, cx),
+            None => self.save_active_environment(cx),
+        }
+    }
+
+    fn save_request(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // Um verbo digitado e ainda não confirmado também é salvo; se for inválido, nada é.
+        self.confirm_custom_method(id, window, cx);
+        if self.drafts[id].editing_custom_method {
+            self.report_save(Err("Corrija o verbo HTTP antes de salvar.".to_owned()), cx);
             return;
         }
-        let draft = self.draft_mut();
-        if draft.folder.is_none() {
-            draft.folder = Some("Sem pasta");
-            self.collection_open = true;
-            self.folders_open[2] = true;
+        let active = self.active_environment_change();
+        let saves_active = active != Active::Keep;
+        let draft = &self.drafts[id];
+        let name = draft.name.read(cx).value();
+        let result = draft
+            .form(cx)
+            .and_then(|form| self.store.save_request(draft.slot, &form, active))
+            .map(|slot| {
+                let draft = &mut self.drafts[id];
+                draft.slot = Some(slot);
+                draft.dirty = false;
+                if saves_active {
+                    self.active_environment_touched = false;
+                }
+            })
+            .map_err(|error| format!("\"{name}\" não foi salva. {error}"));
+        if result.is_ok() {
+            self.drop_replaced_auth(id, window, cx);
         }
-        self.draft_mut().dirty = false;
+        self.report_save(result, cx);
+    }
+
+    /// Gravado outro tipo, o que veio do arquivo deixa de existir e sai do seletor.
+    fn drop_replaced_auth(&mut self, id: usize, window: &mut Window, cx: &mut App) {
+        let draft = &mut self.drafts[id];
+        if draft.auth == AuthChoice::Keep || draft.preserved_auth.take().is_none() {
+            return;
+        }
+        let selected = usize::from(draft.auth == AuthChoice::Bearer);
+        draft.auth_select.update(cx, |select, cx| {
+            select.set_items(AUTH_TYPES.to_vec(), window, cx);
+            select.set_selected_index(Some(IndexPath::default().row(selected)), window, cx);
+        });
+    }
+
+    fn save_environment(&mut self, id: usize, cx: &mut Context<Self>) {
+        let active = if self.active_environment_touched && self.active_environment == Some(id) {
+            Active::Saved
+        } else {
+            self.active_environment_change()
+        };
+        let saves_active = active != Active::Keep;
+        let environment = &self.environments[id];
+        let form = environment.form(cx);
+        let result = self
+            .store
+            .save_environment(environment.slot, &form, active)
+            .map(|slot| {
+                self.environments[id].slot = Some(slot);
+                if saves_active {
+                    self.active_environment_touched = false;
+                }
+            })
+            .map_err(|error| format!("Ambiente \"{}\" não foi salvo. {error}", form.name));
+        self.report_save(result, cx);
+    }
+
+    fn save_active_environment(&mut self, cx: &mut Context<Self>) {
+        let Active::Id(environment) = self.active_environment_change() else {
+            return;
+        };
+        let result = self
+            .store
+            .save_active_environment(environment)
+            .map(|()| self.active_environment_touched = false)
+            .map_err(|error| format!("Ambiente ativo não foi salvo. {error}"));
+        self.report_save(result, cx);
+    }
+
+    fn report_save(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        self.save_error = result.err();
         cx.notify();
+    }
+
+    fn choose_environment(&mut self, id: Option<usize>) {
+        self.active_environment = id;
+        self.active_environment_touched = true;
+    }
+
+    /// O ambiente ativo a gravar junto. Um ambiente que ainda não está no arquivo não é
+    /// referenciado até ser salvo.
+    fn active_environment_change(&self) -> Active {
+        if !self.active_environment_touched {
+            return Active::Keep;
+        }
+        let Some(id) = self.active_environment else {
+            return Active::Id(String::new());
+        };
+        self.environments[id].slot.map_or(Active::Keep, |slot| {
+            Active::Id(self.store.workspace().environments[slot].id.clone())
+        })
+    }
+
+    fn active_environment_unsaved(&self) -> bool {
+        match self.active_environment_change() {
+            Active::Id(id) => id != self.store.workspace().active_environment,
+            _ => self.active_environment_touched,
+        }
+    }
+
+    fn environment_dirty(&self, id: usize, cx: &App) -> bool {
+        let environment = &self.environments[id];
+        environment.slot.is_none_or(|slot| {
+            let saved = &self.store.workspace().environments[slot];
+            store::apply_env_form(saved, &environment.form(cx)).map_or(true, |next| next != *saved)
+        })
+    }
+
+    fn breadcrumb(&self, draft: &Draft) -> String {
+        let Some((collection, request)) = draft.slot else {
+            return "Rascunho".to_owned();
+        };
+        let collection = &self.store.workspace().collections[collection];
+        let folder = &collection.requests[request].folder;
+        if folder.is_empty() {
+            collection.name.clone()
+        } else {
+            format!("{} / {folder}", collection.name)
+        }
+    }
+
+    /// Erros de abertura e de salvamento, sempre em texto.
+    fn error_banner(&self) -> Option<Stateful<Div>> {
+        let message = self
+            .save_error
+            .as_deref()
+            .or_else(|| self.store.load_error())?
+            .to_owned();
+        Some(
+            div()
+                .id("file-error")
+                .role(Role::Status)
+                .aria_label(message.clone())
+                .flex_none()
+                .px_4()
+                .py_2()
+                .bg(rgb(DANGER_BANNER_BG))
+                .border_b_1()
+                .border_color(rgb(DANGER_BANNER_BORDER))
+                .text_color(rgb(DANGER_BANNER_TEXT))
+                .child(format!("Erro: {message}")),
+        )
     }
 
     fn request_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -1206,12 +1488,12 @@ impl Workbench {
                     .gap_2()
                     .h(px(48.))
                     .px_5()
-                    .child(div().flex_none().text_color(rgb(TEXT_MUTED)).child(
-                        draft.folder.map_or_else(
-                            || "Rascunho".to_owned(),
-                            |folder| format!("Demo API / {folder}"),
-                        ),
-                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(self.breadcrumb(draft)),
+                    )
                     .child(div().text_color(rgb(TEXT_SUBTLE)).child("/"))
                     .child(
                         div().w(px(280.)).min_w_0().child(
@@ -1235,7 +1517,9 @@ impl Workbench {
                             .text_color(rgb(if draft.dirty { TEXT } else { TEXT_MUTED }))
                             .child(Icon::new(IconName::Save).size(px(14.)))
                             .child(if draft.dirty { "Salvar" } else { "Salvo" })
-                            .on_click(cx.listener(|this, _, _, cx| this.save_request(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_current(window, cx)),
+                            ),
                     ),
             )
             .child(
@@ -1460,12 +1744,7 @@ impl Workbench {
         {
             let url = &self.drafts[id].url;
             let current = url.read(cx).value();
-            let base = current.split('?').next().unwrap_or_default();
-            let next = if query.is_empty() {
-                base.to_owned()
-            } else {
-                format!("{base}?{query}")
-            };
+            let next = store::url_with_query(&current, &query);
             if next != current.as_str() {
                 url.update(cx, |input, cx| input.set_value(next, window, cx));
             }
@@ -1509,7 +1788,7 @@ impl Workbench {
                             .bg(rgb(BG_RAISED)),
                     ),
             )
-            .when(draft.bearer, |row| {
+            .when(draft.auth == AuthChoice::Bearer, |row| {
                 row.child(
                     div()
                         .flex_1()
@@ -1539,12 +1818,20 @@ impl Workbench {
                         ),
                 )
             })
-            .when(!draft.bearer, |row| {
+            .when(draft.auth != AuthChoice::Bearer, |row| {
+                let notice = match draft.preserved_auth {
+                    Some(kind) if draft.auth == AuthChoice::Keep => format!(
+                        "Autenticação \"{kind}\" definida no arquivo. Ela é mantida ao salvar, mas esta janela não a edita nem a aplica no envio."
+                    ),
+                    _ => "Esta requisição será enviada sem cabeçalho Authorization.".to_owned(),
+                };
                 row.child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .pt(px(22.))
                         .text_color(rgb(TEXT_MUTED))
-                        .child("Esta requisição será enviada sem cabeçalho Authorization."),
+                        .child(notice),
                 )
             })
     }
@@ -1574,6 +1861,18 @@ impl Workbench {
                             .child(format!(" ({count})")),
                     )
                 })
+                .when_some(
+                    draft
+                        .preserved_auth
+                        .filter(|_| tab == RequestTab::Auth && draft.auth == AuthChoice::Keep),
+                    |button, kind| {
+                        button.child(
+                            div()
+                                .text_color(rgb(TEXT_SUBTLE))
+                                .child(format!(" ({kind})")),
+                        )
+                    },
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.draft_mut().request_tab = tab;
                     cx.notify();
@@ -1615,7 +1914,11 @@ impl Render for Workbench {
         let has_method_error = self
             .current_request()
             .is_some_and(|id| self.drafts[id].method_error.is_some());
-        let extra = px(24. * (usize::from(missing_url) + usize::from(has_method_error)) as f32);
+        let banner = self.error_banner();
+        let extra = px(
+            24. * (usize::from(missing_url) + usize::from(has_method_error)) as f32
+                + if banner.is_some() { 36. } else { 0. },
+        );
         let title_height = if client_decorated {
             TITLE_BAR_HEIGHT
         } else {
@@ -1714,6 +2017,7 @@ impl Render for Workbench {
                 )
             })
             .child(self.toolbar(cx))
+            .children(banner)
             .child(
                 div()
                     .flex()
@@ -1809,7 +2113,28 @@ fn field() -> Div {
         .bg(rgb(BG_FIELD))
 }
 
-fn tree_button(id: impl Into<ElementId>, expanded: bool, label: &'static str) -> Button {
+fn request_row(
+    id: impl Into<ElementId>,
+    name: SharedString,
+    method: &HttpMethod,
+    depth: usize,
+    selected: bool,
+) -> Button {
+    action(id)
+        .accessibility_label(name.clone())
+        .justify_start()
+        .h(px(30.))
+        .pl(px(8. + 18. * depth as f32))
+        .pr_2()
+        .gap(px(10.))
+        .text_color(rgb(if selected { TEXT } else { TEXT_SECONDARY }))
+        .when(selected, |button| button.bg(rgb(BG_SELECTED)))
+        .child(method_label(method))
+        .child(div().flex_1().min_w_0().truncate().child(name))
+}
+
+fn tree_button(id: impl Into<ElementId>, expanded: bool, label: impl Into<SharedString>) -> Button {
+    let label = label.into();
     Button::new(id)
         .accessibility_label(format!(
             "{} {label}",
@@ -1909,6 +2234,11 @@ fn tab_button(id: impl Into<ElementId>, title: &'static str, selected: bool) -> 
 }
 
 fn main() {
+    let store = Store::open(store::file_path(
+        std::env::args_os().nth(1),
+        std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("HOME"),
+    ));
     application().with_assets(Assets).run(|cx| {
         gpui_kit::init(cx);
         theme::apply(cx);
@@ -1945,7 +2275,7 @@ fn main() {
             cx,
             |window, cx| {
                 cx.new(|cx| {
-                    let view = Workbench::new(window, cx);
+                    let view = Workbench::new(store, window, cx);
                     view.focus.focus(window, cx);
                     view
                 })

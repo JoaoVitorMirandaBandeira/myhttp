@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 
 use crate::body::{file_name, pick_file};
+use crate::store::{Row, query_pairs};
 use crate::{Choice, ChoiceState, Icon, IconName, Workbench, action, choice, field, theme::*};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,7 +55,7 @@ impl PairEditor {
     pub fn new(
         request: usize,
         kind: PairKind,
-        data: &str,
+        data: &[Row],
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) -> Self {
@@ -79,12 +80,57 @@ impl PairEditor {
             kind,
             _raw_subscription: raw_subscription,
         };
-        editor.replace(
-            parse(data, separator).expect("pares iniciais válidos"),
-            window,
-            cx,
-        );
+        editor.rows = data
+            .iter()
+            .map(|row| {
+                editor.row(
+                    &row.key,
+                    &row.value,
+                    &row.description,
+                    row.enabled,
+                    window,
+                    cx,
+                )
+            })
+            .collect();
         editor
+    }
+
+    /// Linhas como estão na tela, incluindo as desativadas; `None` se a edição em lote
+    /// for inválida.
+    pub fn snapshot(&self, cx: &App) -> Option<Vec<Row>> {
+        let description = |index: usize| {
+            self.rows
+                .get(index)
+                .map(|row| row.description.read(cx).value().to_string())
+                .unwrap_or_default()
+        };
+        if self.bulk {
+            return Some(
+                parse(&self.raw.read(cx).value(), self.separator)?
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (key, value, enabled))| Row {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                        description: description(index),
+                        enabled,
+                    })
+                    .collect(),
+            );
+        }
+        Some(
+            self.rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| Row {
+                    key: row.key.read(cx).value().to_string(),
+                    value: row.value.read(cx).value().to_string(),
+                    description: description(index),
+                    enabled: row.enabled,
+                })
+                .collect(),
+        )
     }
 
     fn row(
@@ -166,14 +212,6 @@ impl PairEditor {
             .collect();
     }
 
-    pub fn set_first_description(&self, description: &str, window: &mut Window, cx: &mut App) {
-        if let Some(row) = self.rows.first() {
-            row.description.update(cx, |input, cx| {
-                input.set_value(description.to_owned(), window, cx)
-            });
-        }
-    }
-
     pub fn read_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Workbench>) {
         if self.bulk {
             let raw = self.raw.read(cx).value();
@@ -187,14 +225,9 @@ impl PairEditor {
             .filter(|row| row.enabled)
             .map(|row| row.description.read(cx).value())
             .collect();
-        let active: Vec<_> = url
-            .split_once('?')
-            .into_iter()
-            .flat_map(|(_, query)| query.split('&'))
-            .filter(|part| !part.is_empty())
+        let active: Vec<_> = query_pairs(url)
             .enumerate()
-            .map(|(i, part)| {
-                let (key, value) = part.split_once('=').unwrap_or((part, ""));
+            .map(|(i, (key, value))| {
                 let description = descriptions.get(i).map_or("", |s| s.as_ref());
                 self.row(key, value, description, true, window, cx)
             })

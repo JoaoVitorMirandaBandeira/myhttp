@@ -38,6 +38,10 @@ O ELF local tem como `NEEDED` no `readelf -d` `libxcb.so.1`, `libxkbcommon.so.0`
 - O binário foi medido apenas no perfil `dev` com `debug = 0` (167,6 MiB; 98,3 MiB após `strip`), não em release.
 - A fala do Orca e uma sessão dedicada do Xorg ainda não foram validadas.
 
+## Arquivo da janela Rust
+
+A janela lê e grava `$XDG_DATA_HOME/myhttp/desktop.json` (ou `~/.local/share/myhttp/desktop.json`), no formato v2; um caminho passado como primeiro argumento substitui o padrão. O arquivo é separado do `workspace.json` porque este pertence ao aplicativo Python, que não lê a versão 2: apontar a janela para ele o converte no primeiro salvamento, deixando o backup `.v1.bak`. Sem arquivo, a janela mostra os exemplos e só grava no primeiro salvamento; um arquivo ilegível, ou alterado por fora depois de aberto, não é sobrescrito. Descrições de linhas e variáveis desativadas ou secretas ficam em chaves `desktop_*` dos campos extras (os segredos continuam em texto puro).
+
 ## Pastas e rascunhos no formato v2
 
 No núcleo, `Collection` passou a carregar `folders: Vec<Folder>` para dar identidade e ordem às pastas declaradas; `Request.folder` continua sendo o caminho textual separado por `" / "`, e pastas referenciadas só por requisições continuam válidas na árvore. O módulo `organize` concentra as operações de coleção, pasta, requisição e rascunho, preservando IDs em renomear/mover, gerando IDs novos em duplicações e rejeitando com erro tipado (sem alteração parcial) casos como ID inexistente ou ambíguo, nome vazio, nome de pasta com `" / "`, colisão de caminho e mover pasta para dentro de si mesma. Rascunhos reconhecidos ficam em `workspace.extra["drafts"]` como lista `{ id, collection_id?, request }`; entradas desconhecidas ou em outro formato são preservadas, e operações de exclusão/aplicação só removem os rascunhos reconhecidos correspondentes.
