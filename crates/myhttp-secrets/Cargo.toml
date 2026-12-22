@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+myhttp-core = { path = "../myhttp-core" }
 oo7.workspace = true
 serde.workspace = true
 serde_json.workspace = true
