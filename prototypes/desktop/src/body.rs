@@ -183,6 +183,17 @@ impl BodyDraft {
         }
     }
 
+    /// Há algo em um editor de corpo que o `Form` da aba não leva.
+    pub fn has_hidden_content(&self, cx: &App) -> bool {
+        let has_rows =
+            |editor: &PairEditor| editor.snapshot(cx).is_none_or(|rows| !rows.is_empty());
+        self.binary.is_some()
+            || has_rows(&self.form)
+            || has_rows(&self.urlencoded)
+            || !self.gql_query.read(cx).value().is_empty()
+            || !matches!(self.gql_variables.read(cx).value().trim(), "" | "{}")
+    }
+
     fn automatic_content_type(&self) -> Option<&'static str> {
         match self.kind {
             BodyKind::None => None,
