@@ -1101,3 +1101,165 @@ fn credential_headers_are_recognized_by_name() {
         assert!(!sensitive_name(name), "{name}");
     }
 }
+
+#[test]
+fn available_variables_use_the_sending_precedence_and_mask_secrets() {
+    let (_dir, store) = scoped();
+    let scopes = store
+        .scopes(Some((0, 0)), None, None, &screen(&store))
+        .unwrap();
+    let available = scopes.available();
+    let find = |name: &str| {
+        available
+            .iter()
+            .find(|variable| variable.name == name)
+            .unwrap_or_else(|| panic!("{name} ausente em {available:?}"))
+    };
+    let host = find("host");
+    assert_eq!(host.origin, "Ambiente Local");
+    assert_eq!(host.value, "ambiente.test");
+    let base = find("base");
+    assert_eq!(base.origin, "Coleção Primeira");
+    assert_eq!(base.value, "http://ambiente.test");
+    // `cracha` é usado na autenticação e não pode mostrar "abc".
+    assert_eq!(find("cracha").value, MASK);
+    assert!(!format!("{available:?}").contains("abc"));
+
+    // Sem ambiente ativo, a pasta vence a coleção.
+    let mut none = screen(&store);
+    none.environment = None;
+    let scopes = store.scopes(Some((0, 0)), None, None, &none).unwrap();
+    let available = scopes.available();
+    let host = available
+        .iter()
+        .find(|variable| variable.name == "host")
+        .unwrap();
+    assert_eq!(host.origin, "Pasta Contas");
+    assert_eq!(host.value, "pasta.test");
+}
+
+#[test]
+fn available_masks_variables_used_only_in_the_unsaved_request() {
+    for use_case in ["bearer", "header", "query"] {
+        let (_dir, store) = scoped();
+        let mut screen = screen(&store);
+        screen
+            .environment
+            .as_mut()
+            .unwrap()
+            .variables
+            .push(Variable {
+                name: "chave".into(),
+                value: "valor-visivel".into(),
+                enabled: true,
+                secret: false,
+            });
+        assert!(!sensitive_name("chave"));
+        let mut edit = tab(&store, 0);
+        edit.form.auth = AuthType::None;
+        match use_case {
+            "bearer" => {
+                edit.form.auth = AuthType::Bearer;
+                edit.form.token = "{{chave}}".into();
+            }
+            "header" => {
+                edit.form.headers = vec![Row::new("X-Api-Key", "{{chave}}")];
+            }
+            "query" => {
+                edit.form.url = "http://localhost/a?api_key={{chave}}".into();
+                edit.form.params = vec![Row::new("api_key", "{{chave}}")];
+            }
+            _ => unreachable!(),
+        }
+        let request = store.edited(&edit).unwrap();
+        let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+        let available = scopes.available_matching(Some(&request), "cha");
+        let variable = available
+            .iter()
+            .find(|variable| variable.name == "chave")
+            .unwrap_or_else(|| panic!("{use_case}: {available:?}"));
+        assert_eq!(variable.value, MASK, "{use_case}");
+        assert!(variable.sensitive, "{use_case}");
+        assert!(
+            !format!("{available:?}").contains("valor-visivel"),
+            "{use_case}"
+        );
+        let inspected = store.inspect(&edit, &screen).unwrap();
+        assert_eq!(used(&inspected, "chave").value, MASK, "{use_case}");
+    }
+}
+
+#[test]
+fn request_that_does_not_build_hides_every_listed_value() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(Variable {
+            name: "chave".into(),
+            value: "valor-visivel".into(),
+            enabled: true,
+            secret: false,
+        });
+    let mut edit = tab(&store, 0);
+    edit.form.auth = AuthType::Bearer;
+    edit.form.token = "{{chave}}".into();
+    // Uma linha com valor e sem nome: a requisição da tela não monta.
+    edit.form.headers = vec![Row::new("", "sem-nome")];
+    assert!(store.edited(&edit).is_err());
+    let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+    for query in ["", "cha"] {
+        let available = scopes.available_for_screen(None, query);
+        let variable = available
+            .iter()
+            .find(|variable| variable.name == "chave")
+            .unwrap_or_else(|| panic!("{query:?}: {available:?}"));
+        assert_eq!(variable.value, MASK, "{query:?}");
+        assert!(variable.sensitive, "{query:?}");
+        assert_eq!(variable.origin, "Ambiente Local", "{query:?}");
+        assert!(
+            !format!("{available:?}").contains("valor-visivel"),
+            "{query:?}"
+        );
+        assert!(
+            available.iter().all(|variable| variable.value == MASK),
+            "{query:?}"
+        );
+    }
+}
+
+#[test]
+fn available_keeps_a_variable_with_a_missing_or_cyclic_value() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    let variables = &mut screen.environment.as_mut().unwrap().variables;
+    for (name, value) in [
+        ("quebrada", "{{ausente}}"),
+        ("ciclo", "{{ciclo}}"),
+        ("token_quebrado", "{{ausente}}"),
+    ] {
+        variables.push(Variable {
+            name: name.into(),
+            value: value.into(),
+            enabled: true,
+            secret: false,
+        });
+    }
+    let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+    let available = scopes.available();
+    let find = |name: &str| {
+        available
+            .iter()
+            .find(|variable| variable.name == name)
+            .unwrap_or_else(|| panic!("{name} ausente em {available:?}"))
+    };
+    for name in ["quebrada", "ciclo"] {
+        assert_eq!(find(name).origin, "Ambiente Local", "{name}");
+        assert!(find(name).value.is_empty(), "{name}");
+    }
+    assert_eq!(find("token_quebrado").value, MASK);
+    assert!(!format!("{available:?}").contains("ausente"));
+}
