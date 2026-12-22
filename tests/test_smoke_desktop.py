@@ -975,6 +975,29 @@ class SuiteTests(unittest.TestCase):
 
 
 class XvfbDriverTests(unittest.TestCase):
+    def test_xvfb_roda_com_noreset_para_nao_reiniciar_entre_clientes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, args_file = Path(directory), Path(directory) / "xvfb-args.json"
+            xwd_body = (
+                "import struct, sys\n"
+                "fields = [0] * 25; fields[0], fields[1], fields[11] = 100, 7, 32\n"
+                "words = [0x12141CFF, 0x9B98F8FF] * 16\n"
+                "sys.stdout.buffer.write(struct.pack('>25I', *fields) + b''.join(struct.pack('>I', w) for w in words))\n"
+            )
+            tools = _make_fake_toolchain(root, xwd_body)
+            tools["xvfb"] = _write_script(
+                root / "fake-bin" / "Xvfb",
+                "import json, os, sys, time\n"
+                f"open({str(args_file)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n"
+                "fd = int(sys.argv[sys.argv.index('-displayfd') + 1])\n"
+                "os.write(fd, b'77\\n'); os.close(fd); time.sleep(30)\n",
+            )
+            with sd.XvfbDriver(tools=tools) as driver:
+                xvfb_pid = driver._process.pid
+            self.assertIn("-noreset", json.loads(args_file.read_text(encoding="utf-8")))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(xvfb_pid, 0)
+
     def _make_app(self, root, marker, pid_file):
         return Path(_write_script(
             root / "fake-app",
