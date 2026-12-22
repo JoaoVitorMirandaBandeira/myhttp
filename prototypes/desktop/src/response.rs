@@ -7,7 +7,7 @@ use myhttp_transport::CancelHandle;
 use regex::Regex;
 
 use crate::{
-    Icon, IconName, RequestTab, TabKey, Workbench, action,
+    HttpMethod, Icon, IconName, RequestTab, TabKey, Workbench, action,
     body::{BodyKind, size_label},
     demo::{Exchange, Payload, SendError, SimulatedRequest, simulate},
     environments::{EnvironmentPopup, mask_token, resolve},
@@ -59,7 +59,7 @@ pub struct SendContext {
 
 pub struct HistoryEntry {
     request: usize,
-    method: &'static str,
+    method: HttpMethod,
     name: SharedString,
     status: Option<u16>,
     at: String,
@@ -137,7 +137,7 @@ impl Workbench {
                 })
             } else {
                 live_http::prepare(
-                    draft.method,
+                    draft.method.as_str(),
                     &url.text,
                     &headers,
                     draft.body.kind != BodyKind::None,
@@ -146,11 +146,13 @@ impl Workbench {
         } else {
             let payload = match draft.body.kind {
                 BodyKind::Binary => Payload::Binary,
-                BodyKind::GraphQl => Payload::GraphQl(draft.body.payload(&variables, cx)),
-                _ => Payload::Object(draft.body.payload(&variables, cx)),
+                BodyKind::GraphQl => {
+                    Payload::GraphQl(draft.body.payload(&variables, &environment_name, cx))
+                }
+                _ => Payload::Object(draft.body.payload(&variables, &environment_name, cx)),
             };
             SendMode::Simulated(simulate(SimulatedRequest {
-                method: draft.method,
+                method: draft.method.as_str(),
                 url: &url.text,
                 missing_url_variable: url.missing.first().map(String::as_str),
                 environment: &environment_name,
@@ -165,7 +167,7 @@ impl Workbench {
         };
         let mut history = HistoryEntry {
             request: id,
-            method: draft.method,
+            method: draft.method.clone(),
             name: draft.name.read(cx).value(),
             status: None,
             at: String::new(),
@@ -257,7 +259,12 @@ impl Workbench {
                             .items_center()
                             .gap_2()
                             .text_color(rgb(TEXT))
-                            .child(crate::method_label(entry.method).w_auto())
+                            .child(
+                                crate::method_label(&entry.method)
+                                    .min_w_0()
+                                    .w_auto()
+                                    .max_w(px(64.)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -267,6 +274,7 @@ impl Workbench {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .font_family(MONO)
                                     .text_size(px(11.))
                                     .text_color(rgb(color))

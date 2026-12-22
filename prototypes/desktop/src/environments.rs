@@ -134,7 +134,7 @@ pub struct Resolution {
 // TODO(P0-07): mover para myhttp-core
 pub fn resolve(text: &str, vars: &HashMap<SharedString, SharedString>) -> Resolution {
     static REFERENCE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}").unwrap());
+        LazyLock::new(|| Regex::new(r#"\{\{\s*([^{}"\r\n]+?)\s*\}\}"#).unwrap());
     let mut result = Resolution {
         text: String::new(),
         missing: Vec::new(),
@@ -143,7 +143,7 @@ pub fn resolve(text: &str, vars: &HashMap<SharedString, SharedString>) -> Resolu
     let mut end = 0;
     for capture in REFERENCE.captures_iter(text) {
         let whole = capture.get(0).unwrap();
-        let key = &capture[1];
+        let key = capture[1].trim();
         let value = vars.get(&SharedString::new(key));
         result.text.push_str(&text[end..whole.start()]);
         result.references.push((whole.range(), value.is_some()));
@@ -508,4 +508,30 @@ fn popup_surface(width: f32) -> Div {
             spread_radius: px(0.),
             inset: false,
         }])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::resolve;
+
+    #[test]
+    fn quotes_are_not_part_of_variable_names() {
+        let text = r#"["{{", "}}"]"#;
+        let resolution = resolve(text, &HashMap::new());
+        assert_eq!(resolution.text, text);
+        assert!(resolution.missing.is_empty(), "{:?}", resolution.missing);
+        assert!(resolution.references.is_empty());
+    }
+
+    #[test]
+    fn keeps_names_with_spaces_hyphens_dots_and_accents() {
+        for name in ["nome do cliente", "x-api-key", "api.url", "usuário"] {
+            let vars = HashMap::from([(name.into(), "ok".into())]);
+            let resolution = resolve(&format!("{{{{ {name} }}}}"), &vars);
+            assert_eq!(resolution.text, "ok", "{name}");
+            assert!(resolution.missing.is_empty(), "{name}");
+        }
+    }
 }

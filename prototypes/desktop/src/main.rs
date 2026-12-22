@@ -1,12 +1,13 @@
 mod body;
 mod demo;
 mod environments;
+mod json_format;
 mod live_http;
 mod pairs;
 mod response;
 mod theme;
 
-use std::{borrow::Cow, collections::VecDeque};
+use std::{borrow::Cow, collections::VecDeque, fmt};
 
 use body::BodyDraft;
 use demo::EXAMPLES;
@@ -19,9 +20,9 @@ use gpui_kit::{
     base::Button,
     component::{
         IndexPath, TITLE_BAR_HEIGHT, TitleBar,
-        input::{Input, InputEvent, InputState},
+        input::{Escape as InputEscape, Input, InputEvent, InputState},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
-        select::{Select, SelectEvent, SelectState},
+        select::{Select, SelectEvent, SelectItem, SelectState},
         tooltip::Tooltip,
         window_paddings,
     },
@@ -100,6 +101,145 @@ fn choice(
     })
 }
 
+/// Verbo HTTP validado por `http::Method::from_bytes` e normalizado em maiúsculas,
+/// armazenado dinamicamente sem `Box::leak`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpMethod(SharedString);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MethodError {
+    Empty,
+    InvalidToken(String),
+}
+
+impl fmt::Display for MethodError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "Informe um verbo HTTP."),
+            Self::InvalidToken(raw) if raw.is_empty() => write!(
+                f,
+                "Verbo HTTP inválido: caracteres de controle não são permitidos."
+            ),
+            Self::InvalidToken(raw) => write!(
+                f,
+                "Verbo HTTP inválido (\"{raw}\"): use apenas caracteres de token HTTP, como HEAD, OPTIONS ou PROPFIND."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MethodError {}
+
+impl HttpMethod {
+    pub fn parse(raw: &str) -> Result<Self, MethodError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(MethodError::Empty);
+        }
+        let normalized = trimmed.to_ascii_uppercase();
+        http::Method::from_bytes(normalized.as_bytes()).map_err(|_| {
+            let clean: String = trimmed
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(24)
+                .collect();
+            MethodError::InvalidToken(clean)
+        })?;
+        let shared = match normalized.as_str() {
+            "GET" => SharedString::new_static("GET"),
+            "POST" => SharedString::new_static("POST"),
+            "PUT" => SharedString::new_static("PUT"),
+            "PATCH" => SharedString::new_static("PATCH"),
+            "DELETE" => SharedString::new_static("DELETE"),
+            _ => SharedString::from(normalized),
+        };
+        Ok(Self(shared))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+
+    pub fn compact_label(&self) -> &str {
+        if self.as_str() == "DELETE" {
+            "DEL"
+        } else {
+            self.as_str()
+        }
+    }
+
+    pub fn is_preset(&self) -> bool {
+        demo::METHODS.contains(&self.as_str())
+    }
+}
+
+impl fmt::Display for HttpMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Atualiza `current` apenas quando `candidate` é um verbo HTTP válido.
+/// Em caso de erro, registra a mensagem em `error_slot` e preserva `current`.
+pub fn try_update_method(
+    current: &mut HttpMethod,
+    error_slot: &mut Option<String>,
+    candidate: &str,
+) -> Result<bool, MethodError> {
+    match HttpMethod::parse(candidate) {
+        Ok(next) => {
+            let changed = *current != next;
+            *current = next;
+            *error_slot = None;
+            Ok(changed)
+        }
+        Err(err) => {
+            *error_slot = Some(err.to_string());
+            Err(err)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MethodChoice {
+    Verb(HttpMethod),
+    Custom,
+}
+
+impl SelectItem for MethodChoice {
+    type Value = MethodChoice;
+
+    fn value(&self) -> &Self::Value {
+        self
+    }
+
+    fn title(&self) -> SharedString {
+        match self {
+            Self::Verb(method) => method.0.clone(),
+            Self::Custom => "Personalizado…".into(),
+        }
+    }
+}
+
+type MethodSelectState = Entity<SelectState<Vec<MethodChoice>>>;
+
+fn method_choices(current: &HttpMethod) -> (Vec<MethodChoice>, IndexPath) {
+    let mut items: Vec<MethodChoice> = demo::METHODS
+        .into_iter()
+        .map(|m| MethodChoice::Verb(HttpMethod(SharedString::new_static(m))))
+        .collect();
+    let target = MethodChoice::Verb(current.clone());
+    let row = if let Some(pos) = items.iter().position(|item| *item == target) {
+        pos
+    } else {
+        let pos = items.len();
+        items.push(target);
+        pos
+    };
+    items.push(MethodChoice::Custom);
+    (items, IndexPath::default().row(row))
+}
+
 const AUTH_TYPES: [&str; 2] = ["Sem autenticação", "Bearer token"];
 
 struct Draft {
@@ -107,8 +247,11 @@ struct Draft {
     folder: Option<&'static str>,
     dirty: bool,
     _name_subscription: Subscription,
-    method: &'static str,
-    method_select: ChoiceState,
+    method: HttpMethod,
+    method_select: MethodSelectState,
+    custom_method_input: Entity<InputState>,
+    editing_custom_method: bool,
+    method_error: Option<String>,
     auth_select: ChoiceState,
     bearer: bool,
     _edit_subscriptions: Vec<Subscription>,
@@ -158,13 +301,12 @@ impl Draft {
                 _ => {}
             },
         );
-        let method = example.map_or("GET", |e| e.method);
-        let method_select = choice(
-            &demo::METHODS,
-            demo::METHODS.iter().position(|m| *m == method).unwrap_or(0),
-            window,
-            cx,
-        );
+        let method = HttpMethod::parse(example.map_or("GET", |e| e.method))
+            .expect("método inicial de exemplo válido");
+        let (choices, selected_method) = method_choices(&method);
+        let method_select =
+            cx.new(|cx| SelectState::new(choices, Some(selected_method), window, cx));
+        let custom_method_input = cx.new(|cx| InputState::new(window, cx).placeholder("Ex.: HEAD"));
         let auth_select = choice(&AUTH_TYPES, usize::from(example.is_some()), window, cx);
         let token = cx.new(|cx| InputState::new(window, cx).default_value("{{token}}"));
         let description = if index == 0 {
@@ -182,14 +324,42 @@ impl Draft {
         parameters.set_first_description(description, window, cx);
         let body = BodyDraft::new(index, example.map(|e| e.body), window, cx);
         let edit_subscriptions = vec![
-            cx.subscribe(
+            cx.subscribe_in(
                 &method_select,
-                move |this, _, event: &SelectEvent<Choice>, cx| {
-                    if let SelectEvent::Confirm(Some(method)) = event {
-                        this.drafts[index].method = method;
-                        this.drafts[index].dirty = true;
+                window,
+                move |this, _, event: &SelectEvent<Vec<MethodChoice>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(choice)) = event {
+                        match choice {
+                            MethodChoice::Verb(selected) => {
+                                let changed = this.drafts[index].method != *selected;
+                                this.drafts[index].method = selected.clone();
+                                this.drafts[index].method_error = None;
+                                this.drafts[index].editing_custom_method = false;
+                                this.sync_method_select(index, window, cx);
+                                if changed {
+                                    this.drafts[index].dirty = true;
+                                }
+                                cx.notify();
+                            }
+                            MethodChoice::Custom => {
+                                this.start_custom_method(index, window, cx);
+                            }
+                        }
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &custom_method_input,
+                window,
+                move |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        this.confirm_custom_method(index, window, cx);
+                    }
+                    InputEvent::Change if this.drafts[index].method_error.is_some() => {
+                        this.drafts[index].method_error = None;
                         cx.notify();
                     }
+                    _ => {}
                 },
             ),
             cx.subscribe(
@@ -216,6 +386,9 @@ impl Draft {
             _name_subscription: name_subscription,
             method,
             method_select,
+            custom_method_input,
+            editing_custom_method: false,
+            method_error: None,
             auth_select,
             bearer: example.is_some(),
             _edit_subscriptions: edit_subscriptions,
@@ -403,6 +576,11 @@ impl Workbench {
         if !self.open_tabs.contains(&key) {
             self.open_tabs.push(key);
         }
+        if self.active != Some(key)
+            && let Some(id) = self.current_request()
+        {
+            self.discard_custom_method(id);
+        }
         self.active = Some(key);
         self.narrow_sidebar = false;
         self.environment_popup = None;
@@ -411,10 +589,11 @@ impl Workbench {
 
     fn close_tab(&mut self, position: usize, cx: &mut Context<Self>) {
         let closed = self.open_tabs.remove(position);
-        if let TabKey::Request(id) = closed
-            && matches!(self.drafts[id].response, ResponseState::Sending(_))
-        {
-            self.drafts[id].response = ResponseState::Cancelled;
+        if let TabKey::Request(id) = closed {
+            self.discard_custom_method(id);
+            if matches!(self.drafts[id].response, ResponseState::Sending(_)) {
+                self.drafts[id].response = ResponseState::Cancelled;
+            }
         }
         if self.active == Some(closed) {
             self.active = self
@@ -760,9 +939,10 @@ impl Workbench {
                                                 .when(selected, |button| {
                                                     button.bg(rgb(BG_SELECTED))
                                                 })
-                                                .child(method_label(draft.method))
+                                                .child(method_label(&draft.method))
                                                 .child(
                                                     div()
+                                                        .flex_1()
                                                         .min_w_0()
                                                         .truncate()
                                                         .child(draft.name.read(cx).value()),
@@ -808,7 +988,10 @@ impl Workbench {
                                 let draft = &self.drafts[id];
                                 (
                                     draft.name.read(cx).value(),
-                                    method_label(draft.method).w_auto(),
+                                    method_label(&draft.method)
+                                        .min_w_0()
+                                        .w_auto()
+                                        .max_w(px(64.)),
                                     draft.dirty,
                                 )
                             }
@@ -887,6 +1070,82 @@ impl Workbench {
             .child(self.environment_controls(cx))
     }
 
+    fn sync_method_select(&self, index: usize, window: &mut Window, cx: &mut App) {
+        let (items, selected) = method_choices(&self.drafts[index].method);
+        self.drafts[index].method_select.update(cx, |select, cx| {
+            select.set_items(items, window, cx);
+            select.set_selected_index(Some(selected), window, cx);
+        });
+    }
+
+    fn start_custom_method(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_method_select(index, window, cx);
+        let draft = &mut self.drafts[index];
+        draft.editing_custom_method = true;
+        draft.method_error = None;
+        let initial = if draft.method.is_preset() {
+            String::new()
+        } else {
+            draft.method.as_str().to_owned()
+        };
+        let input = draft.custom_method_input.clone();
+        input.update(cx, |state, cx| {
+            state.set_value(initial.clone(), window, cx);
+            if !initial.is_empty() {
+                state.select_all(window, cx);
+            }
+        });
+        window.on_next_frame(move |window, cx| {
+            input.read(cx).focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_custom_method(
+        &mut self,
+        index: usize,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.discard_custom_method(index);
+        let select = self.drafts[index].method_select.clone();
+        if restore_focus {
+            window.on_next_frame(move |window, cx| {
+                select.update(cx, |state, cx| state.focus(window, cx));
+            });
+        }
+        cx.notify();
+    }
+
+    fn discard_custom_method(&mut self, index: usize) {
+        let draft = &mut self.drafts[index];
+        draft.editing_custom_method = false;
+        draft.method_error = None;
+    }
+
+    fn confirm_custom_method(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.drafts[index].editing_custom_method {
+            return;
+        }
+        let candidate = self.drafts[index].custom_method_input.read(cx).value();
+        let draft = &mut self.drafts[index];
+        if let Ok(changed) =
+            try_update_method(&mut draft.method, &mut draft.method_error, &candidate)
+        {
+            if changed {
+                draft.dirty = true;
+            }
+            draft.editing_custom_method = false;
+            let select = draft.method_select.clone();
+            self.sync_method_select(index, window, cx);
+            window.on_next_frame(move |window, cx| {
+                select.update(cx, |state, cx| state.focus(window, cx));
+            });
+        }
+        cx.notify();
+    }
+
     fn save_request(&mut self, cx: &mut Context<Self>) {
         if self.current_request().is_none() {
             return;
@@ -902,7 +1161,14 @@ impl Workbench {
     }
 
     fn request_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let draft = self.draft();
+        let request_id = self.current_request().expect("aba de requisição");
+        let draft = &self.drafts[request_id];
+        let method_width = if draft.editing_custom_method {
+            190.
+        } else {
+            let extra_chars = draft.method.as_str().len().saturating_sub(6) as f32;
+            (104. + extra_chars * 8.).min(176.)
+        };
         let sending = matches!(draft.response, ResponseState::Sending(_));
         let url = draft.url.read(cx).value();
         let resolved = resolve(&url, &self.variables(cx));
@@ -994,21 +1260,84 @@ impl Workbench {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .w(px(104.))
+                                    .w(px(method_width))
                                     .h_full()
                                     .flex_none()
                                     .px_2()
                                     .border_r_1()
                                     .border_color(rgb(BORDER_STRONG))
-                                    .child(
-                                        Select::new(&draft.method_select)
-                                            .appearance(false)
-                                            .w_full()
-                                            .accessibility_label("Método")
-                                            .font_family(MONO)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(method_color(draft.method))),
-                                    ),
+                                    .when(draft.editing_custom_method, |slot| {
+                                        slot.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .w_full()
+                                                .gap_1()
+                                                .on_action(cx.listener(
+                                                    move |this, _: &InputEscape, window, cx| {
+                                                        this.cancel_custom_method(
+                                                            request_id, true, window, cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    div().flex_1().min_w_0().child(
+                                                        Input::new(&draft.custom_method_input)
+                                                            .appearance(false)
+                                                            .font_family(MONO)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .aria_label("Verbo HTTP personalizado")
+                                                            .w_full(),
+                                                    ),
+                                                )
+                                                .child(
+                                                    action("confirm-custom-method")
+                                                        .size(px(22.))
+                                                        .flex_none()
+                                                        .child("✓")
+                                                        .accessibility_label(
+                                                            "Confirmar verbo personalizado",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.confirm_custom_method(
+                                                                    request_id, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    action("cancel-custom-method")
+                                                        .size(px(22.))
+                                                        .flex_none()
+                                                        .child("×")
+                                                        .accessibility_label(
+                                                            "Cancelar verbo personalizado",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.cancel_custom_method(
+                                                                    request_id, true, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                    })
+                                    .when(!draft.editing_custom_method, |slot| {
+                                        slot.child(
+                                            Select::new(&draft.method_select)
+                                                .appearance(false)
+                                                .w_full()
+                                                .menu_width(px(176.))
+                                                .accessibility_label("Método")
+                                                .font_family(MONO)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(method_color(
+                                                    draft.method.as_str(),
+                                                ))),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -1069,6 +1398,19 @@ impl Workbench {
                             })),
                     ),
             )
+            .when_some(draft.method_error.clone(), |bar, error| {
+                bar.child(
+                    div()
+                        .id("method-error")
+                        .role(Role::Status)
+                        .aria_label(error.clone())
+                        .mx_5()
+                        .mb(px(10.))
+                        .text_size(px(12.))
+                        .text_color(rgb(DANGER))
+                        .child(error),
+                )
+            })
             .when(!missing.is_empty(), |bar| {
                 bar.child(
                     div()
@@ -1270,7 +1612,10 @@ impl Render for Workbench {
                 .missing
                 .is_empty()
         });
-        let extra = if missing_url { px(24.) } else { px(0.) };
+        let has_method_error = self
+            .current_request()
+            .is_some_and(|id| self.drafts[id].method_error.is_some());
+        let extra = px(24. * (usize::from(missing_url) + usize::from(has_method_error)) as f32);
         let title_height = if client_decorated {
             TITLE_BAR_HEIGHT
         } else {
@@ -1341,7 +1686,13 @@ impl Render for Workbench {
             .id("myhttp-workspace")
             .key_context("MyhttpWorkspace")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &DismissPopup, _, cx| {
+            .on_action(cx.listener(|this, _: &DismissPopup, window, cx| {
+                if let Some(id) = this.current_request()
+                    && this.drafts[id].editing_custom_method
+                {
+                    this.cancel_custom_method(id, true, window, cx);
+                    return;
+                }
                 this.environment_popup = None;
                 this.narrow_sidebar = false;
                 cx.notify();
@@ -1481,15 +1832,17 @@ fn tree_button(id: impl Into<ElementId>, expanded: bool, label: &'static str) ->
         .child(label)
 }
 
-fn method_label(method: &'static str) -> Div {
+fn method_label(method: &HttpMethod) -> Div {
     div()
-        .w(px(34.))
+        .min_w(px(34.))
+        .max_w(px(56.))
         .flex_none()
+        .truncate()
         .text_size(px(10.))
         .font_family(MONO)
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(method_color(method)))
-        .child(if method == "DELETE" { "DEL" } else { method })
+        .text_color(rgb(method_color(method.as_str())))
+        .child(method.compact_label().to_owned())
 }
 
 fn control(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Button {
@@ -1601,4 +1954,75 @@ fn main() {
         .expect("Não foi possível abrir a janela do myhttp.");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HttpMethod, try_update_method};
+
+    #[test]
+    fn parses_and_normalizes_preset_and_custom_http_methods() {
+        for (input, expected, preset, compact) in [
+            ("GET", "GET", true, "GET"),
+            ("  post ", "POST", true, "POST"),
+            ("pUt", "PUT", true, "PUT"),
+            ("patch", "PATCH", true, "PATCH"),
+            ("delete", "DELETE", true, "DEL"),
+            ("propfind", "PROPFIND", false, "PROPFIND"),
+            ("  head\t", "HEAD", false, "HEAD"),
+            ("options", "OPTIONS", false, "OPTIONS"),
+            ("mkcol", "MKCOL", false, "MKCOL"),
+            (
+                "version-control",
+                "VERSION-CONTROL",
+                false,
+                "VERSION-CONTROL",
+            ),
+            ("x-custom_verb", "X-CUSTOM_VERB", false, "X-CUSTOM_VERB"),
+        ] {
+            let parsed = HttpMethod::parse(input).expect(input);
+            assert_eq!(parsed.as_str(), expected);
+            assert_eq!(parsed.is_preset(), preset);
+            assert_eq!(parsed.compact_label(), compact);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_http_methods_and_preserves_previous_method() {
+        let mut current = HttpMethod::parse("POST").unwrap();
+        let mut error = None;
+
+        for invalid in [
+            "",
+            "   ",
+            "GET /",
+            "GET\nPOST",
+            "G\rET",
+            "MÉTODO",
+            "GET:80",
+            "A\"B",
+            "GET?x",
+            "(GET)",
+            "PROPFIND/1",
+        ] {
+            let err = try_update_method(&mut current, &mut error, invalid).expect_err(invalid);
+            assert_eq!(
+                current.as_str(),
+                "POST",
+                "substituiu método para {invalid:?}"
+            );
+            let shown = error.as_deref().expect("mensagem de erro ausente");
+            assert!(!shown.is_empty());
+            assert_eq!(shown, err.to_string());
+        }
+
+        // Um verbo válido limpa o erro anterior e só reporta mudança quando o método muda
+        assert!(try_update_method(&mut current, &mut error, "propfind").unwrap());
+        assert_eq!(current.as_str(), "PROPFIND");
+        assert!(error.is_none());
+
+        assert!(!try_update_method(&mut current, &mut error, "  PROPFIND ").unwrap());
+        assert_eq!(current.as_str(), "PROPFIND");
+        assert!(error.is_none());
+    }
 }

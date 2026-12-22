@@ -6,7 +6,7 @@ use std::{
 
 use gpui_kit::{
     component::{
-        input::{InputEvent, Textarea, TextareaState},
+        input::{Editor, EditorState, GutterStyle, InputEvent, TabSize},
         radio::Radio,
         select::{Select, SelectEvent},
     },
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     Choice, ChoiceState, Icon, IconName, Workbench, action, choice,
     environments::resolve,
+    json_format::{apply_format, diagnose_json},
     pairs::{PairEditor, PairKind},
     theme::*,
 };
@@ -73,14 +74,16 @@ const FORMATS: [(&str, &str, &str, &str); 5] = [
 
 pub struct BodyDraft {
     pub kind: BodyKind,
-    pub raw: Entity<TextareaState>,
+    pub raw: Entity<EditorState>,
     pub form: PairEditor,
     pub urlencoded: PairEditor,
     raw_format: usize,
     raw_select: ChoiceState,
+    raw_format_error: Option<String>,
     binary: Option<PathBuf>,
-    gql_query: Entity<TextareaState>,
-    gql_variables: Entity<TextareaState>,
+    gql_query: Entity<EditorState>,
+    gql_variables: Entity<EditorState>,
+    gql_format_error: Option<String>,
     heights: [Pixels; 3],
     _subscriptions: Vec<Subscription>,
 }
@@ -92,34 +95,65 @@ impl BodyDraft {
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) -> Self {
-        let textarea = |value: &str, hint, window: &mut Window, cx: &mut Context<Workbench>| {
+        let code_editor = |value: &str,
+                           hint,
+                           language: &'static str,
+                           window: &mut Window,
+                           cx: &mut Context<Workbench>| {
             cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(7)
+                EditorState::new(window, cx)
+                    .language(language)
+                    .tab_size(TabSize {
+                        tab_size: 2,
+                        hard_tabs: false,
+                    })
+                    .line_number(false)
+                    .folding(false)
+                    .indent_guides(false)
+                    .active_line_only_when_focused(true)
                     .placeholder(hint)
                     .default_value(value.to_owned())
             })
         };
-        let raw = textarea(sample.unwrap_or_default(), FORMATS[0].3, window, cx);
+        let raw = code_editor(
+            sample.unwrap_or_default(),
+            FORMATS[0].3,
+            FORMATS[0].1,
+            window,
+            cx,
+        );
         let query = if sample.is_some() {
             "query {\n  conta(id: 42) {\n    titular\n  }\n}"
         } else {
             ""
         };
-        let gql_query = textarea(query, "", window, cx);
-        let gql_variables = textarea("{}", "", window, cx);
+        let gql_query = code_editor(query, "", "graphql", window, cx);
+        let gql_variables = code_editor("{}", "", "json", window, cx);
         let raw_select = choice(&FORMATS.map(|format| format.0), 0, window, cx);
-        let mut subscriptions: Vec<_> = [&raw, &gql_query, &gql_variables]
-            .into_iter()
-            .map(|input| {
-                cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.drafts[id].dirty = true;
-                        cx.notify();
-                    }
-                })
-            })
-            .collect();
+        let mut subscriptions = vec![
+            cx.subscribe(&raw, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let draft = &mut this.drafts[id];
+                    draft.body.raw_format_error = None;
+                    draft.dirty = true;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&gql_query, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.drafts[id].dirty = true;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&gql_variables, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let draft = &mut this.drafts[id];
+                    draft.body.gql_format_error = None;
+                    draft.dirty = true;
+                    cx.notify();
+                }
+            }),
+        ];
         subscriptions.push(cx.subscribe_in(
             &raw_select,
             window,
@@ -129,8 +163,10 @@ impl BodyDraft {
                 {
                     let draft = &mut this.drafts[id];
                     draft.body.raw_format = i;
+                    draft.body.raw_format_error = None;
                     draft.body.raw.update(cx, |input, cx| {
-                        input.set_placeholder(FORMATS[i].3, window, cx)
+                        input.set_placeholder(FORMATS[i].3, window, cx);
+                        input.set_highlighter(FORMATS[i].1, cx);
                     });
                     draft.dirty = true;
                     cx.notify();
@@ -146,8 +182,10 @@ impl BodyDraft {
             raw,
             raw_format: 0,
             raw_select,
+            raw_format_error: None,
             gql_query,
             gql_variables,
+            gql_format_error: None,
             binary: None,
             form: PairEditor::new(id, PairKind::FormData, "", window, cx),
             urlencoded: PairEditor::new(id, PairKind::UrlEncoded, "", window, cx),
@@ -191,15 +229,20 @@ impl BodyDraft {
     pub fn payload(
         &self,
         variables: &HashMap<SharedString, SharedString>,
+        environment_name: &str,
         cx: &App,
     ) -> Result<Value, String> {
-        let resolved =
-            |state: &Entity<TextareaState>| resolve(&state.read(cx).value(), variables).text;
+        let parse_resolved = |state: &Entity<EditorState>, label: &str| -> Result<Value, String> {
+            let raw = state.read(cx).value();
+            if let Some(error) = diagnose_json(label, &raw, variables, environment_name) {
+                return Err(error);
+            }
+            let resolved = resolve(&raw, variables).text;
+            parse_json(&resolved).map_err(|_| format!("{label} inválido"))
+        };
         match self.kind {
             BodyKind::None => Ok(json!({})),
-            BodyKind::Raw if self.raw_format == 0 => {
-                parse_json(&resolved(&self.raw)).map_err(|_| "JSON inválido no corpo".to_owned())
-            }
+            BodyKind::Raw if self.raw_format == 0 => parse_resolved(&self.raw, "JSON"),
             BodyKind::Raw => Err(format!(
                 "A API demo espera JSON, recebeu {}",
                 FORMATS[self.raw_format].1
@@ -224,9 +267,9 @@ impl BodyDraft {
                 ))
             }
             BodyKind::GraphQl => {
-                let vars = parse_json(&resolved(&self.gql_variables))
-                    .map_err(|err| format!("JSON das variáveis inválido: {err}"))?;
-                Ok(json!({ "query": resolved(&self.gql_query), "variables": vars }))
+                let vars = parse_resolved(&self.gql_variables, "JSON das variáveis")?;
+                let query = resolve(&self.gql_query.read(cx).value(), variables).text;
+                Ok(json!({ "query": query, "variables": vars }))
             }
             BodyKind::Binary => Ok(Value::Null),
         }
@@ -238,11 +281,55 @@ fn parse_json(value: &str) -> Result<Value, serde_json::Error> {
 }
 
 impl Workbench {
+    fn format_body_json(
+        &mut self,
+        request: usize,
+        graphql: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = &mut self.drafts[request];
+        let editor = if graphql {
+            draft.body.gql_variables.clone()
+        } else {
+            draft.body.raw.clone()
+        };
+        let current = editor.read(cx).value();
+        match apply_format(&current) {
+            Ok(Some(formatted)) => {
+                if graphql {
+                    draft.body.gql_format_error = None;
+                } else {
+                    draft.body.raw_format_error = None;
+                }
+                draft.dirty = true;
+                editor.update(cx, |state, cx| state.replace_all(formatted, window, cx));
+            }
+            Ok(None) => {
+                if graphql {
+                    draft.body.gql_format_error = None;
+                } else {
+                    draft.body.raw_format_error = None;
+                }
+            }
+            Err(error) => {
+                let message = format!("Não foi possível formatar: {error}");
+                if graphql {
+                    draft.body.gql_format_error = Some(message);
+                } else {
+                    draft.body.raw_format_error = Some(message);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub fn body_editor(&self, window: &Window, cx: &Context<Self>) -> Div {
         let request = self.current_request().expect("aba de requisição");
         let draft = &self.drafts[request];
         let body = &draft.body;
         let variables = self.variables(cx);
+        let environment_name = self.environment_name(cx);
         let content_type = body.automatic_content_type();
         let controls = div()
             .flex()
@@ -273,6 +360,22 @@ impl Workbench {
                             .accessibility_label("Formato do raw"),
                     ),
                 )
+                .when(body.raw_format == 0, |row| {
+                    row.child(
+                        action("format-raw-json")
+                            .accessibility_label("Formatar JSON do corpo")
+                            .h(px(26.))
+                            .px(px(10.))
+                            .border_1()
+                            .border_color(rgb(BORDER_STRONG))
+                            .text_size(px(12.))
+                            .text_color(rgb(ACCENT_TEXT))
+                            .child("Formatar")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.format_body_json(request, false, window, cx);
+                            })),
+                    )
+                })
             })
             .when_some(content_type, |row, mime| {
                 row.child(
@@ -286,11 +389,13 @@ impl Workbench {
                         .child(format!("Content-Type: {mime}")),
                 )
             });
-        let validation = |editor: &Entity<TextareaState>, label: &str| {
-            let text = resolve(&editor.read(cx).value(), &variables).text;
-            parse_json(&text)
-                .err()
-                .map(|err| format!("{label} inválido: {err}"))
+        let validation = |editor: &Entity<EditorState>, label: &str| {
+            diagnose_json(
+                label,
+                &editor.read(cx).value(),
+                &variables,
+                &environment_name,
+            )
         };
         let content = match body.kind {
             BodyKind::None => div()
@@ -300,7 +405,7 @@ impl Workbench {
             BodyKind::FormData => body.form.render(window, cx),
             BodyKind::UrlEncoded => body.urlencoded.render(window, cx),
             BodyKind::Raw => div()
-                .child(textarea(
+                .child(code_box(
                     request,
                     0,
                     "Corpo raw",
@@ -308,6 +413,12 @@ impl Workbench {
                     body.heights[0],
                     cx,
                 ))
+                .when_some(
+                    (body.raw_format == 0)
+                        .then(|| body.raw_format_error.clone())
+                        .flatten(),
+                    |area, err| area.child(validation_error(err)),
+                )
                 .when_some(
                     (body.raw_format == 0)
                         .then(|| validation(&body.raw, "JSON"))
@@ -327,8 +438,15 @@ impl Workbench {
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.))
-                                .child(div().text_color(rgb(TEXT_MUTED)).child("Query"))
-                                .child(textarea(
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .h(px(22.))
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child("Query"),
+                                )
+                                .child(code_box(
                                     request,
                                     1,
                                     "Query",
@@ -347,10 +465,38 @@ impl Workbench {
                                 .gap(px(6.))
                                 .child(
                                     div()
-                                        .text_color(rgb(TEXT_MUTED))
-                                        .child("Variáveis GraphQL (JSON)"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .h(px(22.))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child("Variáveis GraphQL (JSON)"),
+                                        )
+                                        .child(
+                                            action("format-gql-variables")
+                                                .accessibility_label("Formatar variáveis GraphQL")
+                                                .h(px(22.))
+                                                .px_2()
+                                                .flex_none()
+                                                .border_1()
+                                                .border_color(rgb(BORDER_STRONG))
+                                                .text_size(px(12.))
+                                                .text_color(rgb(ACCENT_TEXT))
+                                                .child("Formatar")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.format_body_json(
+                                                            request, true, window, cx,
+                                                        );
+                                                    },
+                                                )),
+                                        ),
                                 )
-                                .child(textarea(
+                                .child(code_box(
                                     request,
                                     2,
                                     "Variáveis GraphQL (JSON)",
@@ -360,6 +506,9 @@ impl Workbench {
                                 )),
                         ),
                 )
+                .when_some(body.gql_format_error.clone(), |area, err| {
+                    area.child(validation_error(err))
+                })
                 .when_some(
                     validation(&body.gql_variables, "JSON das variáveis"),
                     |area, err| area.child(validation_error(err)),
@@ -454,11 +603,11 @@ impl Render for ResizePreview {
     }
 }
 
-fn textarea(
+fn code_box(
     id: usize,
     editor: usize,
     label: &'static str,
-    state: &Entity<TextareaState>,
+    state: &Entity<EditorState>,
     height: Pixels,
     cx: &Context<Workbench>,
 ) -> Div {
@@ -469,8 +618,9 @@ fn textarea(
         .border_1()
         .border_color(rgb(BORDER_STRONG))
         .child(
-            Textarea::new(state)
+            Editor::new(state)
                 .appearance(false)
+                .gutter_style(GutterStyle::default().with_gap(px(0.)))
                 .h(height)
                 .w_full()
                 .font_family(MONO)
