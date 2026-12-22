@@ -288,8 +288,9 @@ fn secrets_plan_and_sanitize_export_hide_plaintext_credentials() {
     let parsed_export: serde_json::Value = serde_json::from_str(&exported).unwrap();
     assert_eq!(
         parsed_export["collections"][0]["requests"][0]["auth_value"],
-        ""
+        "{{token}}"
     );
+    assert_eq!(parsed_export["environments"][0]["variables"]["token"], "");
 }
 
 #[test]

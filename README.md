@@ -123,7 +123,7 @@ cargo run --locked -p myhttp-engine -- --workspace /caminho/workspace.json expor
 
 Cada workspace vira uma coleção, com pastas, variáveis e autenticação Bearer, Basic e API key. O ambiente base vira as variáveis da coleção, e cada subambiente vira um ambiente; ele só fica ativo se for o único. `{{ _.nome }}` vira `{{nome}}`. Tags `{% %}` ficam como texto e nunca são executadas. O relatório lista o que foi ignorado ou ajustado. No myhttp o ambiente vence a pasta; nomes definidos nos dois são informados, e vale conferir o valor usado em cada ferramenta.
 
-A exportação escreve o JSON no stdout e as perdas no stderr. Credenciais de autenticação e variáveis, cabeçalhos e parâmetros reconhecidos como sensíveis são sempre removidos. Em autenticação e em variáveis de nome sensível, referências como `{{senha}}` também saem vazias. O corpo JSON e o de texto, o caminho das URLs e variáveis com outros nomes **não** são verificados: revise o arquivo antes de compartilhar. `export-insomnia` e `secrets sanitize-export` repetem esse aviso no stderr.
+A exportação escreve o JSON no stdout e as perdas no stderr. Credenciais de autenticação e variáveis, cabeçalhos e parâmetros reconhecidos como sensíveis são sempre removidos. Em autenticação, um `auth_value` formado só por `{{variáveis}}`, com ou sem `Bearer`/`Basic`, é preservado; valores literais ou mistos saem vazios e a variável citada continua sujeita às regras de limpeza. Em variáveis de nome sensível, referências como `{{senha}}` também saem vazias. O corpo JSON e o de texto, o caminho das URLs e variáveis com outros nomes **não** são verificados: revise o arquivo antes de compartilhar. `export-insomnia` e `secrets sanitize-export` repetem esse aviso no stderr.
 
 ### Referência do protótipo
 
