@@ -12,7 +12,7 @@ use crate::{
     demo::{Exchange, SendError, simulate_prepared},
     environments::EnvironmentPopup,
     live_http,
-    store::PreparedSend,
+    store::{Prepared, simulated_vault, system_vault},
     tab_button,
     theme::*,
 };
@@ -79,14 +79,7 @@ impl Workbench {
             title: "Requisição não enviada",
             detail,
         });
-        let prepared = edit
-            .and_then(|edit| self.store.prepare(&edit, &screen))
-            .map_err(|mut error| {
-                if error.title == "Variável não definida" {
-                    error.detail = format!("{} Ambiente: {environment_name}.", error.detail);
-                }
-                error
-            });
+        let outgoing = edit.and_then(|edit| self.store.outgoing(&edit, &screen));
         let live_http = self.live_http;
         let environment_id = self.active_environment;
         let mut history = HistoryEntry {
@@ -95,7 +88,7 @@ impl Workbench {
             name: draft.name.read(cx).value(),
             status: None,
             at: String::new(),
-            environment: environment_name,
+            environment: environment_name.clone(),
         };
         let cancel = CancelHandle::new();
         let request_cancel = cancel.clone();
@@ -106,16 +99,39 @@ impl Workbench {
                         .timer(Duration::from_millis(650))
                         .await;
                 }
-                let PreparedSend {
+                let outgoing = outgoing?;
+                // A leitura do cofre pode bloquear: fica fora da thread da interface.
+                let Prepared {
                     request,
                     auth,
                     credentials,
-                } = prepared?;
-                let authorization = describe_auth(&request, &auth);
+                    redactor,
+                } = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if live_http {
+                            outgoing.prepare(system_vault())
+                        } else {
+                            outgoing.prepare(simulated_vault)
+                        }
+                    })
+                    .await
+                    .map_err(|mut error| {
+                        if error.title == "Variável não definida" {
+                            error.detail =
+                                format!("{} Ambiente: {environment_name}.", error.detail);
+                        }
+                        error
+                    })?;
+                let authorization = describe_auth(&request, &auth, &redactor);
                 let exchange = if live_http {
                     cx.background_executor()
                         .spawn(live_http::send(request, request_cancel))
-                        .await?
+                        .await
+                        .map_err(|mut error| {
+                            error.detail = redactor.redact_text(&error.detail);
+                            error
+                        })?
                 } else {
                     simulate_prepared(&request)?
                 };
@@ -128,7 +144,7 @@ impl Workbench {
                         (exchange, context.map(Box::new))
                     })
                     .await;
-                Ok(response)
+                Ok::<_, SendError>(response)
             }
             .await;
             let _ = view.update(cx, |this, cx| {
