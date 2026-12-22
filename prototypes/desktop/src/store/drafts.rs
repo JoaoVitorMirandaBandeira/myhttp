@@ -3,7 +3,76 @@
 
 use myhttp_core::{Draft, OrganizeError, Request, Workspace};
 
-use super::{Active, Form, Store, apply_form, fresh_id, new_request};
+use super::{
+    Active, Form, REDACTED_DRAFT, Store, apply_form, fresh_id, new_request, sensitive_name,
+};
+
+const REDACTED_NOTICE: &str =
+    "O token, a senha ou o cabeçalho de autorização ainda não salvo não foi guardado no rascunho.";
+const RECOVERED_REDACTED_NOTICE: &str = "O token, a senha ou o cabeçalho de autorização ainda não salvo não voltou no rascunho; informe-o de novo.";
+
+/// Referência que o núcleo resolve no envio; pode ir para o rascunho como está.
+fn is_reference(value: &str) -> bool {
+    value.contains("{{") || value.contains("myhttp-secret://")
+}
+
+/// Um valor literal e não vazio, que não pode ir para o rascunho antes de salvo.
+fn is_literal_secret(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && !is_reference(value)
+}
+
+fn auth_is_saved(request: &Request, saved: Option<&Request>) -> bool {
+    saved.is_some_and(|saved| {
+        saved.auth_type == request.auth_type
+            && saved.auth_name == request.auth_name
+            && saved.auth_value == request.auth_value
+    })
+}
+
+fn saved_header<'a>(saved: Option<&'a Request>, name: &str) -> Option<&'a str> {
+    saved?.headers.split('\n').find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// Tira do rascunho os segredos literais que o arquivo ainda não tem. Referências
+/// `{{variável}}` e `myhttp-secret://` ficam, e o que já está salvo também.
+fn redact_unsaved(request: &mut Request, saved: Option<&Request>) -> bool {
+    let mut redacted = false;
+    if !auth_is_saved(request, saved) && is_literal_secret(&request.auth_value) {
+        request.auth_value.clear();
+        redacted = true;
+    }
+    let mut headers = String::with_capacity(request.headers.len());
+    let mut first = true;
+    let mut headers_redacted = false;
+    for line in request.headers.split('\n') {
+        if !first {
+            headers.push('\n');
+        }
+        first = false;
+        let Some((name, value)) = line.split_once(':') else {
+            headers.push_str(line);
+            continue;
+        };
+        let same_as_saved =
+            saved_header(saved, name.trim()).is_some_and(|saved_value| saved_value == value.trim());
+        if sensitive_name(name.trim()) && is_literal_secret(value) && !same_as_saved {
+            headers.push_str(name);
+            headers.push(':');
+            headers_redacted = true;
+        } else {
+            headers.push_str(line);
+        }
+    }
+    if headers_redacted {
+        request.headers = headers;
+        redacted = true;
+    }
+    redacted
+}
 
 /// O que uma aba de requisição tem na tela.
 #[derive(Clone, Debug)]
@@ -35,6 +104,8 @@ pub enum DraftState {
     Stored,
     /// Igual ao que está salvo: não há o que guardar.
     Clean,
+    /// Guardado sem o segredo literal que ainda não estava salvo; a aba segue não salva.
+    Redacted(String),
     /// Não pode ser representada no arquivo; o rascunho anterior, se houver, fica.
     Blocked(String),
 }
@@ -158,14 +229,17 @@ impl Store {
                 ));
                 continue;
             }
-            let request = match edited(&self.workspace, edit) {
+            let mut request = match edited(&self.workspace, edit) {
                 Ok(request) => request,
                 Err(reason) => {
                     states.push(DraftState::Blocked(reason));
                     continue;
                 }
             };
-            if saved == Some(&request) {
+            let redacted = redact_unsaved(&mut request, saved);
+            if redacted {
+                request.extra.insert(REDACTED_DRAFT.to_owned(), true.into());
+            } else if saved == Some(&request) {
                 discard_in(&mut next, &edit.draft_id)?;
                 states.push(DraftState::Clean);
                 continue;
@@ -176,7 +250,11 @@ impl Store {
                 request,
             })
             .map_err(|error| error.to_string())?;
-            states.push(DraftState::Stored);
+            states.push(if redacted {
+                DraftState::Redacted(REDACTED_NOTICE.to_owned())
+            } else {
+                DraftState::Stored
+            });
         }
         if next != self.workspace {
             self.write(next)?;
@@ -208,6 +286,7 @@ impl Store {
         };
         let mut recovered: Vec<Recovered> = Vec::new();
         let mut notice = None;
+        let mut any_redacted = false;
         for draft in drafts {
             let mut matches =
                 self.workspace
@@ -232,11 +311,27 @@ impl Store {
             if slot.is_some() && recovered.iter().any(|other| other.slot == slot) {
                 continue;
             }
+            let mut request = draft.request;
+            let redacted = request
+                .extra
+                .get(REDACTED_DRAFT)
+                .and_then(|value| value.as_bool())
+                == Some(true);
+            if redacted {
+                request.extra.remove(REDACTED_DRAFT);
+                any_redacted = true;
+            }
             recovered.push(Recovered {
                 draft_id: draft.id,
                 slot,
                 collection_id: draft.collection_id,
-                request: draft.request,
+                request,
+            });
+        }
+        if any_redacted {
+            notice = Some(match notice {
+                Some(existing) => format!("{existing} {RECOVERED_REDACTED_NOTICE}"),
+                None => RECOVERED_REDACTED_NOTICE.to_owned(),
             });
         }
         (recovered, notice)

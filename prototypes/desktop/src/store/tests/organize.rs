@@ -520,3 +520,88 @@ fn an_unreadable_drafts_field_is_kept_and_does_not_block_saving() {
         .unwrap();
     assert_eq!(store.workspace().extra["drafts"], value["drafts"]);
 }
+
+#[test]
+fn a_draft_redacts_an_unsaved_literal_secret_and_warns_on_recovery() {
+    let (dir, mut store) = opened();
+    let mut next = store.workspace().clone();
+    next.collections[0].requests[1].auth_type = AuthType::Bearer;
+    next.collections[0].requests[1].auth_value = "salvo".into();
+    next.collections[0].requests[1].headers = "Authorization: Bearer antigo".into();
+    store.write(next).unwrap();
+
+    let mut tab = edit(Some((0, 1)), form_at(&store, 0, 1));
+    tab.form.url = "http://localhost/editada".into();
+    tab.form.params = Vec::new();
+    tab.form.auth = AuthType::Bearer;
+    tab.form.token = "novo-token".into();
+    tab.form.headers = vec![Row::new("Authorization", "Bearer novo")];
+    let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    assert!(matches!(states[0], DraftState::Redacted(_)), "{states:?}");
+
+    let bytes = fs::read_to_string(dir.file()).unwrap();
+    assert!(!bytes.contains("novo-token"));
+    assert!(!bytes.contains("Bearer novo"));
+    assert!(bytes.contains("salvo"));
+    let saved = &store.workspace().collections[0].requests[1];
+    assert_eq!(saved.auth_value, "salvo");
+    assert_eq!(saved.headers, "Authorization: Bearer antigo");
+
+    let reopened = open(&dir.file());
+    let (recovered, notice) = reopened.recover_drafts();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].request.auth_value, "");
+    assert_eq!(recovered[0].request.headers, "Authorization:");
+    assert!(!recovered[0].request.extra.contains_key(REDACTED_DRAFT));
+    assert!(
+        notice.unwrap().contains("não voltou no rascunho"),
+        "aviso curto na recuperação"
+    );
+}
+
+#[test]
+fn a_draft_keeps_references_and_the_authentication_already_saved() {
+    let (_dir, mut store) = opened();
+    let mut next = store.workspace().clone();
+    next.collections[0].requests[1].auth_type = AuthType::Bearer;
+    next.collections[0].requests[1].auth_value = "salvo".into();
+    next.collections[0].requests[1].headers = "Authorization: Bearer salvo".into();
+    store.write(next).unwrap();
+
+    let mut tab = edit(Some((0, 1)), form_at(&store, 0, 1));
+    tab.form.url = "http://localhost/editada".into();
+    tab.form.params = Vec::new();
+    tab.form.headers = vec![
+        Row::new("Authorization", "Bearer salvo"),
+        Row::new("X-Rascunho", "sim"),
+    ];
+    let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    assert_eq!(states, [DraftState::Stored]);
+    let draft = &store.workspace().list_drafts().unwrap()[0].request;
+    assert_eq!(draft.auth_value, "salvo");
+    assert!(draft.headers.contains("Authorization: Bearer salvo"));
+
+    let mut refs = edit(Some((0, 0)), form_at(&store, 0, 0));
+    refs.draft_id = "d2".into();
+    refs.form.url = "http://localhost/refs".into();
+    refs.form.params = Vec::new();
+    refs.form.auth = AuthType::Bearer;
+    refs.form.token = "{{token}}".into();
+    refs.form.headers = vec![
+        Row::new("Authorization", "Bearer {{token}}"),
+        Row::new("X-Api-Key", "myhttp-secret://env/KEY"),
+    ];
+    let states = store.store_drafts(std::slice::from_ref(&refs)).unwrap();
+    assert_eq!(states, [DraftState::Stored]);
+    let draft = store
+        .workspace()
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|draft| draft.id == "d2")
+        .unwrap()
+        .request;
+    assert_eq!(draft.auth_value, "{{token}}");
+    assert!(draft.headers.contains("Bearer {{token}}"));
+    assert!(draft.headers.contains("myhttp-secret://env/KEY"));
+}

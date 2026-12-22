@@ -1,6 +1,6 @@
 //! Árvore lateral de coleções, com menu de contexto e atalhos.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{base::Button, prelude::*, *};
 
@@ -340,9 +340,10 @@ impl Workbench {
 
     pub fn collection_tree(&self, cx: &Context<Self>) -> Stateful<Div> {
         let filter = self.filter.read(cx).value().trim().to_lowercase();
+        let open = open_drafts(self.drafts.iter().map(|draft| (draft.slot, draft.removed)));
         let mut rows = Vec::new();
         for (collection, node) in self.store.tree().iter().enumerate() {
-            rows.extend(self.folder_rows(collection, node, 0, &filter, cx));
+            rows.extend(self.folder_rows(collection, node, 0, &filter, &open, cx));
         }
         let empty = rows.is_empty();
         div()
@@ -389,16 +390,17 @@ impl Workbench {
         node: &Node,
         depth: usize,
         filter: &str,
+        open: &HashMap<(usize, usize), usize>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let searching = !filter.is_empty();
         let collection_id = &self.store.workspace().collections[collection].id;
         let mut children = Vec::new();
         for folder in &node.folders {
-            children.extend(self.folder_rows(collection, folder, depth + 1, filter, cx));
+            children.extend(self.folder_rows(collection, folder, depth + 1, filter, open, cx));
         }
         for &index in &node.requests {
-            children.extend(self.request_line(collection, index, depth + 1, filter, cx));
+            children.extend(self.request_line(collection, index, depth + 1, filter, open, cx));
         }
         if searching && children.is_empty() {
             return Vec::new();
@@ -442,14 +444,11 @@ impl Workbench {
         index: usize,
         depth: usize,
         filter: &str,
+        open: &HashMap<(usize, usize), usize>,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let request = &self.store.workspace().collections[collection].requests[index];
-        let slot = Some((collection, index));
-        let open = self
-            .drafts
-            .iter()
-            .position(|draft| !draft.removed && draft.slot == slot);
+        let open = open.get(&(collection, index)).copied();
         let (name, method, dirty) = match open {
             Some(id) => {
                 let draft = &self.drafts[id];
@@ -611,6 +610,19 @@ fn request_row(
         .when(dirty, |button| button.child(dot(6., ACCENT)))
 }
 
+/// Índice das abas abertas por posição no arquivo, montado uma vez por renderização.
+fn open_drafts(
+    slots: impl IntoIterator<Item = (Option<(usize, usize)>, bool)>,
+) -> HashMap<(usize, usize), usize> {
+    let mut open = HashMap::new();
+    for (id, (slot, removed)) in slots.into_iter().enumerate() {
+        if !removed && let Some(slot) = slot {
+            open.entry(slot).or_insert(id);
+        }
+    }
+    open
+}
+
 fn tree_button(id: impl Into<ElementId>, expanded: bool, label: impl Into<SharedString>) -> Button {
     let label = label.into();
     Button::new(id)
@@ -633,4 +645,23 @@ fn tree_button(id: impl Into<ElementId>, expanded: bool, label: impl Into<Shared
                 .child(if expanded { "▾" } else { "▸" }),
         )
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_drafts;
+
+    #[test]
+    fn open_drafts_indexes_the_first_open_tab_of_each_slot() {
+        let open = open_drafts([
+            (Some((0, 1)), false),
+            (None, false),
+            (Some((0, 1)), false),
+            (Some((1, 0)), false),
+            (Some((1, 1)), true),
+        ]);
+        assert_eq!(open.get(&(0, 1)), Some(&0));
+        assert_eq!(open.get(&(1, 0)), Some(&3));
+        assert_eq!(open.get(&(1, 1)), None);
+    }
 }

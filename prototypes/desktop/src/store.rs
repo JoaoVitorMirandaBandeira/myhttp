@@ -29,6 +29,7 @@ pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef};
 const DESCRIPTIONS: &str = "desktop_descriptions";
 const DISABLED: &str = "desktop_disabled_variables";
 const SECRETS: &str = "desktop_secret_variables";
+const REDACTED_DRAFT: &str = "desktop_redacted_draft";
 const FOLDER_SEP: &str = " / ";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -579,6 +580,21 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
     Ok(request)
 }
 
+/// A mesma regra dos nomes que `{{nome}}` reconhece: não pode ficar vazio nem conter
+/// aspas duplas, chaves ou quebra de linha.
+pub fn variable_name_error(name: &str) -> Option<String> {
+    let reason = if name.trim().is_empty() {
+        "não pode ficar vazio"
+    } else if name.contains(['{', '}', '"', '\n', '\r']) {
+        "não pode conter aspas duplas, chaves nem quebra de linha"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "Nome de variável inválido em \"{name}\": {reason}."
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variable {
     pub name: String,
@@ -654,6 +670,9 @@ pub fn apply_env_form(original: &Environment, form: &EnvForm) -> Result<Environm
                 continue;
             }
             return Err("Há uma variável com valor e sem nome.".to_owned());
+        }
+        if let Some(error) = variable_name_error(&variable.name) {
+            return Err(error);
         }
         if !variable.enabled {
             disabled.push(json!({
