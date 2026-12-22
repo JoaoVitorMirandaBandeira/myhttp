@@ -11,6 +11,7 @@ license = "MIT"
 base64 = "0.22"
 bytes = "1"
 cookie_store = { version = "0.22", default-features = false, features = ["public_suffix", "serde_json"] }
+fake = { version = "4", default-features = false }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }

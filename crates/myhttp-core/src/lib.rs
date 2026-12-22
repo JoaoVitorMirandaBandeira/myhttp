@@ -1,4 +1,5 @@
 mod curl;
+mod faker;
 mod files;
 mod import;
 mod insomnia;
@@ -17,6 +18,7 @@ pub use curl::{
     CurlError, CurlImport, decode_form_component, encode_form_component, import_curl,
     is_header_name, split_curl_words, without_variables,
 };
+pub use faker::{FAKE_KEYS, FAKE_PREFIX, FakeKey, FakeKind, fake_key};
 pub use files::FilesError;
 pub use import::{
     FieldKind, ImportError, ImportIssue, ImportNote, ImportedItem, NoteScope, PostmanImport,
@@ -34,7 +36,7 @@ pub use persistence::{Migration, MigrationError, SaveError, migrate_workspace};
 pub use reimport::{Duplicate, ReimportError};
 pub use request::{
     Inspection, PrepareError, PreparedField, PreparedRequest, PreparedUpload, Scope,
-    is_variable_name,
+    is_variable_name, json_fake_examples,
 };
 pub use secret_refs::SECRET_REF_PREFIX;
 pub use workspace::{

@@ -6,14 +6,15 @@
 
 use std::{
     cell::LazyCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::LazyLock,
 };
 
 use http::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
 use myhttp_core::{
-    AuthType, BodyType, Collection, Environment, PrepareError, PreparedRequest, Request, Scope,
-    Upload, UploadField, Workspace, is_variable_name, read_pair_lines,
+    AuthType, BodyType, Collection, Environment, FAKE_KEYS, FAKE_PREFIX, PrepareError,
+    PreparedRequest, Request, Scope, Upload, UploadField, Workspace, fake_key, is_variable_name,
+    read_pair_lines,
 };
 use myhttp_secrets::is_sensitive_variable_name;
 use regex::{Captures, Regex};
@@ -32,6 +33,25 @@ use crate::{auth_response::known_scheme, demo::SendError};
 
 pub(super) const PREVIEW_ID: &str = "previa";
 pub const MASK: &str = "••••";
+/// Origem das sugestões de `{{faker.…}}`, depois das variáveis do usuário.
+pub const FAKE_ORIGIN: &str = "Dados falsos";
+/// Valor mostrado na prévia para `faker.…`: o envio gera outro a cada vez.
+const FAKE_CHANGES: &str = "muda a cada envio";
+
+/// Nome `faker.<chave>` e exemplo fixo de cada chave de dados falsos.
+pub fn fake_examples() -> impl Iterator<Item = (String, &'static str)> {
+    FAKE_KEYS
+        .iter()
+        .map(|key| (format!("{FAKE_PREFIX}{}", key.name), key.example))
+}
+
+/// Acrescenta os exemplos aos valores que a prévia de upload resolve, sem trocar os definidos.
+fn with_fake_examples(mut values: HashMap<String, String>) -> HashMap<String, String> {
+    for (name, example) in fake_examples() {
+        values.entry(name).or_insert_with(|| example.to_owned());
+    }
+    values
+}
 
 /// O que está na tela e ainda pode não estar no arquivo.
 #[derive(Clone, Debug, Default)]
@@ -469,6 +489,8 @@ impl Scopes {
         let mut probe = self.with(probe);
         self.sensitive(Some(request))
             .into_iter()
+            // `faker` sem definição sorteia outro valor a cada resolução: não há segredo a guardar.
+            .filter(|name| self.is_defined(name))
             .filter_map(|name| {
                 resolve_text(&mut probe, format!("{{{{{name}}}}}"), |_: &str| Ok(None))
             })
@@ -590,8 +612,44 @@ impl Scopes {
     }
 
     /// Como `available`, mas só com os nomes que contêm o filtro e mascarando conforme a
-    /// requisição informada, como ela está na tela.
+    /// requisição informada, como ela está na tela. Os dados falsos vêm depois das variáveis.
     pub fn available_matching(&self, request: Option<&Request>, query: &str) -> Vec<UsedVariable> {
+        let mut variables = self.user_variables(request, query);
+        variables.extend(self.fake_suggestions(query));
+        variables
+    }
+
+    /// Dados falsos que o texto digitado pede: `faker` pede todos, e um trecho do nome pede os
+    /// que o contêm. Nome definido pelo usuário não aparece de novo, pois ele vence.
+    fn fake_suggestions(&self, query: &str) -> Vec<UsedVariable> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        fake_examples()
+            // O texto casa com o começo de `faker.` ou com um trecho do nome da chave, não com
+            // as letras de `faker`, que bateriam em quase qualquer busca de uma letra.
+            .filter(|(name, _)| {
+                let key = &name[FAKE_PREFIX.len()..];
+                (name.starts_with(&query) || key.contains(&query)) && !self.is_defined(name)
+            })
+            .map(|(name, example)| UsedVariable {
+                name,
+                value: example.to_owned(),
+                sensitive: false,
+                origin: FAKE_ORIGIN.to_owned(),
+                overrides: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Se algum escopo define o nome exatamente como a requisição o usaria.
+    fn is_defined(&self, name: &str) -> bool {
+        self.definitions().any(|(other, _)| other.as_str() == name)
+    }
+
+    /// Variáveis definidas nos escopos que contêm o filtro, sem os dados falsos.
+    fn user_variables(&self, request: Option<&Request>, query: &str) -> Vec<UsedVariable> {
         let query = query.trim().to_lowercase();
         let mut names: Vec<&str> = self
             .definitions()
@@ -640,15 +698,20 @@ impl Scopes {
     ) -> Vec<UsedVariable> {
         match request {
             Some(request) => self.available_matching(Some(request), query),
-            None => self
-                .available_matching(None, query)
-                .into_iter()
-                .map(|variable| UsedVariable {
-                    value: MASK.to_owned(),
-                    sensitive: true,
-                    ..variable
-                })
-                .collect(),
+            None => {
+                // Sem requisição, os valores das variáveis ficam ocultos; os exemplos não são segredo.
+                let mut variables: Vec<UsedVariable> = self
+                    .user_variables(None, query)
+                    .into_iter()
+                    .map(|variable| UsedVariable {
+                        value: MASK.to_owned(),
+                        sensitive: true,
+                        ..variable
+                    })
+                    .collect();
+                variables.extend(self.fake_suggestions(query));
+                variables
+            }
         }
     }
 
@@ -814,8 +877,12 @@ impl Scopes {
     pub fn inspect(&self, request: &Request) -> Inspected {
         let (auth, auth_name, auth_value) = self.auth(request);
         let mut probes = Vec::new();
+        let mut fakes = BTreeSet::new();
         let mut field = |text: &str, set: &dyn Fn(&mut Request, String)| {
             for name in references(text) {
+                if fake_key(name).is_some() {
+                    fakes.insert(name.to_owned());
+                }
                 let mut probe = blank(request);
                 set(&mut probe, format!("{{{{{name}}}}}"));
                 probes.push(probe);
@@ -970,8 +1037,8 @@ impl Scopes {
         effective.auth_value.clone_from(&auth_value);
         let sensitive = self.sensitive(Some(&effective));
         let upload = request.upload.as_ref().map(|upload| {
-            let values = self.values(false, None);
-            let masked = self.values(true, Some(&effective));
+            let values = with_fake_examples(self.values(false, None));
+            let masked = with_fake_examples(self.values(true, Some(&effective)));
             build_upload_preview(upload, &values, &masked)
         });
         let mut variables = BTreeMap::new();
@@ -1024,6 +1091,24 @@ impl Scopes {
                     }
                 }
             }
+        }
+        // Dados falsos não têm definição; a prévia avisa que o valor muda a cada envio. Um nome que
+        // o núcleo acha definido para esta requisição é variável do usuário, mesmo sem valor válido.
+        let names: Vec<&str> = fakes.iter().map(String::as_str).collect();
+        let defined = self.origins(&names);
+        for name in fakes {
+            if defined.contains_key(&name) {
+                continue;
+            }
+            variables
+                .entry(name.clone())
+                .or_insert_with(|| UsedVariable {
+                    name,
+                    value: FAKE_CHANGES.to_owned(),
+                    sensitive: false,
+                    origin: FAKE_ORIGIN.to_owned(),
+                    overrides: Vec::new(),
+                });
         }
         Inspected {
             variables: variables.into_values().collect(),

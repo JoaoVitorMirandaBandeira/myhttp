@@ -28,6 +28,67 @@ Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python ne
 - Não são salvos nem enviados: **GraphQL** e raw **XML**, **HTML** ou **JavaScript**. A janela recusa a gravação e pede outro formato.
 - Requisição HEAD com corpo ou arquivo é recusada. Troque o corpo para **Nenhum**.
 
+## Dados falsos
+
+- `{{faker.<chave>}}` funciona onde `{{nome}}` funciona: URL, parâmetros, cabeçalhos, autenticação, corpo, formulário, upload e valor de outra variável. Cada ocorrência gera um valor novo, e cada envio também. A prévia mostra **muda a cada envio**; o exemplo da lista de sugestões é fixo e não é enviado.
+- Uma variável do usuário com o mesmo nome (`faker.nome`, por exemplo) vence. Chave desconhecida é **Variável não definida**, como qualquer outra.
+- Em corpo JSON, sem aspas, texto sai como string com escape, e número e booleano saem crus. Dentro de aspas sai só o texto, com escape.
+- Na URL, valor com espaço (como cidade ou empresa) é recusado, como qualquer variável com espaço. Use nos parâmetros ou no corpo.
+- CPF e CNPJ têm dígitos verificadores válidos. Cartão usa prefixo de número de teste publicado (Visa, Mastercard ou Amex) e dígito de Luhn. E-mail, URL e domínio usam domínios reservados (`example.com`, `.test`). IPs ficam nas faixas de documentação. Datas e horas são em UTC.
+
+| Chave | Gera | Exemplo | Dentro de JSON sem aspas |
+| --- | --- | --- | --- |
+| `nome` | nome completo | Maria Silva | texto |
+| `primeiro_nome` | primeiro nome | Maria | texto |
+| `sobrenome` | sobrenome | Silva | texto |
+| `email` | nome.sobrenome@example.com | maria.silva@example.com | texto |
+| `usuario` | primeiro nome sem acento e 3 dígitos | maria482 | texto |
+| `senha` | 12 caracteres: letras, números e símbolos | Xk7mQp2vLd9R | texto |
+| `telefone` | telefone fixo com DDD | (11) 3456-7890 | texto |
+| `celular` | celular com DDD | (11) 91234-5678 | texto |
+| `cpf` | CPF com dígitos verificadores | 529.982.247-25 | texto |
+| `cnpj` | CNPJ da filial 0001, com dígitos verificadores | 11.222.333/0001-81 | texto |
+| `rg` | 8 dígitos e um verificador, sem regra oficial | 12.345.678-9 | texto |
+| `cep` | CEP | 01310-100 | texto |
+| `rua` | nome de rua | Rua das Flores | texto |
+| `numero` | número de endereço | 123 | texto |
+| `bairro` | bairro de uma lista curta | Centro | texto |
+| `cidade` | cidade brasileira de uma lista curta | São Paulo | texto |
+| `estado` | nome de estado | São Paulo | texto |
+| `uf` | sigla de estado | SP | texto |
+| `pais` | país de uma lista curta, em português | Brasil | texto |
+| `endereco` | rua, número, bairro e cidade | Rua das Flores, 123 - Centro, São Paulo | texto |
+| `empresa` | sobrenome com sufixo (Ltda, S.A. e outros) | Exemplo Ltda | texto |
+| `cargo` | cargo de uma lista curta | Analista de sistemas | texto |
+| `data` | data a até um ano de hoje, DD/MM/AAAA | 15/03/2026 | texto |
+| `data_passada` | data de até 10 anos atrás | 10/01/2025 | texto |
+| `data_futura` | data de até 10 anos à frente | 20/06/2027 | texto |
+| `data_nascimento` | data entre 18 e 80 anos atrás | 05/08/1990 | texto |
+| `hora` | hora do dia, sorteada, HH:MM:SS | 14:30:00 | texto |
+| `data_hora` | data e hora a até um ano de hoje | 15/03/2026 14:30:00 | texto |
+| `timestamp` | segundos desde 1970, a até um ano de hoje | 1773585000 | número |
+| `inteiro` | inteiro de 0 a 9999 | 42 | número |
+| `decimal` | decimal de 0.00 a 999.99 | 3.14 | número |
+| `preco` | preço de 1.00 a 500.99 | 19.90 | número |
+| `booleano` | `true` ou `false` | true | booleano |
+| `uuid` | UUID versão 4 | 3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b | texto |
+| `palavra` | palavra de uma lista curta, sem acento | casa | texto |
+| `frase` | de 4 a 7 palavras, com ponto final | A casa azul fica perto do rio. | texto |
+| `paragrafo` | de 3 a 4 frases | A casa azul fica perto do rio. O rio corre devagar entre as pedras. | texto |
+| `url` | `https://example.com/<palavra>` | https://example.com/casa | texto |
+| `dominio` | `<palavra>.test` | casa.test | texto |
+| `ipv4` | IPv4 da faixa 203.0.113.0/24 | 203.0.113.10 | texto |
+| `ipv6` | IPv6 da faixa 2001:db8::/32 | 2001:db8:0:0:0:0:0:1 | texto |
+| `mac` | MAC com o bit de endereço local | 02:1A:2B:3C:4D:5E | texto |
+| `cor_hex` | cor `#RRGGBB` | #3B82F6 | texto |
+| `user_agent` | User-Agent de navegador | Mozilla/5.0 (X11; Linux x86_64) … | texto |
+| `cartao_credito` | cartão de teste, com Luhn válido | 4111111111111111 | texto |
+| `placa` | placa Mercosul | ABC1D23 | texto |
+| `latitude` | entre -90 e 90 | -23.550520 | número |
+| `longitude` | entre -180 e 180 | -46.633308 | número |
+
+Lista de chaves e geradores: `crates/myhttp-core/src/faker.rs`, a única fonte para o núcleo e para a janela.
+
 ## Autorização
 
 - Os tipos na aba **Autorização** da requisição, e em **Variáveis e autenticação** de coleções e pastas (menu de contexto da árvore), são **Herdar**, **Sem autenticação**, **Bearer token**, **Basic**, **API key no header** e **API key na URL**. Token, senha e valor ficam mascarados, com **Mostrar** e **Ocultar**.

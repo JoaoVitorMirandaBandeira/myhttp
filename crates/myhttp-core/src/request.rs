@@ -9,6 +9,7 @@ use regex::Regex;
 use thiserror::Error;
 use url::{Url, form_urlencoded};
 
+use crate::faker::{FakeKey, FakeKind, fake_key};
 use crate::organize::is_same_or_descendant;
 use crate::pairs::read_pair_lines;
 use crate::workspace::{
@@ -281,8 +282,8 @@ impl Workspace {
             });
             Some((name.as_str(), value.as_str()))
         };
-        let prepared = resolve_fields(request, auth, preparing, |text, field| {
-            resolve(text, field, &mut lookup, &mut secret)
+        let prepared = resolve_fields(request, auth, preparing, |text, field, json| {
+            resolve(text, field, json, &mut lookup, &mut secret)
         })?;
         Ok((
             prepared,
@@ -296,13 +297,67 @@ impl Workspace {
     }
 }
 
+/// Texto montado por `expand`. No corpo JSON, acompanha se o fim do texto cai dentro de uma string,
+/// para que um valor de `faker` vire string ou número conforme o lugar.
+struct Output {
+    text: String,
+    json: Option<JsonState>,
+}
+
+#[derive(Default)]
+struct JsonState {
+    in_string: bool,
+    escaped: bool,
+}
+
+impl JsonState {
+    fn step(&mut self, ch: char) {
+        if self.in_string {
+            if self.escaped {
+                self.escaped = false;
+            } else if ch == '\\' {
+                self.escaped = true;
+            } else if ch == '"' {
+                self.in_string = false;
+            }
+        } else if ch == '"' {
+            self.in_string = true;
+        }
+    }
+}
+
+impl Output {
+    fn new(json: bool) -> Self {
+        Self {
+            text: String::new(),
+            json: json.then(JsonState::default),
+        }
+    }
+
+    fn in_string(&self) -> bool {
+        self.json.as_ref().is_some_and(|state| state.in_string)
+    }
+
+    fn push(&mut self, text: &str) -> Result<(), PrepareError> {
+        if text.len() > MAX_FIELD_BYTES - self.text.len() {
+            return Err(PrepareError::ExpansionLimit);
+        }
+        if let Some(state) = &mut self.json {
+            text.chars().for_each(|ch| state.step(ch));
+        }
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
 fn resolve<'a>(
     text: &str,
     field: &str,
+    json: bool,
     lookup: &mut impl FnMut(&str) -> Option<(&'a str, &'a str)>,
     secret: &mut impl FnMut(&str) -> Result<Option<String>, PrepareError>,
 ) -> Result<String, PrepareError> {
-    let mut output = String::new();
+    let mut output = Output::new(json);
     let mut remaining = MAX_SUBSTITUTIONS;
     expand(
         text,
@@ -313,28 +368,73 @@ fn resolve<'a>(
         &mut remaining,
         secret,
     )?;
-    Ok(output)
+    Ok(output.text)
 }
 
-fn append(output: &mut String, text: &str) -> Result<(), PrepareError> {
-    if text.len() > MAX_FIELD_BYTES - output.len() {
-        return Err(PrepareError::ExpansionLimit);
+/// Gera um valor de `faker`. Fora do JSON sai o texto puro; no JSON, a regra de `json_fake`.
+fn append_fake(output: &mut Output, key: &FakeKey) -> Result<(), PrepareError> {
+    let value = key.generate();
+    if output.json.is_none() {
+        return output.push(&value);
     }
-    output.push_str(text);
-    Ok(())
+    output.push(&json_fake(key, &value, output.in_string()))
+}
+
+/// Como um valor de `faker` entra num corpo JSON: texto vira string com escape, número e
+/// booleano saem crus, e dentro de aspas sai só o texto escapado.
+fn json_fake(key: &FakeKey, value: &str, in_string: bool) -> String {
+    let quoted = serde_json::to_string(value).expect("texto sempre serializa");
+    if in_string {
+        return quoted[1..quoted.len() - 1].to_owned();
+    }
+    match key.kind {
+        FakeKind::Text => quoted,
+        FakeKind::Number | FakeKind::Boolean => value.to_owned(),
+    }
+}
+
+/// Troca cada `{{faker.<chave>}}` sem variável do usuário pelo exemplo fixo, com a regra JSON do
+/// envio. A variável do usuário, quando `lookup` a acha, fica como está; o estado de aspas segue
+/// o valor dela, porque ele entra cru. Serve à análise da janela, que não gera valores.
+pub fn json_fake_examples<'a>(text: &str, lookup: impl Fn(&str) -> Option<&'a str>) -> String {
+    let mut state = JsonState::default();
+    let mut out = String::with_capacity(text.len());
+    let mut end = 0;
+    for captures in VARIABLE.captures_iter(text) {
+        let found = captures.get(0).expect("captura completa");
+        let key = captures.get(1).expect("nome da variável").as_str().trim();
+        let before = &text[end..found.start()];
+        before.chars().for_each(|ch| state.step(ch));
+        out.push_str(before);
+        end = found.end();
+        match (lookup(key), fake_key(key)) {
+            (Some(value), _) => {
+                value.chars().for_each(|ch| state.step(ch));
+                out.push_str(found.as_str());
+            }
+            (None, Some(fake)) => out.push_str(&json_fake(fake, fake.example, state.in_string)),
+            // Não é variável nem faker: o texto fica como está, e as aspas que ele tem contam.
+            (None, None) => {
+                found.as_str().chars().for_each(|ch| state.step(ch));
+                out.push_str(found.as_str());
+            }
+        }
+    }
+    out.push_str(&text[end..]);
+    out
 }
 
 fn expand<'a>(
     text: &str,
     field: &str,
     lookup: &mut impl FnMut(&str) -> Option<(&'a str, &'a str)>,
-    output: &mut String,
+    output: &mut Output,
     stack: &mut Vec<&'a str>,
     remaining: &mut usize,
     secret: &mut impl FnMut(&str) -> Result<Option<String>, PrepareError>,
 ) -> Result<(), PrepareError> {
     if let Some(value) = secret(text)? {
-        return append(output, &value);
+        return output.push(&value);
     }
     let mut end = 0;
     for captures in VARIABLE.captures_iter(text) {
@@ -343,12 +443,17 @@ fn expand<'a>(
             .ok_or(PrepareError::ExpansionLimit)?;
         let key = captures.get(1).expect("nome da variável").as_str().trim();
         let found = captures.get(0).expect("captura completa");
-        append(output, &text[end..found.start()])?;
+        output.push(&text[end..found.start()])?;
         end = found.end();
-        let (key, value) = lookup(key).ok_or_else(|| PrepareError::Undefined {
-            field: field.into(),
-            name: key.into(),
-        })?;
+        let Some((key, value)) = lookup(key) else {
+            // A variável definida pelo usuário vence; sem ela, `faker.<chave>` gera um valor.
+            let fake = fake_key(key).ok_or_else(|| PrepareError::Undefined {
+                field: field.into(),
+                name: key.into(),
+            })?;
+            append_fake(output, fake)?;
+            continue;
+        };
         if stack.len() >= 32 || stack.contains(&key) {
             return Err(PrepareError::VariableCycle {
                 field: field.into(),
@@ -359,7 +464,7 @@ fn expand<'a>(
         expand(value, field, lookup, output, stack, remaining, secret)?;
         stack.pop();
     }
-    append(output, &text[end..])
+    output.push(&text[end..])
 }
 
 fn parse_pairs(
@@ -368,7 +473,7 @@ fn parse_pairs(
     field: &'static str,
     strict: bool,
     replaced: Option<&str>,
-    resolve_field: &mut impl FnMut(&str, &str) -> Result<String, PrepareError>,
+    resolve_field: &mut impl FnMut(&str, &str, bool) -> Result<String, PrepareError>,
 ) -> Result<Vec<(String, String)>, PrepareError> {
     read_pair_lines(text, separator)
         // Antes de resolver: uma linha desativada pode citar variáveis que não existem.
@@ -383,14 +488,14 @@ fn parse_pairs(
             }
             let value = line.value;
             let location = format!("{field}, linha {}", line.number);
-            let name = resolve_field(line.name, &location)?;
+            let name = resolve_field(line.name, &location, false)?;
             // O que a autenticação vai substituir é descartado depois: o valor nem é resolvido.
             let value = if replaced
                 .is_some_and(|other| !name.is_empty() && name.eq_ignore_ascii_case(other))
             {
                 String::new()
             } else {
-                resolve_field(value, &location)?
+                resolve_field(value, &location, false)?
             };
             Ok((name, value))
         })
@@ -429,7 +534,8 @@ fn resolve_fields(
     request: &Request,
     (auth_type, auth_name, auth_value): (AuthType, &str, &str),
     preparing: bool,
-    mut resolve_field: impl FnMut(&str, &str) -> Result<String, PrepareError>,
+    // O terceiro argumento diz se o texto é um corpo JSON, onde `faker` precisa saber as aspas.
+    mut resolve_field: impl FnMut(&str, &str, bool) -> Result<String, PrepareError>,
 ) -> Result<Option<PreparedPair>, PrepareError> {
     let method = if preparing {
         Some(
@@ -439,14 +545,14 @@ fn resolve_fields(
     } else {
         None
     };
-    let address = resolve_field(request.url.trim(), "URL")?;
+    let address = resolve_field(request.url.trim(), "URL", false)?;
     let target = match method {
         Some(method) => Some((method, parse_url(&address)?)),
         None => None,
     };
     // O nome da API key no header é necessário antes de ler os cabeçalhos.
     let api_header = match auth_type {
-        AuthType::ApiHeader => Some(resolve_field(auth_name, "autenticação")?),
+        AuthType::ApiHeader => Some(resolve_field(auth_name, "autenticação", false)?),
         _ => None,
     };
     let replaced = match auth_type {
@@ -466,7 +572,7 @@ fn resolve_fields(
     let mut headers = pairs(&request.headers, ':', "cabeçalhos", replaced)?;
     let mut query = pairs(&request.params, '=', "parâmetros", None)?;
     let auth_name = match auth_type {
-        AuthType::Basic | AuthType::ApiQuery => resolve_field(auth_name, "autenticação")?,
+        AuthType::Basic | AuthType::ApiQuery => resolve_field(auth_name, "autenticação", false)?,
         _ => api_header.unwrap_or_default(),
     };
     if preparing && auth_type == AuthType::ApiQuery && auth_name.is_empty() {
@@ -474,13 +580,16 @@ fn resolve_fields(
     }
     let auth_value = match auth_type {
         AuthType::None | AuthType::Inherit => String::new(),
-        _ => resolve_field(auth_value, "autenticação")?,
+        _ => resolve_field(auth_value, "autenticação", false)?,
     };
     let body = match request.body_type {
         BodyType::None => None,
-        BodyType::Json => Some((resolve_field(&request.body, "corpo")?, "application/json")),
+        BodyType::Json => Some((
+            resolve_field(&request.body, "corpo", true)?,
+            "application/json",
+        )),
         BodyType::Text => Some((
-            resolve_field(&request.body, "corpo")?,
+            resolve_field(&request.body, "corpo", false)?,
             "text/plain; charset=utf-8",
         )),
         BodyType::Form => Some((
@@ -587,14 +696,14 @@ fn resolve_fields(
 
 fn resolve_upload(
     upload: Option<&Upload>,
-    resolve_field: &mut impl FnMut(&str, &str) -> Result<String, PrepareError>,
+    resolve_field: &mut impl FnMut(&str, &str, bool) -> Result<String, PrepareError>,
 ) -> Result<Option<PreparedUpload>, PrepareError> {
     let Some(upload) = upload else {
         return Ok(None);
     };
     Ok(Some(match upload {
         Upload::File { path } => {
-            PreparedUpload::File(PathBuf::from(resolve_field(path, "upload")?))
+            PreparedUpload::File(PathBuf::from(resolve_field(path, "upload", false)?))
         }
         Upload::Multipart { fields } => {
             let mut resolved = Vec::with_capacity(fields.len());
@@ -602,8 +711,8 @@ fn resolve_upload(
                 let location = format!("upload, campo {}", index + 1);
                 resolved.push(match field {
                     UploadField::Text { name, value } => PreparedField::Text {
-                        name: resolve_field(name, &location)?,
-                        value: resolve_field(value, &location)?,
+                        name: resolve_field(name, &location, false)?,
+                        value: resolve_field(value, &location, false)?,
                     },
                     UploadField::File {
                         name,
@@ -611,15 +720,15 @@ fn resolve_upload(
                         file_name,
                         content_type,
                     } => PreparedField::File {
-                        name: resolve_field(name, &location)?,
-                        path: PathBuf::from(resolve_field(path, &location)?),
+                        name: resolve_field(name, &location, false)?,
+                        path: PathBuf::from(resolve_field(path, &location, false)?),
                         file_name: file_name
                             .as_deref()
-                            .map(|text| resolve_field(text, &location))
+                            .map(|text| resolve_field(text, &location, false))
                             .transpose()?,
                         content_type: content_type
                             .as_deref()
-                            .map(|text| resolve_field(text, &location))
+                            .map(|text| resolve_field(text, &location, false))
                             .transpose()?,
                     },
                 });
