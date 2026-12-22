@@ -1,10 +1,51 @@
 use std::collections::BTreeSet;
 
 use myhttp_core::{
-    AuthType, BodyType, ImportError, ImportedItem, Workspace, import_postman, import_postman_value,
+    AuthType, BodyType, Collection, Duplicate, FieldKind, ImportError, ImportIssue, ImportNote,
+    ImportedItem, NoteScope, PreparedRequest, ReimportError, Workspace, import_postman,
+    import_postman_value,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::tempdir;
+
+const COLLECTION_FIXTURE: &[u8] = include_bytes!("fixtures/postman-colecao.json");
+const ENVIRONMENT_FIXTURE: &[u8] = include_bytes!("fixtures/postman-ambiente.json");
+
+fn note(scope: NoteScope, path: &str, issue: ImportIssue) -> ImportNote {
+    ImportNote {
+        scope,
+        path: path.to_owned(),
+        issue,
+    }
+}
+
+fn collection_from(data: &Value) -> Collection {
+    match import_postman_value(data).unwrap().item {
+        ImportedItem::Collection(collection) => collection,
+        ImportedItem::Environment(_) => panic!("coleção esperada"),
+    }
+}
+
+fn prepare(collection: &Collection, name: &str) -> PreparedRequest {
+    let request = collection
+        .requests
+        .iter()
+        .find(|request| request.name == name)
+        .unwrap();
+    let workspace = Workspace {
+        collections: vec![collection.clone()],
+        ..Workspace::default()
+    };
+    workspace.prepare(&request.id).unwrap()
+}
+
+fn header<'a>(request: &'a PreparedRequest, name: &str) -> Option<&'a str> {
+    request
+        .headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.to_str().unwrap())
+}
 
 #[test]
 fn nested_collection_migrates_request_details_and_notes() {
@@ -47,7 +88,19 @@ fn nested_collection_migrates_request_details_and_notes() {
     let imported = import_postman_value(&data).unwrap();
     assert_eq!(
         imported.notes,
-        BTreeSet::from(["Scripts".to_string(), "Corpo incompatível".to_string()])
+        [
+            note(NoteScope::Request, "Pasta / Editar", ImportIssue::Scripts),
+            note(
+                NoteScope::Request,
+                "Pasta / Editar",
+                ImportIssue::Disabled(FieldKind::Params, 1)
+            ),
+            note(
+                NoteScope::Request,
+                "Pasta / Upload",
+                ImportIssue::UnsupportedBody("form-data")
+            ),
+        ]
     );
     let ImportedItem::Collection(collection) = imported.item else {
         panic!("deveria importar como coleção");
@@ -64,8 +117,10 @@ fn nested_collection_migrates_request_details_and_notes() {
     assert_eq!(edit.headers, "Accept: application/json");
     assert_eq!(edit.body_type, BodyType::Json);
     assert_eq!(edit.body, "{}");
-    assert_eq!(edit.auth_type, AuthType::Bearer);
-    assert_eq!(edit.auth_value, "{{token}}");
+    assert_eq!(edit.auth_type, AuthType::Inherit);
+    assert_eq!(edit.auth_value, "");
+    assert_eq!(collection.auth_type, AuthType::Bearer);
+    assert_eq!(collection.auth_value, "{{token}}");
 
     assert_eq!(collection.requests[1].auth_type, AuthType::None);
     assert_eq!(collection.requests[2].body_type, BodyType::None);
@@ -164,21 +219,39 @@ fn imports_all_auth_modes_body_modes_and_nested_folders() {
     let imported = import_postman(&serde_json::to_vec(&data).unwrap()).unwrap();
     assert_eq!(
         imported.notes,
-        BTreeSet::from([
-            "Scripts".to_string(),
-            "Autenticação incompatível".to_string()
-        ])
+        [
+            note(NoteScope::Collection, "API", ImportIssue::Scripts),
+            note(NoteScope::Folder, "V1", ImportIssue::Scripts),
+            note(
+                NoteScope::Request,
+                "V1 / Admin / Herdada Basic",
+                ImportIssue::Disabled(FieldKind::FormFields, 1)
+            ),
+            note(
+                NoteScope::Request,
+                "V1 / Admin / API Key Query",
+                ImportIssue::DisabledBody
+            ),
+            note(
+                NoteScope::Request,
+                "V1 / Admin / OAuth2",
+                ImportIssue::UnsupportedAuth("oauth2")
+            ),
+        ]
     );
     let ImportedItem::Collection(collection) = imported.item else {
         panic!("deveria importar como coleção");
     };
     assert_eq!(collection.requests.len(), 4);
+    assert_eq!(collection.auth_type, AuthType::Basic);
+    assert_eq!(collection.auth_name, "alice");
+    assert_eq!(collection.auth_value, "secret");
 
     let r0 = &collection.requests[0];
     assert_eq!(r0.folder, "V1 / Admin");
-    assert_eq!(r0.auth_type, AuthType::Basic);
-    assert_eq!(r0.auth_name, "alice");
-    assert_eq!(r0.auth_value, "secret");
+    assert_eq!(r0.auth_type, AuthType::Inherit);
+    assert_eq!(r0.auth_name, "");
+    assert_eq!(r0.auth_value, "");
     assert_eq!(r0.body_type, BodyType::Form);
     assert_eq!(r0.body, "k1=v1\nnum=7");
 
@@ -288,6 +361,53 @@ fn handles_structured_urls_path_variables_string_requests_and_defaults() {
 }
 
 #[test]
+fn report_label_cuts_query_before_removing_url_user() {
+    let data = json!({"item": [{
+        "name": "https://ana:SEGREDO@api.example/a?email=ana@example.com&token=SEGREDO",
+        "event": [{"listen": "test"}],
+        "request": "https://example.com"
+    }]});
+    let imported = import_postman_value(&data).unwrap();
+    assert_eq!(
+        imported.notes,
+        [note(
+            NoteScope::Request,
+            "https://api.example/a",
+            ImportIssue::Scripts
+        )]
+    );
+}
+
+#[test]
+fn keeps_already_encoded_query_in_the_url() {
+    let data = json!({
+        "variable": [{"key": "meu termo", "value": "café"}],
+        "item": [{"name": "Busca", "request": {"url": {
+            "raw": "https://example.com/u/:id?velho=1#topo",
+            "query": [
+                {"key": "email", "value": "ana%2Btag@example.com"},
+                {"key": "q", "value": "a+b c&d#e"},
+                {"key": "v", "value": "{{ meu termo }}"},
+                {"key": "volta", "value": "/:id"},
+                {"key": "off", "value": "SEGREDO", "disabled": true}
+            ],
+            "variable": [{"key": "id", "value": "7"}]
+        }}}]
+    });
+    let collection = collection_from(&data);
+    let request = &collection.requests[0];
+    assert_eq!(request.params, "");
+    assert_eq!(
+        request.url,
+        "https://example.com/u/7?email=ana%2Btag@example.com&q=a+b%20c%26d%23e&v={{ meu termo }}&volta=/:id#topo"
+    );
+    assert_eq!(
+        prepare(&collection, "Busca").url.as_str(),
+        "https://example.com/u/7?email=ana%2Btag@example.com&q=a+b%20c%26d%23e&v=caf%C3%A9&volta=/:id"
+    );
+}
+
+#[test]
 fn imports_local_environments_and_filters_disabled_values() {
     let scoped = json!({
         "name": "Dev",
@@ -299,7 +419,14 @@ fn imports_local_environments_and_filters_disabled_values() {
         ]
     });
     let imported = import_postman_value(&scoped).unwrap();
-    assert!(imported.notes.is_empty());
+    assert_eq!(
+        imported.notes,
+        [note(
+            NoteScope::Environment,
+            "Dev",
+            ImportIssue::Disabled(FieldKind::Variables, 2)
+        )]
+    );
     let ImportedItem::Environment(env) = imported.item else {
         panic!("deveria importar como ambiente");
     };
@@ -390,4 +517,343 @@ fn imported_collection_and_environment_round_trip_with_prepared_equivalence() {
     assert_eq!(reloaded, workspace);
     let after = reloaded.prepare(&request_id).unwrap();
     assert_eq!(before, after);
+}
+
+#[test]
+fn fixture_keeps_scopes_common_bodies_and_reports_each_item() {
+    let imported = import_postman(COLLECTION_FIXTURE).unwrap();
+    // O nome do item é uma URL com usuário e consulta, cortados no relatório.
+    let named = "Arquivos / https://exemplo.invalid/a";
+    assert_eq!(
+        imported.notes,
+        [
+            note(
+                NoteScope::Collection,
+                "Loja sintética",
+                ImportIssue::Scripts
+            ),
+            note(
+                NoteScope::Collection,
+                "Loja sintética",
+                ImportIssue::Disabled(FieldKind::Variables, 1)
+            ),
+            note(NoteScope::Folder, "Pedidos", ImportIssue::Scripts),
+            note(
+                NoteScope::Request,
+                "Pedidos / Listar",
+                ImportIssue::Disabled(FieldKind::Params, 1)
+            ),
+            note(
+                NoteScope::Request,
+                "Pedidos / Listar",
+                ImportIssue::Disabled(FieldKind::Headers, 1)
+            ),
+            note(
+                NoteScope::Request,
+                "Pedidos / Listar",
+                ImportIssue::Examples(1)
+            ),
+            note(
+                NoteScope::Request,
+                "Pedidos / Público",
+                ImportIssue::Scripts
+            ),
+            note(
+                NoteScope::Request,
+                "Pedidos / Formulário",
+                ImportIssue::Disabled(FieldKind::FormFields, 1)
+            ),
+            note(
+                NoteScope::Folder,
+                "Arquivos",
+                ImportIssue::UnsupportedAuth("oauth2")
+            ),
+            note(
+                NoteScope::Request,
+                "Arquivos / Enviar",
+                ImportIssue::UnsupportedBody("form-data com arquivo")
+            ),
+            note(
+                NoteScope::Request,
+                "Arquivos / Binário",
+                ImportIssue::UnsupportedBody("binário")
+            ),
+            note(
+                NoteScope::Request,
+                "Arquivos / Consulta",
+                ImportIssue::UnsupportedBody("GraphQL")
+            ),
+            note(
+                NoteScope::Request,
+                "Arquivos / Consulta",
+                ImportIssue::UnsupportedAuth("tipo desconhecido")
+            ),
+            note(NoteScope::Request, named, ImportIssue::DisabledBody),
+        ]
+    );
+    let text: Vec<String> = imported.notes.iter().map(ToString::to_string).collect();
+    assert!(!text.join("\n").contains("SEGREDO"));
+    assert!(!format!("{imported:?}").contains("SEGREDO"));
+
+    let ImportedItem::Collection(collection) = imported.item else {
+        panic!("coleção esperada");
+    };
+    let paths: Vec<_> = collection.folders.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["Pedidos", "Arquivos"]);
+    assert_eq!(collection.folders[0].auth_type, AuthType::Basic);
+    assert_eq!(collection.folders[0].variables["versao"], "v2");
+    assert_eq!(collection.folders[1].auth_type, AuthType::None);
+    assert!(!collection.variables.contains_key("antiga"));
+
+    // Nem script, nem exemplo, nem item desativado chegam ao workspace.
+    let workspace = Workspace {
+        collections: vec![collection.clone()],
+        ..Workspace::default()
+    };
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("workspace.json");
+    workspace.save(&path).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    for absent in [
+        "SCRIPT-",
+        "EXEMPLO-",
+        "SEGREDO-variavel-desativada",
+        "SEGREDO-parametro",
+        "SEGREDO-cabecalho",
+        "SEGREDO-campo",
+        "SEGREDO-oauth",
+        "SEGREDO-caminho",
+        "SEGREDO-binario",
+        "SEGREDO-corpo-desativado",
+    ] {
+        assert!(!saved.contains(absent), "{absent}");
+    }
+
+    let list = prepare(&collection, "Listar");
+    assert_eq!(
+        list.url.as_str(),
+        "http://localhost:8080/v2/pedidos?pagina=1"
+    );
+    assert_eq!(
+        header(&list, "authorization"),
+        Some("Basic YW5hOlNFR1JFRE8tcGFzdGE=")
+    );
+    assert_eq!(
+        header(&prepare(&collection, "Público"), "authorization"),
+        None
+    );
+    let xml = prepare(&collection, "Nota XML");
+    assert_eq!(header(&xml, "content-type"), Some("application/xml"));
+    assert_eq!(xml.body.as_deref(), Some(b"<nota/>".as_slice()));
+    let json_body = prepare(&collection, "Criar");
+    assert_eq!(header(&json_body, "content-type"), Some("application/json"));
+    let form = prepare(&collection, "Formulário");
+    assert_eq!(form.body.as_deref(), Some(b"a=1".as_slice()));
+    // Autenticação sem suporte não pode cair na credencial da coleção.
+    for name in ["Enviar", "Binário", "Consulta"] {
+        let request = prepare(&collection, name);
+        assert_eq!(header(&request, "authorization"), None, "{name}");
+        assert!(request.body.is_none(), "{name}");
+    }
+}
+
+#[test]
+fn folder_names_never_merge_or_nest_credentials() {
+    let secured = |name: &str, token: &str| {
+        json!({
+            "name": name,
+            "auth": {"type": "bearer", "bearer": {"token": token}},
+            "item": [{"name": token, "request": "https://example.com"}]
+        })
+    };
+    let data = json!({"item": [
+        secured("A", "um"),
+        secured("A", "dois"),
+        {"name": "A / B", "item": [{"name": "solta", "request": "https://example.com"}]},
+        secured(" A (2) ", "tres"),
+        {"name": "Vazia", "item": [], "variable": [{"key": "v", "value": "1"}]},
+        {"name": "GET /users", "item": []}
+    ]});
+    let imported = import_postman_value(&data).unwrap();
+    assert_eq!(
+        imported.notes,
+        [
+            note(NoteScope::Folder, "A (2)", ImportIssue::RenamedFolder),
+            note(NoteScope::Folder, "A/B", ImportIssue::RenamedFolder),
+            note(NoteScope::Folder, "A (2) (2)", ImportIssue::RenamedFolder),
+        ]
+    );
+    let ImportedItem::Collection(collection) = imported.item else {
+        panic!("coleção esperada");
+    };
+    let paths: Vec<_> = collection.folders.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["A", "A (2)", "A/B", "A (2) (2)", "Vazia", "GET /users"]
+    );
+    for (name, expected) in [
+        ("um", Some("Bearer um")),
+        ("dois", Some("Bearer dois")),
+        ("tres", Some("Bearer tres")),
+        ("solta", None),
+    ] {
+        assert_eq!(
+            header(&prepare(&collection, name), "authorization"),
+            expected
+        );
+    }
+}
+
+#[test]
+fn reports_ignored_items_and_keeps_text_headers_enabled() {
+    let mut folder = json!({"name": "fundo", "item": []});
+    for _ in 0..128 {
+        folder = json!({"name": "n", "item": [folder]});
+    }
+    let data = json!({"item": [
+        7,
+        {"name": "sem requisição"},
+        {
+            "name": "texto\u{1b}[31m",
+            "variable": [{"key": "local", "value": "1"}],
+            "request": {"url": "https://example.com", "header": "X-A: 1\n//X-B: 2"}
+        },
+        folder
+    ]});
+    let imported = import_postman_value(&data).unwrap();
+    let issues: Vec<_> = imported.notes.iter().map(|n| n.issue).collect();
+    assert_eq!(
+        issues,
+        [
+            ImportIssue::InvalidItem,
+            ImportIssue::InvalidItem,
+            ImportIssue::Disabled(FieldKind::Headers, 1),
+            ImportIssue::TooDeep,
+        ]
+    );
+    assert_eq!(imported.notes[2].path, "texto[31m");
+    let ImportedItem::Collection(collection) = imported.item else {
+        panic!("coleção esperada");
+    };
+    assert_eq!(collection.requests.len(), 1);
+    assert_eq!(collection.requests[0].headers, "X-A: 1");
+    assert_eq!(collection.requests[0].variables["local"], "1");
+}
+
+#[test]
+fn reimport_lists_duplicates_without_changing_and_applies_only_the_selection() {
+    let data = json!({
+        "info": {"name": "Loja"},
+        "auth": {"type": "bearer", "bearer": {"token": "t"}},
+        "variable": [{"key": "host", "value": "https://example.com"}],
+        "item": [
+            {"name": "A", "item": [
+                {"name": "Um", "request": "{{host}}/1"},
+                {"name": "Interna", "item": [{"name": "Dois", "request": "{{host}}/2"}]}
+            ]},
+            {"name": "B", "item": [{"name": "Três", "request": "{{host}}/3"}]}
+        ]
+    });
+    let first = collection_from(&data);
+    let mut workspace = Workspace {
+        collections: vec![first.clone()],
+        ..Workspace::default()
+    };
+    let mut changed = data.clone();
+    changed["item"][1]["item"][0]["request"] = json!("{{host}}/novo");
+    let second = collection_from(&changed);
+    let imported = ImportedItem::Collection(second.clone());
+
+    let before = workspace.clone();
+    let duplicates = workspace.find_duplicates(&imported);
+    let expected: Vec<_> = (0..2)
+        .map(|index| Duplicate {
+            imported_id: second.requests[index].id.clone(),
+            existing_id: first.requests[index].id.clone(),
+            collection_id: Some(first.id.clone()),
+        })
+        .collect();
+    assert_eq!(duplicates, expected);
+    assert_eq!(workspace, before);
+
+    let unknown = BTreeSet::from([second.requests[0].id.clone(), "outro".to_string()]);
+    assert_eq!(
+        workspace.apply_import(&imported, &unknown),
+        Err(ReimportError::UnknownSelection)
+    );
+    assert_eq!(
+        workspace.apply_import(&imported, &BTreeSet::new()),
+        Ok(None)
+    );
+    assert_eq!(workspace, before);
+
+    let selected = BTreeSet::from([second.requests[1].id.clone()]);
+    let applied = workspace
+        .apply_import(&imported, &selected)
+        .unwrap()
+        .unwrap();
+    workspace.apply_import(&imported, &selected).unwrap();
+    assert_eq!(workspace.collections.len(), 3);
+    assert_eq!(workspace.collections[0], first);
+
+    let copy = &workspace.collections[1];
+    assert_eq!(copy.id, applied);
+    assert_eq!(copy.requests.len(), 1);
+    assert_eq!(copy.requests[0].name, "Dois");
+    let paths: Vec<_> = copy.folders.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["A", "A / Interna"]);
+    let prepared = workspace.prepare(&copy.requests[0].id).unwrap();
+    assert_eq!(prepared.url.as_str(), "https://example.com/2");
+    assert_eq!(header(&prepared, "authorization"), Some("Bearer t"));
+
+    let ids: Vec<_> = workspace.collections[1..]
+        .iter()
+        .chain([&second])
+        .flat_map(|c| {
+            std::iter::once(&c.id)
+                .chain(c.folders.iter().filter(|f| f.path == "A").map(|f| &f.id))
+                .chain(
+                    c.requests
+                        .iter()
+                        .filter(|r| r.name == "Dois")
+                        .map(|r| &r.id),
+                )
+        })
+        .collect();
+    assert_eq!(ids.len(), 9);
+    assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), 9);
+}
+
+#[test]
+fn reimport_reviews_environments_by_name_without_activating() {
+    let import = || import_postman(ENVIRONMENT_FIXTURE).unwrap();
+    let first = import();
+    assert_eq!(
+        first.notes,
+        [note(
+            NoteScope::Environment,
+            "Local sintético",
+            ImportIssue::Disabled(FieldKind::Variables, 1)
+        )]
+    );
+    let second = import().item;
+    let ImportedItem::Environment(environment) = &second else {
+        panic!("ambiente esperado");
+    };
+    let mut workspace = Workspace::default();
+    assert!(workspace.find_duplicates(&second).is_empty());
+
+    let selected = BTreeSet::from([environment.id.clone()]);
+    let applied = workspace.apply_import(&second, &selected).unwrap().unwrap();
+    assert_ne!(applied, environment.id);
+    assert_eq!(workspace.active_environment, "");
+    assert_eq!(workspace.environments[0].variables, environment.variables);
+    assert_eq!(
+        workspace.find_duplicates(&second),
+        [Duplicate {
+            imported_id: environment.id.clone(),
+            existing_id: applied,
+            collection_id: None,
+        }]
+    );
 }

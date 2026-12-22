@@ -88,6 +88,39 @@ fn import_reports_generic_warnings_and_ignores_external_references() {
     assert_eq!(request.headers[0].0.as_str(), "x-allowed");
 }
 
+#[test]
+fn import_reports_each_item_without_printing_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("collection.json");
+    let destination = directory.path().join("myhttp.json");
+    fs::write(
+        &source,
+        include_bytes!("../../myhttp-core/tests/fixtures/postman-colecao.json"),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+        .arg("--workspace")
+        .arg(&destination)
+        .arg("import-postman")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for line in [
+        "Aviso: Pasta \"Pedidos\": Scripts não são importados nem executados.",
+        "Aviso: Requisição \"Pedidos / Listar\": Exemplos de resposta salvos não são importados: 1.",
+        "Aviso: Requisição \"Arquivos / Consulta\": Corpo incompatível (GraphQL)",
+    ] {
+        assert!(stdout.contains(line), "{stdout}");
+    }
+    assert!(!stdout.contains("SEGREDO"));
+    assert!(!stdout.contains("SCRIPT-"));
+    assert!(!stdout.contains("EXEMPLO-"));
+}
+
 #[cfg(unix)]
 #[test]
 fn import_never_overwrites_a_symbolic_link_and_keeps_workspace_private() {

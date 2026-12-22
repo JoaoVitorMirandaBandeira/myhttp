@@ -1,11 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::workspace::{AuthType, BodyType, Collection, Environment, Request, Variables, new_id};
+use crate::workspace::{
+    AuthType, BodyType, Collection, Environment, Folder, Request, Variables, new_id,
+};
 
 const MAX_FOLDER_DEPTH: usize = 128;
+const FOLDER_SEP: &str = " / ";
+const UNKNOWN: &str = "tipo desconhecido";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportedItem {
@@ -16,7 +21,106 @@ pub enum ImportedItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostmanImport {
     pub item: ImportedItem,
-    pub notes: BTreeSet<String>,
+    /// Relatório por item, na ordem do arquivo. Nunca contém valores de campos.
+    pub notes: Vec<ImportNote>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteScope {
+    Collection,
+    Folder,
+    Request,
+    Environment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    Params,
+    Headers,
+    FormFields,
+    Variables,
+    PathVariables,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportIssue {
+    Scripts,
+    /// O tipo vem de uma lista fixa; o texto do arquivo nunca é repetido.
+    UnsupportedAuth(&'static str),
+    UnsupportedBody(&'static str),
+    DisabledBody,
+    Examples(usize),
+    Disabled(FieldKind, usize),
+    IncompatibleFields(FieldKind, usize),
+    RenamedFolder,
+    InvalidItem,
+    TooDeep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportNote {
+    pub scope: NoteScope,
+    /// Nomes do item e das pastas, sem consulta, fragmento ou usuário de URLs.
+    pub path: String,
+    pub issue: ImportIssue,
+}
+
+impl fmt::Display for FieldKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Params => "parâmetros",
+            Self::Headers => "cabeçalhos",
+            Self::FormFields => "campos de formulário",
+            Self::Variables => "variáveis",
+            Self::PathVariables => "variáveis de caminho",
+        })
+    }
+}
+
+impl fmt::Display for ImportIssue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Scripts => formatter.write_str("Scripts não são importados nem executados."),
+            Self::UnsupportedAuth(kind) => write!(
+                formatter,
+                "Autenticação incompatível ({kind}): definida como Nenhuma, sem herdar outra credencial."
+            ),
+            Self::UnsupportedBody(mode) => write!(
+                formatter,
+                "Corpo incompatível ({mode}): a requisição foi importada sem o corpo."
+            ),
+            Self::DisabledBody => formatter.write_str("Corpo desativado foi omitido."),
+            Self::Examples(count) => write!(
+                formatter,
+                "Exemplos de resposta salvos não são importados: {count}."
+            ),
+            Self::Disabled(field, count) => {
+                write!(formatter, "Itens desativados omitidos em {field}: {count}.")
+            }
+            Self::IncompatibleFields(field, count) => write!(
+                formatter,
+                "Campo incompatível com a edição em linhas, omitido em {field}: {count}."
+            ),
+            Self::RenamedFolder => formatter
+                .write_str("Pasta renomeada para não se confundir com outra nem criar subpasta."),
+            Self::InvalidItem => formatter.write_str("Item sem formato reconhecido foi ignorado."),
+            Self::TooDeep => {
+                formatter.write_str("Pasta além do limite de profundidade: conteúdo ignorado.")
+            }
+        }
+    }
+}
+
+impl fmt::Display for ImportNote {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scope = match self.scope {
+            NoteScope::Collection => "Coleção",
+            NoteScope::Folder => "Pasta",
+            NoteScope::Request => "Requisição",
+            NoteScope::Environment => "Ambiente",
+        };
+        write!(formatter, "{scope} \"{}\": {}", self.path, self.issue)
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -37,6 +141,8 @@ pub fn import_postman(bytes: &[u8]) -> Result<PostmanImport, ImportError> {
 
 pub fn import_postman_value(data: &Value) -> Result<PostmanImport, ImportError> {
     let root = data.as_object().ok_or(ImportError::NotObject)?;
+    let mut walk = Walk::default();
+    let mut issues = Vec::new();
 
     let is_env_scope =
         root.get("_postman_variable_scope").and_then(Value::as_str) == Some("environment");
@@ -47,14 +153,16 @@ pub fn import_postman_value(data: &Value) -> Result<PostmanImport, ImportError> 
         let name = non_empty_str(root.get("name"))
             .unwrap_or("Ambiente importado")
             .to_string();
+        let variables = variables_from_slice(values, FieldKind::Variables, &mut issues);
+        walk.report(NoteScope::Environment, &safe_label(&name), issues);
         return Ok(PostmanImport {
             item: ImportedItem::Environment(Environment {
                 id: new_id(),
                 name,
-                variables: variables_from_slice(values),
+                variables,
                 extra: Default::default(),
             }),
-            notes: BTreeSet::new(),
+            notes: walk.notes,
         });
     }
 
@@ -62,71 +170,160 @@ pub fn import_postman_value(data: &Value) -> Result<PostmanImport, ImportError> 
         return Err(ImportError::UnsupportedFormat);
     }
 
-    let collection_name = root
+    let name = root
         .get("info")
         .and_then(Value::as_object)
         .and_then(|info| non_empty_str(info.get("name")))
         .unwrap_or("Coleção importada")
         .to_string();
-    let variables = root
-        .get("variable")
-        .and_then(Value::as_array)
-        .map(|items| variables_from_slice(items))
-        .unwrap_or_default();
-
-    let mut requests = Vec::new();
-    let mut notes = BTreeSet::new();
-    let mut folders = Vec::new();
-    visit_group(root, &mut folders, None, &mut requests, &mut notes, 0);
+    let scope = read_group_scope(root, &mut issues);
+    walk.report(NoteScope::Collection, &safe_label(&name), issues);
+    walk.visit_group(root, "", "", 0);
 
     Ok(PostmanImport {
         item: ImportedItem::Collection(Collection {
-            auth_type: AuthType::Inherit,
-            auth_name: String::new(),
-            auth_value: String::new(),
+            auth_type: scope.auth.0,
+            auth_name: scope.auth.1,
+            auth_value: scope.auth.2,
             id: new_id(),
-            name: collection_name,
-            folders: Vec::new(),
-            requests,
-            variables,
+            name,
+            folders: walk.folders,
+            requests: walk.requests,
+            variables: scope.variables,
             extra: Default::default(),
         }),
-        notes,
+        notes: walk.notes,
     })
 }
 
-fn visit_group<'a>(
-    group: &'a Map<String, Value>,
-    folders: &mut Vec<String>,
-    inherited_auth: Option<&'a Map<String, Value>>,
-    requests: &mut Vec<Request>,
-    notes: &mut BTreeSet<String>,
-    depth: usize,
-) {
+type Auth = (AuthType, String, String);
+
+/// Regras que uma coleção ou pasta repassa aos itens que contém.
+struct GroupScope {
+    auth: Auth,
+    variables: Variables,
+}
+
+fn read_group_scope(group: &Map<String, Value>, issues: &mut Vec<ImportIssue>) -> GroupScope {
     if is_truthy(group.get("event"), false) {
-        notes.insert("Scripts".to_string());
+        issues.push(ImportIssue::Scripts);
     }
-    let auth = non_empty_object(group.get("auth")).or(inherited_auth);
-    let Some(items) = group.get("item").and_then(Value::as_array) else {
-        return;
-    };
+    GroupScope {
+        auth: read_auth(group.get("auth"), issues),
+        variables: read_variables(group.get("variable"), issues),
+    }
+}
 
-    for item_value in items {
-        let Some(item) = item_value.as_object() else {
-            continue;
+#[derive(Default)]
+struct Walk {
+    folders: Vec<Folder>,
+    requests: Vec<Request>,
+    notes: Vec<ImportNote>,
+    paths: BTreeSet<String>,
+}
+
+impl Walk {
+    fn report(&mut self, scope: NoteScope, path: &str, issues: Vec<ImportIssue>) {
+        self.notes
+            .extend(issues.into_iter().map(|issue| ImportNote {
+                scope,
+                path: path.to_owned(),
+                issue,
+            }));
+    }
+
+    /// `path` é o caminho gravado no workspace; `label`, o caminho mostrado no relatório.
+    fn visit_group(&mut self, group: &Map<String, Value>, path: &str, label: &str, depth: usize) {
+        let Some(items) = group.get("item").and_then(Value::as_array) else {
+            self.report(NoteScope::Folder, label, vec![ImportIssue::InvalidItem]);
+            return;
         };
-        let name = non_empty_str(item.get("name"))
-            .unwrap_or("Sem nome")
-            .to_string();
-        if item.contains_key("item") {
-            if depth < MAX_FOLDER_DEPTH {
-                folders.push(name);
-                visit_group(item, folders, auth, requests, notes, depth + 1);
-                folders.pop();
-            }
-            continue;
-        }
 
+        for (index, item_value) in items.iter().enumerate() {
+            let item = item_value.as_object();
+            let name = item.and_then(|item| non_empty_str(item.get("name")));
+            let shown = match name {
+                Some(name) => safe_label(name),
+                None => format!("Sem nome (item {})", index + 1),
+            };
+            let shown = join_path(label, &shown);
+            match item {
+                Some(item) if item.contains_key("item") => {
+                    self.visit_folder(item, name, path, label, &shown, depth);
+                }
+                Some(item) => self.visit_request(item, name, path, &shown),
+                None => self.report(NoteScope::Request, &shown, vec![ImportIssue::InvalidItem]),
+            }
+        }
+    }
+
+    fn visit_folder(
+        &mut self,
+        item: &Map<String, Value>,
+        name: Option<&str>,
+        parent: &str,
+        parent_label: &str,
+        shown: &str,
+        depth: usize,
+    ) {
+        if depth >= MAX_FOLDER_DEPTH {
+            self.report(NoteScope::Folder, shown, vec![ImportIssue::TooDeep]);
+            return;
+        }
+        // O caminho textual identifica a pasta: nomes que colidem trocariam credenciais.
+        let original = name.unwrap_or("Sem nome").trim();
+        let original = if original.is_empty() {
+            "Sem nome"
+        } else {
+            original
+        };
+        let base = if format!(" {original} ").contains(FOLDER_SEP) {
+            original
+                .split('/')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("/")
+        } else {
+            original.to_owned()
+        };
+        let mut segment = base.clone();
+        let mut suffix = 2_usize;
+        while !self.paths.insert(join_path(parent, &segment)) {
+            segment = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        let path = join_path(parent, &segment);
+        let label = if segment == original {
+            shown.to_owned()
+        } else {
+            join_path(parent_label, &safe_label(&segment))
+        };
+
+        let mut issues = Vec::new();
+        if segment != original {
+            issues.push(ImportIssue::RenamedFolder);
+        }
+        let scope = read_group_scope(item, &mut issues);
+        self.report(NoteScope::Folder, &label, issues);
+        self.folders.push(Folder {
+            id: new_id(),
+            path: path.clone(),
+            variables: scope.variables,
+            auth_type: scope.auth.0,
+            auth_name: scope.auth.1,
+            auth_value: scope.auth.2,
+            extra: Default::default(),
+        });
+        self.visit_group(item, &path, &label, depth + 1);
+    }
+
+    fn visit_request(
+        &mut self,
+        item: &Map<String, Value>,
+        name: Option<&str>,
+        folder: &str,
+        label: &str,
+    ) {
         let owned_request;
         let request = match item.get("request") {
             Some(Value::String(raw_url)) => {
@@ -136,29 +333,50 @@ fn visit_group<'a>(
                 &owned_request
             }
             Some(Value::Object(map)) => map,
-            _ => continue,
+            _ => {
+                self.report(NoteScope::Request, label, vec![ImportIssue::InvalidItem]);
+                return;
+            }
         };
 
+        let mut issues = Vec::new();
         if is_truthy(item.get("event"), false) {
-            notes.insert("Scripts".to_string());
+            issues.push(ImportIssue::Scripts);
         }
-
-        let (url, params) = extract_url_and_params(request.get("url"), notes);
-        let headers = match request.get("header") {
-            Some(Value::String(raw_headers)) => raw_headers.clone(),
-            other => pair_lines(other, ": ", notes),
+        let variables = read_variables(item.get("variable"), &mut issues);
+        let (url, params) = extract_url_and_params(request.get("url"), &mut issues);
+        let mut headers = match request.get("header") {
+            Some(Value::String(raw_headers)) => string_headers(raw_headers, &mut issues),
+            other => pair_lines(other, ": ", FieldKind::Headers, &mut issues),
         };
-        let (body_type, body) = extract_body(request.get("body"), notes);
-        let request_auth = non_empty_object(request.get("auth")).or(auth);
-        let (auth_type, auth_name, auth_value) = read_auth(request_auth, notes);
+        let (body_type, body, content_type) = extract_body(request.get("body"), &mut issues);
+        if let Some(content_type) = content_type
+            && !headers.lines().any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"))
+            })
+        {
+            if !headers.is_empty() {
+                headers.push('\n');
+            }
+            headers.push_str("Content-Type: ");
+            headers.push_str(content_type);
+        }
+        let (auth_type, auth_name, auth_value) = read_auth(request.get("auth"), &mut issues);
         let method = non_empty_str(request.get("method"))
             .unwrap_or("GET")
             .to_string();
+        if let Some(examples) = item.get("response").and_then(Value::as_array)
+            && !examples.is_empty()
+        {
+            issues.push(ImportIssue::Examples(examples.len()));
+        }
+        self.report(NoteScope::Request, label, issues);
 
-        requests.push(Request {
-            variables: Default::default(),
+        self.requests.push(Request {
+            variables,
             id: new_id(),
-            name,
+            name: name.unwrap_or("Sem nome").to_string(),
             method,
             url,
             headers,
@@ -168,21 +386,53 @@ fn visit_group<'a>(
             auth_type,
             auth_name,
             auth_value,
-            folder: folders.join(" / "),
+            folder: folder.to_owned(),
             extra: Default::default(),
         });
     }
 }
 
-fn extract_url_and_params(value: Option<&Value>, notes: &mut BTreeSet<String>) -> (String, String) {
+fn join_path(parent: &str, segment: &str) -> String {
+    if parent.is_empty() {
+        segment.to_owned()
+    } else {
+        format!("{parent}{FOLDER_SEP}{segment}")
+    }
+}
+
+/// O Postman pode usar a própria URL como nome, e o relatório vai para o terminal.
+fn safe_label(name: &str) -> String {
+    let mut text: String = name.chars().filter(|c| !c.is_control()).collect();
+    if let Some(scheme_end) = text.find("://") {
+        // A consulta sai primeiro: um `@` nela não pode ser tomado pelo do usuário.
+        if let Some(end) = text.find(['?', '#']) {
+            text.truncate(end);
+        }
+        if let Some(at) = text.rfind('@')
+            && at > scheme_end
+        {
+            text.replace_range(scheme_end + 3..=at, "");
+        }
+    } else if let Some(end) = text.find(['?', '#'])
+        && text[end..].contains('=')
+    {
+        text.truncate(end);
+    }
+    text
+}
+
+fn extract_url_and_params(
+    value: Option<&Value>,
+    issues: &mut Vec<ImportIssue>,
+) -> (String, String) {
     match value {
         Some(Value::String(raw)) => (raw.clone(), String::new()),
         Some(Value::Object(url_map)) => {
             let mut raw_url = non_empty_str(url_map.get("raw"))
                 .map(str::to_string)
                 .unwrap_or_else(|| build_structured_url(url_map));
-            let params = if let Some(query) = url_map.get("query") {
-                let parsed = pair_lines(Some(query), "=", notes);
+            let mut params = if let Some(query) = url_map.get("query") {
+                let parsed = pair_lines(Some(query), "=", FieldKind::Params, issues);
                 let (address, fragment) = match raw_url.split_once('#') {
                     Some((address, fragment)) => (address, Some(fragment)),
                     None => (raw_url.as_str(), None),
@@ -198,14 +448,43 @@ fn extract_url_and_params(value: Option<&Value>, notes: &mut BTreeSet<String>) -
             };
 
             if let Some(variables) = url_map.get("variable").and_then(Value::as_array) {
-                for (key, value) in variables_from_slice(variables) {
+                for (key, value) in
+                    variables_from_slice(variables, FieldKind::PathVariables, issues)
+                {
                     raw_url = replace_path_variable(&raw_url, &key, &value);
                 }
+            }
+            // O Postman envia `%` e `+` como estão; em `params` o núcleo os codificaria de novo.
+            if params.contains(['%', '+']) {
+                let query: Vec<_> = params.split('\n').map(escape_query_pair).collect();
+                let end = raw_url.find('#').unwrap_or(raw_url.len());
+                raw_url.insert_str(end, &format!("?{}", query.join("&")));
+                params.clear();
             }
             (raw_url, params)
         }
         _ => (String::new(), String::new()),
     }
+}
+
+/// Escapa só o que quebraria a consulta dentro da URL, sem tocar nas `{{variáveis}}`.
+fn escape_query_pair(pair: &str) -> String {
+    let mut escaped = String::with_capacity(pair.len());
+    for piece in pair.split_inclusive("}}") {
+        let variable = match piece.rfind("{{") {
+            Some(start) if piece.ends_with("}}") => start,
+            _ => piece.len(),
+        };
+        for ch in piece[..variable].chars() {
+            if matches!(ch, ' ' | '\\' | '#' | '&') || ch.is_ascii_control() {
+                escaped.push_str(&format!("%{:02X}", u32::from(ch)));
+            } else {
+                escaped.push(ch);
+            }
+        }
+        escaped.push_str(&piece[variable..]);
+    }
+    escaped
 }
 
 fn build_structured_url(url_map: &Map<String, Value>) -> String {
@@ -272,18 +551,25 @@ fn replace_path_variable(url: &str, key: &str, value: &str) -> String {
     result
 }
 
-fn extract_body(value: Option<&Value>, notes: &mut BTreeSet<String>) -> (BodyType, String) {
+/// Devolve o tipo e o conteúdo do corpo, mais o `Content-Type` que o Postman acrescentaria
+/// e que o núcleo não deduz do tipo.
+fn extract_body(
+    value: Option<&Value>,
+    issues: &mut Vec<ImportIssue>,
+) -> (BodyType, String, Option<&'static str>) {
+    let empty = (BodyType::None, String::new(), None);
     let Some(body) = value.and_then(Value::as_object) else {
-        return (BodyType::None, String::new());
+        return empty;
     };
     if is_truthy(body.get("disabled"), false) {
-        return (BodyType::None, String::new());
+        issues.push(ImportIssue::DisabledBody);
+        return empty;
     }
     let Some(mode) = non_empty_str(body.get("mode")) else {
-        return (BodyType::None, String::new());
+        return empty;
     };
 
-    match mode {
+    let unsupported = match mode {
         "raw" => {
             let language = body
                 .get("options")
@@ -292,69 +578,82 @@ fn extract_body(value: Option<&Value>, notes: &mut BTreeSet<String>) -> (BodyTyp
                 .and_then(Value::as_object)
                 .and_then(|raw| raw.get("language"))
                 .and_then(Value::as_str);
-            let kind = if language == Some("json") {
-                BodyType::Json
-            } else {
-                BodyType::Text
+            let (kind, content_type) = match language {
+                Some("json") => (BodyType::Json, None),
+                Some("xml") => (BodyType::Text, Some("application/xml")),
+                Some("html") => (BodyType::Text, Some("text/html")),
+                Some("javascript") => (BodyType::Text, Some("application/javascript")),
+                _ => (BodyType::Text, None),
             };
             let raw = body
                 .get("raw")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            (kind, raw)
+            return (kind, raw, content_type);
         }
-        "urlencoded" => (
-            BodyType::Form,
-            pair_lines(body.get("urlencoded"), "=", notes),
-        ),
-        _ => {
-            notes.insert("Corpo incompatível".to_owned());
-            (BodyType::None, String::new())
+        "urlencoded" => {
+            let fields = pair_lines(body.get("urlencoded"), "=", FieldKind::FormFields, issues);
+            return (BodyType::Form, fields, None);
         }
-    }
+        "formdata" => {
+            let has_file = body
+                .get("formdata")
+                .and_then(Value::as_array)
+                .is_some_and(|fields| {
+                    fields.iter().filter_map(Value::as_object).any(|field| {
+                        !is_disabled(field) && non_empty_str(field.get("type")) == Some("file")
+                    })
+                });
+            if has_file {
+                "form-data com arquivo"
+            } else {
+                "form-data"
+            }
+        }
+        "file" => "binário",
+        "graphql" => "GraphQL",
+        _ => UNKNOWN,
+    };
+    issues.push(ImportIssue::UnsupportedBody(unsupported));
+    empty
 }
 
-fn read_auth(
-    auth: Option<&Map<String, Value>>,
-    notes: &mut BTreeSet<String>,
-) -> (AuthType, String, String) {
-    let Some(auth) = auth else {
-        return (AuthType::None, String::new(), String::new());
+/// Sem `auth` a regra é herdada; um tipo sem suporte não pode herdar outra credencial.
+fn read_auth(auth: Option<&Value>, issues: &mut Vec<ImportIssue>) -> Auth {
+    let none = |kind| (kind, String::new(), String::new());
+    let auth = match auth {
+        None | Some(Value::Null) => return none(AuthType::Inherit),
+        Some(Value::Object(map)) if map.is_empty() => return none(AuthType::Inherit),
+        Some(other) => other.as_object(),
     };
-    let kind = non_empty_str(auth.get("type")).unwrap_or("");
-    let values = match kind {
-        "" => BTreeMap::new(),
-        kind => read_auth_attributes(auth.get(kind)),
-    };
+    let kind = auth
+        .and_then(|auth| non_empty_str(auth.get("type")))
+        .unwrap_or("");
+    let mut values = read_auth_attributes(auth.and_then(|auth| auth.get(kind)));
+    let mut take = |key: &str| values.remove(key).unwrap_or_default();
 
     match kind {
-        "bearer" => (
-            AuthType::Bearer,
-            String::new(),
-            values.get("token").cloned().unwrap_or_default(),
-        ),
-        "basic" => (
-            AuthType::Basic,
-            values.get("username").cloned().unwrap_or_default(),
-            values.get("password").cloned().unwrap_or_default(),
-        ),
+        "bearer" => (AuthType::Bearer, String::new(), take("token")),
+        "basic" => (AuthType::Basic, take("username"), take("password")),
         "apikey" => {
-            let mode = if values.get("in").map(String::as_str) == Some("query") {
+            let mode = if take("in") == "query" {
                 AuthType::ApiQuery
             } else {
                 AuthType::ApiHeader
             };
-            (
-                mode,
-                values.get("key").cloned().unwrap_or_default(),
-                values.get("value").cloned().unwrap_or_default(),
-            )
+            (mode, take("key"), take("value"))
         }
-        "" | "noauth" => (AuthType::None, String::new(), String::new()),
-        _ => {
-            notes.insert("Autenticação incompatível".to_owned());
-            (AuthType::None, String::new(), String::new())
+        "noauth" => none(AuthType::None),
+        other => {
+            let known = [
+                "akamai", "asap", "awsv4", "digest", "edgegrid", "hawk", "jwt", "ntlm", "oauth1",
+                "oauth2",
+            ]
+            .into_iter()
+            .find(|name| *name == other);
+            issues.push(ImportIssue::UnsupportedAuth(known.unwrap_or(UNKNOWN)));
+            none(AuthType::None)
         }
     }
 }
@@ -382,11 +681,29 @@ fn read_auth_attributes(value: Option<&Value>) -> BTreeMap<String, String> {
     values
 }
 
-fn pair_lines(items: Option<&Value>, joiner: &str, notes: &mut BTreeSet<String>) -> String {
+/// Na forma textual, o Postman marca um cabeçalho desativado com `//`.
+fn string_headers(raw: &str, issues: &mut Vec<ImportIssue>) -> String {
+    let (disabled, enabled): (Vec<_>, Vec<_>) = raw
+        .split('\n')
+        .partition(|line| line.trim_start().starts_with("//"));
+    if !disabled.is_empty() {
+        issues.push(ImportIssue::Disabled(FieldKind::Headers, disabled.len()));
+    }
+    enabled.join("\n")
+}
+
+fn pair_lines(
+    items: Option<&Value>,
+    joiner: &str,
+    field: FieldKind,
+    issues: &mut Vec<ImportIssue>,
+) -> String {
     let Some(items) = items.and_then(Value::as_array) else {
         return String::new();
     };
     let mut lines = Vec::new();
+    let mut disabled = 0;
+    let mut incompatible = 0;
     for item in items {
         let Some(entry) = item.as_object() else {
             continue;
@@ -394,7 +711,8 @@ fn pair_lines(items: Option<&Value>, joiner: &str, notes: &mut BTreeSet<String>)
         let Some(key) = non_empty_str(entry.get("key")) else {
             continue;
         };
-        if is_truthy(entry.get("disabled"), false) || !is_truthy(entry.get("enabled"), true) {
+        if is_disabled(entry) {
+            disabled += 1;
             continue;
         }
         let text = value_text(entry.get("value"));
@@ -403,16 +721,34 @@ fn pair_lines(items: Option<&Value>, joiner: &str, notes: &mut BTreeSet<String>)
             || key.contains(['\r', '\n', '\0'])
             || text.contains(['\r', '\n', '\0'])
         {
-            notes.insert("Campo incompatível com a edição em linhas".to_owned());
+            incompatible += 1;
             continue;
         }
         lines.push(format!("{key}{joiner}{text}"));
     }
+    if disabled > 0 {
+        issues.push(ImportIssue::Disabled(field, disabled));
+    }
+    if incompatible > 0 {
+        issues.push(ImportIssue::IncompatibleFields(field, incompatible));
+    }
     lines.join("\n")
 }
 
-fn variables_from_slice(items: &[Value]) -> Variables {
+fn read_variables(items: Option<&Value>, issues: &mut Vec<ImportIssue>) -> Variables {
+    items
+        .and_then(Value::as_array)
+        .map(|items| variables_from_slice(items, FieldKind::Variables, issues))
+        .unwrap_or_default()
+}
+
+fn variables_from_slice(
+    items: &[Value],
+    field: FieldKind,
+    issues: &mut Vec<ImportIssue>,
+) -> Variables {
     let mut variables = Variables::new();
+    let mut disabled = 0;
     for item in items {
         let Some(entry) = item.as_object() else {
             continue;
@@ -420,12 +756,20 @@ fn variables_from_slice(items: &[Value]) -> Variables {
         let Some(key) = non_empty_str(entry.get("key")) else {
             continue;
         };
-        if is_truthy(entry.get("disabled"), false) || !is_truthy(entry.get("enabled"), true) {
+        if is_disabled(entry) {
+            disabled += 1;
             continue;
         }
         variables.insert(key.to_string(), value_text(entry.get("value")));
     }
+    if disabled > 0 {
+        issues.push(ImportIssue::Disabled(field, disabled));
+    }
     variables
+}
+
+fn is_disabled(entry: &Map<String, Value>) -> bool {
+    is_truthy(entry.get("disabled"), false) || !is_truthy(entry.get("enabled"), true)
 }
 
 fn value_text(value: Option<&Value>) -> String {
@@ -440,12 +784,6 @@ fn non_empty_str(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
-}
-
-fn non_empty_object(value: Option<&Value>) -> Option<&Map<String, Value>> {
-    value
-        .and_then(Value::as_object)
-        .filter(|map| !map.is_empty())
 }
 
 fn is_truthy(value: Option<&Value>, default: bool) -> bool {

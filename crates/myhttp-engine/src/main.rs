@@ -423,7 +423,7 @@ fn run_import(source: &Path, destination: &Path) -> Result<(), String> {
     save_new(&workspace, destination)?;
     println!("{summary}");
     for note in import.notes {
-        println!("Ignorado: {note}.");
+        println!("Aviso: {note}");
     }
     Ok(())
 }

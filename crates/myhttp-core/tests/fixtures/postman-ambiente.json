@@ -1,0 +1,9 @@
+{
+  "name": "Local sintético",
+  "_postman_variable_scope": "environment",
+  "values": [
+    {"key": "host", "value": "http://localhost:9090", "enabled": true},
+    {"key": "token", "value": "SEGREDO-ambiente", "enabled": true},
+    {"key": "antigo", "value": "SEGREDO-ambiente-desativado", "enabled": false}
+  ]
+}
