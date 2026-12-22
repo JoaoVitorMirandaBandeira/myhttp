@@ -4,6 +4,7 @@
 import argparse
 from collections import namedtuple
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 try:
@@ -46,14 +48,20 @@ KEYBOARD_TOOLS = ("xdotool",)
 KEYBOARD_SCALES = (1, 2)
 KEYBOARD_STAGES = ("janela", "busca", "requisicao", "url-digitada", "salvo", "enviando", "resposta")
 KEYBOARD_FILTER = "status"
+KEYBOARD_NEW_PATH = "/usuarios"
+KEYBOARD_NEW_QUERY = "atalho=sknw"
+KEYBOARD_NEW_PATH_QUERY = f"{KEYBOARD_NEW_PATH}?{KEYBOARD_NEW_QUERY}"
 KEYBOARD_NEW_URL = "http://127.0.0.1:9/usuarios?atalho=sknw"
 KEYBOARD_SHORTCUT_LETTERS = "sknw"
 KEYBOARD_URL_TABS = 17
+KEYBOARD_HTTP_TOGGLE_TABS = 2
 KEYBOARD_TYPE_DELAY_MS = 20
 KEYBOARD_RESPONSE_TIMEOUT_S = 15.0
 KEYBOARD_RESPONSE_MIN_S = 0.9
-KEYBOARD_SAVE_TIMEOUT_S = 5.0
+KEYBOARD_SCREEN_TIMEOUT_S = 15.0
+KEYBOARD_SAVE_TIMEOUT_S = 20.0
 KEYBOARD_DIFF_THRESHOLD = 2048
+KEYBOARD_CHANGE_THRESHOLD = 256
 KEYBOARD_STABLE_THRESHOLD = 512
 
 WindowMeasurement = namedtuple(
@@ -77,6 +85,22 @@ def make_smoke_workspace():
     return doc
 
 
+def keyboard_new_url(port):
+    return f"http://127.0.0.1:{port}{KEYBOARD_NEW_PATH_QUERY}"
+
+
+def make_keyboard_workspace(base_url="http://127.0.0.1:9"):
+    doc = make_smoke_workspace()
+    collection = doc["collections"][0]
+    first = collection["requests"][0]
+    first.update({"id": "request-1", "name": "Requisição 1", "url": "{{baseUrl}}/inicial", "folder": "Pasta 0"})
+    second = json.loads(json.dumps(first))
+    second.update({"id": "request-2", "name": "Requisição 2", "url": "{{baseUrl}}/status?inicial=1"})
+    collection["requests"] = [first, second]
+    doc["environments"][0]["variables"]["baseUrl"] = base_url
+    return doc
+
+
 def write_private_bytes(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -89,6 +113,75 @@ def write_private_bytes(path, content):
 
 def write_private_json(path, document):
     write_private_bytes(path, (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+class LocalHttpServer:
+    """Servidor HTTP efêmero em 127.0.0.1 para provar o envio real pelo teclado."""
+
+    def __init__(self):
+        self._requests = []
+        self._condition = threading.Condition()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer._record(self.command, self.path)
+                body = json.dumps({"ok": True, "path": self.path}, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _format, *_args):
+                return
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._httpd.daemon_threads = True
+        self.port = self._httpd.server_address[1]
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+        return False
+
+    def _record(self, method, path):
+        with self._condition:
+            self._requests.append({"method": method, "path": path})
+            self._condition.notify_all()
+
+    def reset(self):
+        with self._condition:
+            self._requests.clear()
+
+    @property
+    def requests(self):
+        with self._condition:
+            return [dict(item) for item in self._requests]
+
+    def wait_for(self, path, timeout_s):
+        deadline = time.monotonic() + timeout_s
+        with self._condition:
+            while True:
+                for item in self._requests:
+                    if item["path"] == path:
+                        return dict(item)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    seen = [item["path"] for item in self._requests]
+                    raise RuntimeError(
+                        f"O servidor HTTP local não recebeu {path!r} em {timeout_s:g}s "
+                        f"(caminhos recebidos: {seen!r})."
+                    )
+                self._condition.wait(remaining)
 
 
 def _siblings(directory):
@@ -231,15 +324,6 @@ def resolve_display_tools(which=shutil.which):
     missing = [cmd for cmd in REQUIRED_TOOLS if not resolved[cmd.lower()]]
     if missing:
         raise RuntimeError(f"Ferramentas gráficas ausentes para o smoke test: {', '.join(missing)}.")
-    return resolved
-
-
-def resolve_keyboard_tools(which=shutil.which):
-    resolved = resolve_display_tools(which)
-    missing = [cmd for cmd in KEYBOARD_TOOLS if not which(cmd)]
-    if missing:
-        raise RuntimeError(f"Ferramentas gráficas ausentes para o modo teclado: {', '.join(missing)}.")
-    resolved.update({cmd.lower(): which(cmd) for cmd in KEYBOARD_TOOLS})
     return resolved
 
 
@@ -614,6 +698,47 @@ def keyboard_screenshot_name(scale, stage):
     return f"teclado-{int(round(scale * 100))}-{stage}.png"
 
 
+def wait_for_screen_stable(session, timeout_s=KEYBOARD_SCREEN_TIMEOUT_S):
+    started = time.perf_counter()
+    previous = None
+    last_diff = None
+    while time.perf_counter() - started < timeout_s:
+        session.check_alive("estabilizar a tela")
+        frame, _error = session.capture_xwd()
+        if frame:
+            if previous is not None:
+                last_diff = xwd_diff_bytes(previous, frame)
+                if last_diff <= KEYBOARD_STABLE_THRESHOLD:
+                    return frame, last_diff
+            previous = frame
+        time.sleep(POLL_INTERVAL_S)
+    detail = f" (última diferença: {last_diff})" if last_diff is not None else ""
+    raise RuntimeError(f"Tempo limite ({timeout_s:g}s) esperando a tela estabilizar{detail}.")
+
+
+def wait_for_screen_change(
+    session, baseline_xwd, timeout_s=KEYBOARD_SCREEN_TIMEOUT_S,
+    min_diff=KEYBOARD_CHANGE_THRESHOLD, label="mudança na tela",
+):
+    started = time.perf_counter()
+    previous = None
+    last_diff = None
+    while time.perf_counter() - started < timeout_s:
+        session.check_alive(f"aguardar {label}")
+        frame, _error = session.capture_xwd()
+        if frame:
+            diff = xwd_diff_bytes(baseline_xwd, frame)
+            last_diff = diff
+            if diff >= min_diff:
+                stable_diff = xwd_diff_bytes(previous, frame) if previous is not None else None
+                if stable_diff is not None and stable_diff <= KEYBOARD_STABLE_THRESHOLD:
+                    return frame, diff
+                previous = frame
+        time.sleep(POLL_INTERVAL_S)
+    detail = f" (diferença observada: {last_diff})" if last_diff is not None else ""
+    raise RuntimeError(f"Tempo limite ({timeout_s:g}s) esperando {label}{detail}.")
+
+
 def wait_for_response(session, baseline_xwd, timeout_s=KEYBOARD_RESPONSE_TIMEOUT_S):
     started = time.perf_counter()
     previous = None
@@ -645,144 +770,185 @@ def run_keyboard(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
     if callable(require):
         require()
     results = []
-    for scale in KEYBOARD_SCALES:
-        percent = int(round(scale * 100))
-        entry = {"scale": scale, "percent": percent, "result": "failed", "stages": []}
-        started = time.perf_counter()
-        try:
-            with tempfile.TemporaryDirectory(prefix=f"myhttp-teclado-{percent}-") as temp_dir:
-                root = Path(temp_dir)
-                ws_path = root / "desktop.json"
-                write_private_json(ws_path, make_smoke_workspace())
-                initial_bytes = ws_path.read_bytes()
-                with driver.open_keyboard_session(binary, ws_path, root, scale=scale, timeout_s=timeout_s) as session:
-                    entry["window_id"] = session.window_id
-                    entry["title"] = session.title
+    with LocalHttpServer() as server:
+        new_url = keyboard_new_url(server.port)
+        for scale in KEYBOARD_SCALES:
+            percent = int(round(scale * 100))
+            server.reset()
+            entry = {
+                "scale": scale, "percent": percent, "result": "failed",
+                "stages": [], "new_url": new_url,
+            }
+            started = time.perf_counter()
+            try:
+                with tempfile.TemporaryDirectory(prefix=f"myhttp-teclado-{percent}-") as temp_dir:
+                    root = Path(temp_dir)
+                    ws_path = root / "desktop.json"
+                    write_private_json(ws_path, make_keyboard_workspace(f"http://127.0.0.1:{server.port}"))
+                    initial_bytes = ws_path.read_bytes()
+                    initial_first = json.loads(initial_bytes.decode("utf-8"))["collections"][0]["requests"][0]
+                    with driver.open_keyboard_session(binary, ws_path, root, scale=scale, timeout_s=timeout_s) as session:
+                        entry["window_id"] = session.window_id
+                        entry["title"] = session.title
 
-                    def stage(name, action):
-                        stage_started = time.perf_counter()
-                        try:
-                            extra = action() or {}
-                            shot = evidence_dir / keyboard_screenshot_name(scale, name)
-                            shot_bytes = session.screenshot(shot)
-                            session.check_alive(f"capturar a etapa {name}")
-                        except RuntimeError as error:
-                            details = {"error": redact(str(error))}
+                        def stage(name, action):
+                            stage_started = time.perf_counter()
                             try:
-                                session.screenshot(evidence_dir / f"falha-{keyboard_screenshot_name(scale, name)}")
-                            except RuntimeError:
-                                pass
+                                extra = action() or {}
+                                wait_for_screen_stable(session)
+                                shot = evidence_dir / keyboard_screenshot_name(scale, name)
+                                shot_bytes = session.screenshot(shot)
+                                session.check_alive(f"capturar a etapa {name}")
+                            except RuntimeError as error:
+                                details = {"error": redact(str(error))}
+                                try:
+                                    session.screenshot(evidence_dir / f"falha-{keyboard_screenshot_name(scale, name)}")
+                                except RuntimeError:
+                                    pass
+                                entry["stages"].append({
+                                    "stage": name, "result": "failed",
+                                    "duration_ms": round((time.perf_counter() - stage_started) * 1000, 3),
+                                    "details": details,
+                                })
+                                raise
                             entry["stages"].append({
-                                "stage": name, "result": "failed",
+                                "stage": name, "result": "passed",
                                 "duration_ms": round((time.perf_counter() - stage_started) * 1000, 3),
-                                "details": details,
+                                "details": {
+                                    "screenshot": shot.name, "screenshot_bytes": shot_bytes, **extra,
+                                },
                             })
-                            raise
-                        entry["stages"].append({
-                            "stage": name, "result": "passed",
-                            "duration_ms": round((time.perf_counter() - stage_started) * 1000, 3),
-                            "details": {
-                                "screenshot": shot.name, "screenshot_bytes": shot_bytes, **extra,
-                            },
-                        })
 
-                    def open_window_stage():
-                        session.focus_window()
-                        session.pause(0.2)
-                        return {}
+                        def open_window_stage():
+                            session.focus_window()
+                            wait_for_screen_stable(session)
+                            return {}
 
-                    stage("janela", open_window_stage)
+                        stage("janela", open_window_stage)
 
-                    def search_stage():
-                        session.press("ctrl+k")
-                        session.pause(0.15)
-                        session.type_text(KEYBOARD_FILTER)
-                        session.pause(0.2)
-                        return {"filter": KEYBOARD_FILTER}
-
-                    stage("busca", search_stage)
-
-                    def request_stage():
-                        session.press("Return")
-                        session.pause(0.3)
-                        return {"request": "Requisição 1"}
-
-                    stage("requisicao", request_stage)
-
-                    def url_stage():
-                        for _ in range(KEYBOARD_URL_TABS):
-                            session.press("Tab")
-                            session.pause(0.05)
-                        session.pause(0.1)
-                        session.press("ctrl+a")
-                        session.pause(0.08)
-                        session.type_text(KEYBOARD_NEW_URL)
-                        session.pause(0.15)
-                        if ws_path.read_bytes() != initial_bytes:
-                            raise RuntimeError(
-                                "O arquivo do workspace mudou antes do Ctrl+S: "
-                                "o texto digitado disparou um atalho."
+                        def search_stage():
+                            session.press("ctrl+k")
+                            focused_frame, _ = wait_for_screen_stable(session)
+                            session.type_text(KEYBOARD_FILTER)
+                            _, diff = wait_for_screen_change(
+                                session, focused_frame, label="texto da busca"
                             )
-                        return {
-                            "url": KEYBOARD_NEW_URL,
-                            "shortcut_letters": KEYBOARD_SHORTCUT_LETTERS,
-                            "workspace_unchanged_before_save": True,
-                        }
+                            return {"filter": KEYBOARD_FILTER, "search_frame_diff_bytes": diff}
 
-                    stage("url-digitada", url_stage)
+                        stage("busca", search_stage)
 
-                    def save_stage():
-                        session.press("ctrl+s")
-                        deadline = time.perf_counter() + KEYBOARD_SAVE_TIMEOUT_S
-                        last_url = None
-                        while time.perf_counter() < deadline:
-                            try:
-                                document = json.loads(ws_path.read_text(encoding="utf-8"))
-                                last_url = document["collections"][0]["requests"][0]["url"]
-                            except (OSError, ValueError, KeyError, IndexError, TypeError):
-                                last_url = None
-                            if last_url == KEYBOARD_NEW_URL:
-                                session.pause(0.1)
-                                return {
-                                    "saved_url": last_url,
-                                    "workspace_contains_new_url": True,
-                                }
-                            time.sleep(POLL_INTERVAL_S)
-                        raise RuntimeError(
-                            f"O arquivo do workspace não recebeu a URL nova após Ctrl+S "
-                            f"(URL encontrada: {last_url!r})."
-                        )
+                        def request_stage():
+                            before_frame, _ = wait_for_screen_stable(session)
+                            session.press("Return")
+                            _, diff = wait_for_screen_change(
+                                session, before_frame, label="abertura da segunda requisição"
+                            )
+                            return {"request": "Requisição 2", "open_frame_diff_bytes": diff}
 
-                    stage("salvo", save_stage)
+                        stage("requisicao", request_stage)
 
-                    response_baseline = None
+                        def url_stage():
+                            for _ in range(KEYBOARD_HTTP_TOGGLE_TABS):
+                                session.press("Tab")
+                            before_toggle, _ = wait_for_screen_stable(session)
+                            session.press("space")
+                            _, toggle_diff = wait_for_screen_change(
+                                session, before_toggle, label="modo HTTP real pelo teclado"
+                            )
+                            for _ in range(KEYBOARD_URL_TABS - KEYBOARD_HTTP_TOGGLE_TABS):
+                                session.press("Tab")
+                            url_before, _ = wait_for_screen_stable(session)
+                            session.press("ctrl+a")
+                            session.type_text(new_url)
+                            _, url_diff = wait_for_screen_change(session, url_before, label="URL digitada")
+                            # No layout estreito de 200%, o Tab passa pela busca e abre a barra
+                            # lateral; Esc a fecha para a captura mostrar o texto digitado na URL.
+                            session.press("Escape")
+                            wait_for_screen_stable(session)
+                            if ws_path.read_bytes() != initial_bytes:
+                                raise RuntimeError(
+                                    "O arquivo do workspace mudou antes do Ctrl+S: "
+                                    "o texto digitado disparou um atalho."
+                                )
+                            return {
+                                "url": new_url,
+                                "shortcut_letters": KEYBOARD_SHORTCUT_LETTERS,
+                                "workspace_unchanged_before_save": True,
+                                "http_mode_toggle_diff_bytes": toggle_diff,
+                                "url_tabs": KEYBOARD_URL_TABS,
+                                "url_frame_diff_bytes": url_diff,
+                            }
 
-                    def send_stage():
-                        nonlocal response_baseline
-                        baseline, error = session.capture_xwd()
-                        if not baseline:
-                            raise RuntimeError(f"Falha ao capturar a janela antes do envio: {error or 'xwd sem saída'}.")
-                        response_baseline = baseline
-                        session.press("ctrl+Return")
-                        session.pause(0.15)
-                        return {"sent": True}
+                        stage("url-digitada", url_stage)
 
-                    stage("enviando", send_stage)
+                        def save_stage():
+                            before_save, _ = wait_for_screen_stable(session)
+                            deadline = time.perf_counter() + KEYBOARD_SAVE_TIMEOUT_S
+                            session.press("ctrl+s")
+                            remaining = max(deadline - time.perf_counter(), 0.0)
+                            wait_for_screen_change(
+                                session, before_save, timeout_s=remaining, label="salvamento"
+                            )
+                            last_url = None
+                            while time.perf_counter() < deadline:
+                                try:
+                                    document = json.loads(ws_path.read_text(encoding="utf-8"))
+                                    requests = document["collections"][0]["requests"]
+                                    if requests[0] != initial_first:
+                                        raise RuntimeError(
+                                            "A primeira requisição mudou ao salvar; só a segunda deveria receber a URL nova."
+                                        )
+                                    last_url = requests[1]["url"]
+                                except (OSError, ValueError, KeyError, IndexError, TypeError):
+                                    last_url = None
+                                if last_url == new_url:
+                                    return {
+                                        "saved_url": last_url,
+                                        "workspace_contains_new_url": True,
+                                        "first_request_unchanged": True,
+                                    }
+                                time.sleep(POLL_INTERVAL_S)
+                            raise RuntimeError(
+                                f"O arquivo do workspace não recebeu a URL nova após Ctrl+S "
+                                f"(URL encontrada: {last_url!r})."
+                            )
 
-                    def response_stage():
-                        _, diff = wait_for_response(session, response_baseline, KEYBOARD_RESPONSE_TIMEOUT_S)
-                        return {"response_observed": True, "response_frame_diff_bytes": diff}
+                        stage("salvo", save_stage)
 
-                    stage("resposta", response_stage)
-                entry["result"] = "passed"
-        except RuntimeError as error:
-            entry["result"] = "failed"
-            entry["error"] = redact(str(error))
-        finally:
-            entry["duration_ms"] = round((time.perf_counter() - started) * 1000, 3)
-            results.append(entry)
-        if entry["result"] != "passed":
-            break
+                        response_baseline = None
+
+                        def send_stage():
+                            nonlocal response_baseline
+                            baseline, error = session.capture_xwd()
+                            if not baseline:
+                                raise RuntimeError(f"Falha ao capturar a janela antes do envio: {error or 'xwd sem saída'}.")
+                            response_baseline = baseline
+                            session.press("ctrl+Return")
+                            received = server.wait_for(
+                                KEYBOARD_NEW_PATH_QUERY, KEYBOARD_RESPONSE_TIMEOUT_S
+                            )
+                            return {
+                                "sent": True,
+                                "server_received_path": received["path"],
+                                "server_method": received["method"],
+                            }
+
+                        stage("enviando", send_stage)
+
+                        def response_stage():
+                            _, diff = wait_for_response(session, response_baseline, KEYBOARD_RESPONSE_TIMEOUT_S)
+                            return {"response_observed": True, "response_frame_diff_bytes": diff}
+
+                        stage("resposta", response_stage)
+                    entry["result"] = "passed"
+            except RuntimeError as error:
+                entry["result"] = "failed"
+                entry["error"] = redact(str(error))
+            finally:
+                entry["duration_ms"] = round((time.perf_counter() - started) * 1000, 3)
+                results.append(entry)
+            if entry["result"] != "passed":
+                break
     return all(item["result"] == "passed" for item in results), results
 
 
@@ -811,7 +977,8 @@ def write_keyboard_evidence(evidence_dir, success, results, top_error=None):
         scales.append(full)
     doc = {
         "success": success, "expected_title": EXPECTED_TITLE,
-        "new_url": KEYBOARD_NEW_URL, "shortcut_letters": KEYBOARD_SHORTCUT_LETTERS,
+        "new_url": next((item["new_url"] for item in results if item.get("new_url")), KEYBOARD_NEW_URL),
+        "shortcut_letters": KEYBOARD_SHORTCUT_LETTERS,
         "scales": scales,
     }
     if top_error is not None:

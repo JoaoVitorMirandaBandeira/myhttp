@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 
 from tools import smoke_desktop as sd
 
@@ -50,12 +51,19 @@ def _fake_xwd(byte):
 
 
 class FakeKeyboardSession:
-    def __init__(self, workspace_path, scale, events, mutate_on_type=False, save_workspace=True):
+    def __init__(
+        self, workspace_path, scale, events, mutate_on_type=False, save_workspace=True,
+        mutate_first_on_save=False, send_http=True,
+    ):
         self.workspace_path = workspace_path
         self.scale = scale
         self.events = events
         self.mutate_on_type = mutate_on_type
         self.save_workspace = save_workspace
+        self.mutate_first_on_save = mutate_first_on_save
+        self.send_http = send_http
+        self.typed_url = None
+        self.frame_byte = 0x11
         self.window_id = "0x300001"
         self.title = sd.EXPECTED_TITLE
         self.sent = self.closed = False
@@ -73,27 +81,41 @@ class FakeKeyboardSession:
     def focus_window(self):
         self.events.append((self.scale, "focus"))
 
+    def _advance_screen(self):
+        self.frame_byte = 0x11 + ((self.frame_byte - 0x11 + 1) % 200)
+
     def press(self, keystroke, pause_s=0.0):
         self.events.append((self.scale, "press", keystroke))
-        if keystroke == "ctrl+s" and self.save_workspace:
-            document = json.loads(self.workspace_path.read_text(encoding="utf-8"))
-            document["collections"][0]["requests"][0]["url"] = sd.KEYBOARD_NEW_URL
-            sd.write_private_json(self.workspace_path, document)
+        self._advance_screen()
+        if keystroke == "ctrl+s":
+            if self.save_workspace:
+                document = json.loads(self.workspace_path.read_text(encoding="utf-8"))
+                document["collections"][0]["requests"][1]["url"] = self.typed_url or sd.KEYBOARD_NEW_URL
+                if self.mutate_first_on_save:
+                    document["collections"][0]["requests"][0]["url"] = "http://127.0.0.1:9/alterada"
+                sd.write_private_json(self.workspace_path, document)
         elif keystroke == "ctrl+Return":
             self.sent = True
+            if self.send_http and self.typed_url:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(self.typed_url, timeout=5) as response:
+                    response.read()
 
     def type_text(self, text, delay_ms=sd.KEYBOARD_TYPE_DELAY_MS, pause_s=0.0):
         self.events.append((self.scale, "type", text))
-        if self.mutate_on_type and text == sd.KEYBOARD_NEW_URL:
+        self._advance_screen()
+        if text.startswith("http://127.0.0.1:"):
+            self.typed_url = text
+        if self.mutate_on_type and text.startswith("http://127.0.0.1:"):
             document = json.loads(self.workspace_path.read_text(encoding="utf-8"))
-            document["collections"][0]["requests"][0]["url"] = text
+            document["collections"][0]["requests"][1]["url"] = text
             sd.write_private_json(self.workspace_path, document)
 
     def pause(self, _seconds):
         pass
 
     def capture_xwd(self):
-        return _fake_xwd(0x22 if self.sent else 0x11), ""
+        return _fake_xwd(self.frame_byte), ""
 
     def screenshot(self, destination):
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -103,7 +125,10 @@ class FakeKeyboardSession:
 
 
 class FakeKeyboardDriver(FakeDriver):
-    def __init__(self, mutate_on_type=False, save_workspace=True, missing_xdotool=False):
+    def __init__(
+        self, mutate_on_type=False, save_workspace=True, missing_xdotool=False,
+        mutate_first_on_save=False, send_http=True,
+    ):
         super().__init__()
         self.events = []
         self.sessions = []
@@ -111,6 +136,8 @@ class FakeKeyboardDriver(FakeDriver):
         self.mutate_on_type = mutate_on_type
         self.save_workspace = save_workspace
         self.missing_xdotool = missing_xdotool
+        self.mutate_first_on_save = mutate_first_on_save
+        self.send_http = send_http
 
     def require_keyboard(self):
         self.required += 1
@@ -121,6 +148,7 @@ class FakeKeyboardDriver(FakeDriver):
         session = FakeKeyboardSession(
             Path(workspace_path), scale, self.events,
             mutate_on_type=self.mutate_on_type, save_workspace=self.save_workspace,
+            mutate_first_on_save=self.mutate_first_on_save, send_http=self.send_http,
         )
         self.sessions.append(session)
         return session
@@ -230,7 +258,8 @@ class SuiteTests(unittest.TestCase):
             self.assertTrue(all(s.closed for s in driver.sessions))
             report = json.loads((evidence / "teclado-desktop.json").read_text(encoding="utf-8"))
             self.assertTrue(report["success"])
-            self.assertEqual(report["new_url"], sd.KEYBOARD_NEW_URL)
+            new_url = report["new_url"]
+            self.assertRegex(new_url, r"^http://127\.0\.0\.1:\d+/usuarios\?atalho=sknw$")
             self.assertEqual(report["shortcut_letters"], sd.KEYBOARD_SHORTCUT_LETTERS)
             self.assertEqual([s["scale"] for s in report["scales"]], list(sd.KEYBOARD_SCALES))
             for scale in sd.KEYBOARD_SCALES:
@@ -245,14 +274,21 @@ class SuiteTests(unittest.TestCase):
                 self.assertIn(("type", sd.KEYBOARD_FILTER), events)
                 self.assertIn(("press", "Return"), events)
                 self.assertEqual(events.count(("press", "Tab")), sd.KEYBOARD_URL_TABS)
+                self.assertIn(("press", "space"), events)
                 self.assertIn(("press", "ctrl+a"), events)
-                self.assertIn(("type", sd.KEYBOARD_NEW_URL), events)
+                self.assertIn(("type", new_url), events)
                 self.assertIn(("press", "ctrl+s"), events)
                 self.assertIn(("press", "ctrl+Return"), events)
                 stages = {s["stage"]: s for s in scale_report["stages"]}
+                self.assertEqual(stages["requisicao"]["details"]["request"], "Requisição 2")
                 self.assertTrue(stages["url-digitada"]["details"]["workspace_unchanged_before_save"])
+                self.assertEqual(stages["url-digitada"]["details"]["url"], new_url)
+                self.assertEqual(stages["url-digitada"]["details"]["url_tabs"], sd.KEYBOARD_URL_TABS)
                 self.assertTrue(stages["salvo"]["details"]["workspace_contains_new_url"])
-                self.assertEqual(stages["salvo"]["details"]["saved_url"], sd.KEYBOARD_NEW_URL)
+                self.assertTrue(stages["salvo"]["details"]["first_request_unchanged"])
+                self.assertEqual(stages["salvo"]["details"]["saved_url"], new_url)
+                self.assertEqual(stages["enviando"]["details"]["server_received_path"], sd.KEYBOARD_NEW_PATH_QUERY)
+                self.assertEqual(stages["enviando"]["details"]["server_method"], "GET")
                 self.assertTrue(stages["resposta"]["details"]["response_observed"])
 
     def test_keyboard_fails_if_typing_shortcut_letters_changes_workspace_before_save(self):
@@ -308,13 +344,84 @@ class SuiteTests(unittest.TestCase):
             self.assertEqual([s["result"] for s in report["scales"]], ["skipped", "skipped"])
             self.assertTrue(FakeDriver.instances[0].closed)
 
-    def test_resolve_keyboard_tools_only_requires_xdotool_in_keyboard_mode(self):
+    def test_keyboard_workspace_filter_selects_only_second_request(self):
+        doc = sd.make_keyboard_workspace("http://127.0.0.1:12345")
+        requests = doc["collections"][0]["requests"]
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn(sd.KEYBOARD_FILTER, requests[0]["name"].lower())
+        self.assertNotIn(sd.KEYBOARD_FILTER, requests[0]["url"].lower())
+        self.assertIn(sd.KEYBOARD_FILTER, requests[1]["url"].lower())
+
+    def test_keyboard_fails_when_save_changes_first_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(
+                    ["keyboard", str(self._dummy_binary(root)), str(evidence)],
+                    lambda: FakeKeyboardDriver(mutate_first_on_save=True),
+                )
+            self.assertEqual(code, 1)
+            report = json.loads((evidence / "teclado-desktop.json").read_text(encoding="utf-8"))
+            self.assertFalse(report["success"])
+            stages = {s["stage"]: s for s in report["scales"][0]["stages"]}
+            self.assertEqual(stages["salvo"]["result"], "failed")
+            self.assertIn("primeira requisição", stages["salvo"]["details"]["error"])
+            self.assertEqual(stages["enviando"]["result"], "skipped")
+
+    def test_keyboard_fails_when_local_server_does_not_receive_typed_path_and_query(self):
+        original_timeout = sd.KEYBOARD_RESPONSE_TIMEOUT_S
+        sd.KEYBOARD_RESPONSE_TIMEOUT_S = 0.05
+        self.addCleanup(setattr, sd, "KEYBOARD_RESPONSE_TIMEOUT_S", original_timeout)
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(
+                    ["keyboard", str(self._dummy_binary(root)), str(evidence)],
+                    lambda: FakeKeyboardDriver(send_http=False),
+                )
+            self.assertEqual(code, 1)
+            report = json.loads((evidence / "teclado-desktop.json").read_text(encoding="utf-8"))
+            self.assertFalse(report["success"])
+            stages = {s["stage"]: s for s in report["scales"][0]["stages"]}
+            self.assertEqual(stages["enviando"]["result"], "failed")
+            self.assertIn("servidor HTTP local", stages["enviando"]["details"]["error"])
+            self.assertIn(sd.KEYBOARD_NEW_PATH_QUERY, stages["enviando"]["details"]["error"])
+            self.assertEqual(stages["resposta"]["result"], "skipped")
+
+    def test_resolve_display_tools_does_not_require_xdotool(self):
         def which(command):
             return None if command == "xdotool" else f"/usr/bin/{command}"
 
-        with self.assertRaisesRegex(RuntimeError, "xdotool"):
-            sd.resolve_keyboard_tools(which)
-        self.assertNotIn("xdotool", sd.resolve_display_tools(which))
+        resolved = sd.resolve_display_tools(which)
+        self.assertNotIn("xdotool", resolved)
+        self.assertFalse(hasattr(sd, "resolve_keyboard_tools"))
+
+    def test_wait_for_response_fails_on_deadline_when_screen_keeps_changing(self):
+        class ChangingSession:
+            calls = 0
+
+            def check_alive(self, _phase):
+                pass
+
+            def capture_xwd(self):
+                self.calls += 1
+                return _fake_xwd(0x30 + self.calls % 2), ""
+
+        session = ChangingSession()
+        with self.assertRaisesRegex(RuntimeError, "Tempo limite"):
+            sd.wait_for_response(session, _fake_xwd(0x30), timeout_s=0.05)
+        self.assertGreaterEqual(session.calls, 2)
+
+    def test_wait_for_response_fails_when_screen_is_equal(self):
+        class EqualSession:
+            def check_alive(self, _phase):
+                pass
+
+            def capture_xwd(self):
+                return _fake_xwd(0x30), ""
+
+        with self.assertRaisesRegex(RuntimeError, r"diferença observada: 0"):
+            sd.wait_for_response(EqualSession(), _fake_xwd(0x30), timeout_s=0.05)
 
     def test_benchmark_writes_json_and_markdown_for_default_sizes(self):
         with tempfile.TemporaryDirectory() as directory:
