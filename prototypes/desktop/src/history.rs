@@ -89,6 +89,45 @@ enum Confirm {
     Retention(Retention),
 }
 
+/// Se a primeira leitura do arquivo já terminou. Antes disso, a lista vazia não diz nada.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Pending,
+    Done,
+    Failed,
+}
+
+/// O que fazer com uma troca de retenção pedida pelo usuário.
+#[derive(Debug, PartialEq, Eq)]
+enum RetentionChange {
+    /// A leitura ainda não terminou: a troca espera, sem alterar nada.
+    Wait,
+    Confirm,
+    Apply,
+}
+
+/// Reduzir a retenção apaga entradas, então pede confirmação. Sem a leitura, a retenção
+/// gravada é desconhecida e a confirmação sempre aparece.
+fn retention_change(
+    reading: Reading,
+    current: Retention,
+    has_entries: bool,
+    next: Retention,
+) -> RetentionChange {
+    match reading {
+        Reading::Pending => RetentionChange::Wait,
+        Reading::Failed => RetentionChange::Confirm,
+        Reading::Done => {
+            let shrinks = next.max_entries < current.max_entries || next.max_age < current.max_age;
+            if shrinks && has_entries {
+                RetentionChange::Confirm
+            } else {
+                RetentionChange::Apply
+            }
+        }
+    }
+}
+
 /// O que a aba aberta do histórico precisa avisar.
 struct Opened {
     warnings: Vec<String>,
@@ -104,6 +143,7 @@ pub struct HistoryPanel {
     confirm: Option<Confirm>,
     write_error: Option<String>,
     read_error: Option<String>,
+    reading: Reading,
     /// Substituir a tarefa descarta a leitura anterior, que já não vale.
     loading: Option<Task<()>>,
     /// Pelo ID do rascunho da aba.
@@ -120,6 +160,7 @@ impl HistoryPanel {
             confirm: None,
             write_error: None,
             read_error: None,
+            reading: Reading::Pending,
             loading: None,
             opened: HashMap::new(),
         }
@@ -290,11 +331,13 @@ impl Workbench {
                     Ok(listing) => {
                         this.history.listing = listing;
                         this.history.read_error = None;
+                        this.history.reading = Reading::Done;
                     }
                     Err(error) => {
                         this.history.listing = Listing::default();
                         this.history.read_error =
                             Some(format!("O histórico não foi lido. {error}"));
+                        this.history.reading = Reading::Failed;
                     }
                 }
                 cx.notify();
@@ -302,7 +345,8 @@ impl Workbench {
         }));
     }
 
-    /// Na abertura da janela. Não cria o arquivo de quem ainda não enviou nada.
+    /// Na abertura da janela. Não cria o arquivo de quem ainda não enviou nada, mas lê mesmo
+    /// assim: sem leitura, os controles de retenção ficariam em "Carregando…" para sempre.
     pub fn open_history(&mut self, cx: &mut Context<Self>) {
         if self
             .history
@@ -315,6 +359,8 @@ impl Workbench {
                 |history| prune_history(history, SystemTime::now()),
                 cx,
             );
+        } else {
+            self.reload_history(cx);
         }
     }
 
@@ -326,13 +372,20 @@ impl Workbench {
 
     /// Reduzir a retenção apaga entradas, e por isso pede confirmação.
     fn choose_retention(&mut self, next: Retention, cx: &mut Context<Self>) {
-        let current = self.history.listing.retention;
-        let shrinks = next.max_entries < current.max_entries || next.max_age < current.max_age;
-        if shrinks && !self.history.listing.all.is_empty() {
-            self.history.confirm = Some(Confirm::Retention(next));
-            cx.notify();
-        } else {
-            self.apply_history(Confirm::Retention(next), cx);
+        let listing = &self.history.listing;
+        let change = retention_change(
+            self.history.reading,
+            listing.retention,
+            !listing.all.is_empty(),
+            next,
+        );
+        match change {
+            RetentionChange::Wait => {}
+            RetentionChange::Confirm => {
+                self.history.confirm = Some(Confirm::Retention(next));
+                cx.notify();
+            }
+            RetentionChange::Apply => self.apply_history(Confirm::Retention(next), cx),
         }
     }
 
@@ -522,14 +575,17 @@ impl Workbench {
     }
 
     fn history_retention(&self, cx: &Context<Self>) -> Div {
+        // Antes da primeira leitura, a retenção mostrada é só o padrão, não a do arquivo.
+        let pending = self.history.reading == Reading::Pending;
         let current = self.history.listing.retention;
         let entries = chip_row("Guardar até").children(MAX_ENTRIES.into_iter().enumerate().map(
             |(i, max_entries)| {
                 chip(
                     ("history-max-entries", i),
                     format!("{max_entries} envios"),
-                    current.max_entries == max_entries,
+                    !pending && current.max_entries == max_entries,
                 )
+                .disabled(pending)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let next = Retention {
                         max_entries,
@@ -544,8 +600,9 @@ impl Workbench {
             chip(
                 ("history-max-age", i),
                 format!("{days} dias"),
-                current.max_age == max_age,
+                !pending && current.max_age == max_age,
             )
+            .disabled(pending)
             .on_click(cx.listener(move |this, _, _, cx| {
                 let next = Retention {
                     max_age,
@@ -590,16 +647,19 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap_1()
+            .children(pending.then(|| note("Carregando…", TEXT_MUTED)))
             .child(entries)
             .child(ages)
-            .child(div().flex().px(px(6.)).child(
-                chip("history-clear", "Apagar tudo", false).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.history.confirm = Some(Confirm::Clear);
-                        cx.notify();
-                    },
-                )),
-            ))
+            .child(
+                div().flex().px(px(6.)).child(
+                    chip("history-clear", "Apagar tudo", false)
+                        .disabled(pending)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.history.confirm = Some(Confirm::Clear);
+                            cx.notify();
+                        })),
+                ),
+            )
             .children(confirmation)
     }
 
@@ -698,7 +758,53 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorFilter, Selection, StatusChoice};
+    use super::{
+        ErrorFilter, Reading, Retention, RetentionChange, Selection, StatusChoice, retention_change,
+    };
+
+    #[test]
+    fn retention_waits_for_the_first_read_and_confirms_when_it_failed() {
+        let kept = Retention::default();
+        let fewer = Retention {
+            max_entries: 100,
+            ..kept
+        };
+        let more = Retention {
+            max_entries: 2000,
+            ..kept
+        };
+        // Antes da leitura, nada se aplica, nem reduzir com entradas.
+        assert_eq!(
+            retention_change(Reading::Pending, kept, true, fewer),
+            RetentionChange::Wait
+        );
+        assert_eq!(
+            retention_change(Reading::Pending, kept, false, more),
+            RetentionChange::Wait
+        );
+        // Leitura falhada: a retenção gravada é desconhecida, então sempre confirma.
+        assert_eq!(
+            retention_change(Reading::Failed, kept, false, more),
+            RetentionChange::Confirm
+        );
+        assert_eq!(
+            retention_change(Reading::Failed, kept, false, fewer),
+            RetentionChange::Confirm
+        );
+        // Leitura feita: só reduzir com entradas confirma.
+        assert_eq!(
+            retention_change(Reading::Done, kept, false, fewer),
+            RetentionChange::Apply
+        );
+        assert_eq!(
+            retention_change(Reading::Done, kept, true, fewer),
+            RetentionChange::Confirm
+        );
+        assert_eq!(
+            retention_change(Reading::Done, kept, true, more),
+            RetentionChange::Apply
+        );
+    }
 
     #[test]
     fn a_status_filter_is_a_range_or_any_failure_and_never_both() {
