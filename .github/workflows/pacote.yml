@@ -1,0 +1,84 @@
+name: Pacote Linux
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pacote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Instalar dependências do sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libx11-dev libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+      - name: Usar Rust estável
+        run: rustup toolchain install stable --profile minimal
+      - name: Testes do empacotador
+        run: /usr/bin/python3 -m unittest discover -s tests -p test_package_deb.py -v
+      - name: Gerar o pacote
+        run: /usr/bin/python3 tools/package_deb.py
+      - name: Conferir que o mesmo binário gera os mesmos bytes
+        run: |
+          /usr/bin/python3 tools/package_deb.py \
+            --binary target/desktop-prototype/release/myhttp-desktop-prototype \
+            --output-dir target/package-repeat
+          diff -r target/package target/package-repeat
+      - name: Instalar, verificar e remover em um Ubuntu 24.04 limpo
+        run: |
+          cat > "$RUNNER_TEMP/validar.sh" <<'EOF'
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          # A imagem do contêiner descarta /usr/share/doc, o que uma instalação comum não faz.
+          rm -f /etc/dpkg/dpkg.cfg.d/excludes
+          cd /pacote
+          sha256sum -c SHA256SUMS
+          apt-get update
+          apt-get install -y --no-install-recommends ./*.deb
+
+          instalados="/usr/bin/myhttp-desktop
+          /usr/share/applications/myhttp-desktop.desktop
+          /usr/share/pixmaps/myhttp-desktop.png
+          /usr/share/doc/myhttp-desktop/copyright
+          /usr/share/doc/myhttp-desktop/dependencias.md
+          /usr/share/doc/myhttp-desktop/instalacao-linux.md"
+          for arquivo in $instalados; do test -f "$arquivo"; done
+          test -x /usr/bin/myhttp-desktop
+
+          # Antes de instalar ferramentas extras, para não esconder dependência ausente.
+          ldd /usr/bin/myhttp-desktop | tee /tmp/ldd.txt
+          if grep -q "not found" /tmp/ldd.txt; then exit 1; fi
+          ldconfig -p > /tmp/bibliotecas.txt
+          for biblioteca in libwayland-client.so.0 libvulkan.so.1 libEGL.so.1; do
+            grep -qF "$biblioteca" /tmp/bibliotecas.txt
+          done
+
+          apt-get install -y --no-install-recommends desktop-file-utils
+          desktop-file-validate /usr/share/applications/myhttp-desktop.desktop
+
+          mkdir -p /root/.local/share/myhttp
+          echo '{"sentinela": true}' > /root/.local/share/myhttp/workspace.json
+          cp /root/.local/share/myhttp/workspace.json /tmp/sentinela.json
+          apt-get remove -y myhttp-desktop
+          for arquivo in $instalados; do test ! -e "$arquivo"; done
+          cmp /tmp/sentinela.json /root/.local/share/myhttp/workspace.json
+          EOF
+          docker run --rm \
+            -v "$PWD/target/package:/pacote:ro" \
+            -v "$RUNNER_TEMP/validar.sh:/validar.sh:ro" \
+            ubuntu:24.04 bash /validar.sh
+      - name: Guardar o artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: myhttp-desktop-deb
+          path: target/package
+          if-no-files-found: error

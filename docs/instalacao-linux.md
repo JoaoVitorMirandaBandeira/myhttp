@@ -1,0 +1,96 @@
+# Instalação no Ubuntu
+
+O pacote `myhttp-desktop` instala a janela Rust do myhttp, que ainda é um protótipo. O ambiente suportado é o Ubuntu 24.04 em x86-64 (amd64), com o pacote gerado também no 24.04.
+
+## Obter o pacote
+
+No GitHub, abra **Actions**, escolha **Pacote Linux**, acione **Run workflow** e baixe o artefato `myhttp-desktop-deb` da execução. Ele contém:
+
+- `myhttp-desktop_<versão>_amd64.deb`
+- `myhttp-desktop_<versão>_amd64.dependencias.md`, o inventário de dependências
+- `SHA256SUMS`
+
+Descompacte em uma pasta nova e confira a integridade antes de instalar.
+
+```sh
+sha256sum -c SHA256SUMS
+```
+
+O checksum detecta arquivo corrompido ou trocado em relação à lista. O pacote não é assinado, então baixe os dois somente deste repositório.
+
+## Instalar
+
+Na pasta do pacote:
+
+```sh
+sudo apt install ./myhttp-desktop_*_amd64.deb
+```
+
+Procure **myhttp** no menu de aplicativos ou execute `myhttp-desktop`. O pacote instala:
+
+| Caminho | Conteúdo |
+| --- | --- |
+| `/usr/bin/myhttp-desktop` | executável |
+| `/usr/share/applications/myhttp-desktop.desktop` | entrada de menu |
+| `/usr/share/pixmaps/myhttp-desktop.png` | ícone |
+| `/usr/share/doc/myhttp-desktop/` | este guia, inventário e aviso de licença |
+
+A janela precisa de um driver Vulkan e, para abrir e salvar arquivos, do portal do ambiente de trabalho. O apt instala os pacotes recomendados por padrão; não use `--no-install-recommends` em um computador de uso normal.
+
+## Atualizar
+
+Baixe o artefato da versão nova em outra pasta, confira o checksum, feche o myhttp e repita o comando de instalação. O apt substitui a versão anterior.
+
+Para reinstalar um pacote com a mesma versão, acrescente `--reinstall`. Para voltar a uma versão anterior, acrescente `--allow-downgrades`. A versão instalada aparece em `dpkg -s myhttp-desktop`.
+
+## Remover
+
+```sh
+sudo apt remove myhttp-desktop
+```
+
+O pacote não tem scripts de instalação nem de remoção e não apaga nada da sua pasta pessoal, mesmo com `apt purge`.
+
+## Onde ficam os dados
+
+A janela Rust atual **não grava workspace**. Coleções, ambientes, rascunhos e histórico são dados de demonstração em memória e se perdem ao fechar. Ela só grava arquivos quando você usa **Salvar corpo**, no caminho que escolher.
+
+O protótipo em Python e as ferramentas `myhttp-engine` usam arquivos que o pacote não cria, não altera e não remove:
+
+- `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/workspace.json`, o workspace do protótipo em Python;
+- os arquivos ao lado dele, como `workspace.json.lock` e `workspace.json.v1.bak`;
+- qualquer outro caminho passado ao `myhttp-engine` com `--workspace`;
+- credenciais migradas para o cofre do sistema, descritas em `docs/cofre-credenciais.md`.
+
+Faça cópia desses arquivos antes de apagá-los manualmente. O workspace e os backups podem conter credenciais.
+
+## Convívio com a instalação pelo código-fonte
+
+`tools/install_desktop.py` instala na sua conta um comando `myhttp` e outra entrada de menu chamada **myhttp**. Os nomes não conflitam com o pacote, mas o menu mostra as duas. Para manter só o pacote:
+
+```sh
+rm ~/.local/bin/myhttp
+rm "${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.myhttp.Prototype.desktop"
+rm "${XDG_DATA_HOME:-$HOME/.local/share}/icons/io.github.myhttp.Prototype.png"
+```
+
+## Gerar o pacote localmente
+
+Requer Cargo, as bibliotecas de desenvolvimento listadas no workflow, Python 3.11 ou posterior e `dpkg-deb`.
+
+```sh
+python3 tools/package_deb.py
+```
+
+A saída fica em `target/package/`. Um pacote gerado em um Ubuntu mais novo pode exigir uma glibc que o 24.04 não tem; nesse caso o apt recusa a instalação. Use o artefato do workflow para distribuir.
+
+Com o mesmo binário, o mesmo repositório, as mesmas ferramentas e o mesmo `SOURCE_DATE_EPOCH` (por padrão, a data do último commit), o pacote sai com os mesmos bytes. Isso não garante que duas compilações do Cargo gerem o mesmo binário. Para reempacotar sem compilar, use `--binary caminho/do/executável`.
+
+## Distribuição
+
+- **Versão:** vem de `prototypes/desktop/Cargo.toml`. Para lançar uma nova, altere o campo `version`, atualize o `Cargo.lock` do protótipo e acione o workflow. O workflow não publica lançamentos.
+- **Inventário:** gerado a cada pacote a partir do `cargo metadata`, com versão e licença declarada de cada crate. Não inclui os textos das licenças, que a redistribuição pode exigir.
+- **Licença do projeto:** pendente de decisão do dono do projeto.
+- **Responsável por lançamentos:** pendente de decisão do dono do projeto. Até lá, o campo `Maintainer` do pacote tem um endereço inválido de propósito.
+
+Abrir a janela, importar, enviar, atualizar e recuperar um workspace em uma máquina limpa ainda não foram validados. O workflow confere apenas instalação, arquivos, entrada de menu, bibliotecas e remoção.
