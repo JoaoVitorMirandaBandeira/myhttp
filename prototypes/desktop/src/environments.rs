@@ -32,6 +32,10 @@ struct Variable {
     value: Entity<InputState>,
     enabled: bool,
     secret: bool,
+    /// Gravação no cofre em andamento; o botão fica desligado até terminar.
+    saving: bool,
+    /// Por que a última gravação desta variável no cofre não trocou o valor.
+    vault_error: Option<String>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -61,6 +65,31 @@ fn watch(state: &Entity<InputState>, cx: &mut Context<Workbench>) -> Subscriptio
     })
 }
 
+/// Como `watch`, e ainda esquece o aviso da última gravação quando o valor muda à mão: o aviso
+/// deixa de valer para o texto que está na tela.
+fn watch_value(value: &Entity<InputState>, cx: &mut Context<Workbench>) -> Subscription {
+    let entity = value.clone();
+    cx.subscribe(value, move |this, _, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            for variable in this
+                .environments
+                .iter_mut()
+                .flat_map(|env| env.variables.iter_mut())
+            {
+                if variable.value == entity {
+                    variable.vault_error = None;
+                }
+            }
+        }
+        if matches!(
+            event,
+            InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+        ) {
+            cx.notify();
+        }
+    })
+}
+
 impl Variable {
     fn new(
         key: &str,
@@ -71,12 +100,14 @@ impl Variable {
     ) -> Self {
         let key = input(key, "nome", false, window, cx);
         let value = input(value, "valor", secret, window, cx);
-        let subscriptions = [&key, &value].map(|state| watch(state, cx));
+        let subscriptions = [watch(&key, cx), watch_value(&value, cx)];
         Self {
             key,
             value,
             enabled: true,
             secret,
+            saving: false,
+            vault_error: None,
             _subscriptions: subscriptions,
         }
     }
@@ -439,9 +470,15 @@ impl Workbench {
                         .on_click(cx.listener(move |this, _, _, cx| this.save_environment(id, cx)))))
                 .child(div().max_w(px(720.)).line_height(px(20.)).text_color(rgb(TEXT_MUTED))
                     .child("Use {{variável}} em qualquer campo da requisição. Variáveis desativadas são ignoradas; valores secretos aparecem mascarados e não vão para o histórico."))
+                .children(env.variables.iter().filter_map(|v| {
+                    let error = v.vault_error.as_ref()?;
+                    let name = v.key.read(cx).value();
+                    let name = if name.is_empty() { "(sem nome)" } else { name.as_ref() };
+                    Some(div().max_w(px(720.)).text_color(rgb(DANGER)).child(format!("{name}: {error}")))
+                }))
                 .child(table().child(table_header().child(fixed_cell(40., false))
                     .child(header_cell("Variável", 1.)).child(header_cell("Valor", 1.4))
-                    .child(fixed_cell(90., true).child("Secreto")).child(fixed_cell(40., true)))
+                    .child(fixed_cell(150., true).child("Secreto")).child(fixed_cell(40., true)))
                     .children(env.variables.iter().enumerate().map(|(i, v)| {
                         table_row(("variable", v.key.entity_id()), v.enabled)
                             .child(fixed_cell(40., false).child(Checkbox::new("enabled").accessibility_label("Ativar variável")
@@ -451,13 +488,15 @@ impl Workbench {
                                 }))))
                             .child(input_cell(&v.key, 1., true, window, cx))
                             .child(input_cell(&v.value, 1.4, true, window, cx))
-                            .child(fixed_cell(90., true).child(Checkbox::new("secret").accessibility_label("Valor secreto")
+                            .child(fixed_cell(150., true).child(div().flex().flex_col().items_center().gap_1()
+                                .child(Checkbox::new("secret").accessibility_label("Valor secreto")
                                 .checked(v.secret).on_change(cx.listener(move |this, checked, window, cx| {
                                     let variable = &mut this.environments[id].variables[i];
                                     variable.secret = *checked;
                                     variable.value.update(cx, |s, cx| s.set_masked(*checked, window, cx));
                                     cx.notify();
-                                }))))
+                                })))
+                                .when(v.secret, |column| column.child(vault_control(id, v, cx)))))
                             .child(fixed_cell(40., true).child(action("remove").size(px(28.)).child("×")
                                 .accessibility_label("Remover variável").on_click(cx.listener(move |this, _, _, cx| {
                                     this.environments[id].variables.remove(i);
@@ -469,6 +508,110 @@ impl Workbench {
                         this.environments[id].variables.push(Variable::new("", "", false, window, cx));
                         cx.notify();
                     }))))
+    }
+
+    /// Manda o valor de uma variável secreta ao cofre fora da thread da tela. Só depois disso
+    /// o campo vira referência.
+    fn env_save_to_vault(
+        &mut self,
+        id: usize,
+        value: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sent = value.read(cx).value().to_string();
+        let Some(env) = self.environments.get_mut(id) else {
+            return;
+        };
+        let Some(variable) = env.variables.iter_mut().find(|v| v.value == value) else {
+            return;
+        };
+        if variable.saving || !store::can_save(&sent) {
+            return;
+        }
+        variable.saving = true;
+        variable.vault_error = None;
+        let label = format!("myhttp · variável {}", variable.key.read(cx).value());
+        let to_store = sent.clone();
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let keyring = store::shared_keyring().map_err(|error| error.to_string())?;
+                    store::save_literal(&*keyring, &to_store, &label)
+                })
+                .await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.env_vault_done(id, value, sent, saved, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Troca o valor pela referência, se a variável ainda tem o valor enviado; senão mantém o que está.
+    fn env_vault_done(
+        &mut self,
+        id: usize,
+        value: Entity<InputState>,
+        sent: String,
+        saved: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = value.read(cx).value().to_string();
+        let Some(env) = self.environments.get_mut(id) else {
+            return;
+        };
+        // Sem a variável não há onde mostrar o aviso; o valor fica no cofre sem uso.
+        let Some(variable) = env.variables.iter_mut().find(|v| v.value == value) else {
+            return;
+        };
+        variable.saving = false;
+        match store::replace_saved(&current, &sent, saved) {
+            Ok(reference) => {
+                variable.vault_error = None;
+                value.update(cx, |input, cx| input.set_value(reference, window, cx));
+            }
+            Err(message) => variable.vault_error = Some(message),
+        }
+        cx.notify();
+    }
+}
+
+/// Botão que guarda o valor da variável no cofre, ou o aviso de que ele já é do cofre.
+fn vault_control(id: usize, variable: &Variable, cx: &Context<Workbench>) -> Div {
+    let value = variable.value.read(cx).value();
+    let column = div()
+        .flex()
+        .flex_col()
+        .text_size(px(12.))
+        .text_color(rgb(TEXT_MUTED));
+    if store::from_vault(&value) {
+        column.child("do cofre")
+    } else if store::can_save(&value) {
+        let saving = variable.saving;
+        let entity = variable.value.clone();
+        column.child(
+            action(("save-variable", variable.value.entity_id()))
+                .px_1()
+                .py(px(3.))
+                .border_1()
+                .border_color(rgb(BORDER_STRONG))
+                .text_color(rgb(if saving { TEXT_MUTED } else { TEXT }))
+                .child(if saving {
+                    "Guardando…"
+                } else {
+                    "Guardar no cofre"
+                })
+                .when(!saving, |button| {
+                    button.on_click(cx.listener(move |this, _, window, cx| {
+                        this.env_save_to_vault(id, entity.clone(), window, cx)
+                    }))
+                }),
+        )
+    } else {
+        column
     }
 }
 

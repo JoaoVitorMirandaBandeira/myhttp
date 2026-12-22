@@ -13,7 +13,10 @@ use myhttp_core::AuthType;
 
 use crate::{
     Choice, ChoiceState, TabKey, Workbench, action, choice, field,
-    store::{AUTH_KINDS, AuthFields, auth_label, uses_name},
+    store::{
+        AUTH_KINDS, AuthFields, auth_label, can_save, from_vault, replace_saved, save_literal,
+        shared_keyring, uses_name,
+    },
     theme::*,
 };
 
@@ -25,6 +28,10 @@ pub struct AuthInputs {
     value: Entity<InputState>,
     /// Token, senha e chave visíveis.
     shown: bool,
+    /// Gravação no cofre em andamento; o botão fica desligado até terminar.
+    saving: bool,
+    /// Por que a última gravação no cofre não trocou o campo.
+    vault_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -85,7 +92,19 @@ impl AuthInputs {
             name,
             value,
             shown: false,
+            saving: false,
+            vault_error: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// O campo secreto do tipo atual: o token no Bearer, e a senha ou a chave nos tipos com
+    /// nome. Herdar e Sem autenticação não têm um.
+    fn secret(&self) -> Option<&Entity<InputState>> {
+        match self.kind {
+            AuthType::Bearer => Some(&self.token),
+            kind if uses_name(kind) => Some(&self.value),
+            _ => None,
         }
     }
 
@@ -152,6 +171,9 @@ impl Workbench {
     }
 
     fn auth_changed(&mut self, target: TabKey, cx: &mut Context<Self>) {
+        if let Some(inputs) = self.auth_inputs_mut(target) {
+            inputs.vault_error = None;
+        }
         if let TabKey::Request(id) = target {
             self.touch(id, cx);
         } else {
@@ -173,7 +195,7 @@ impl Workbench {
             AuthType::ApiQuery => "Nome do parâmetro",
             _ => "Nome do cabeçalho",
         };
-        div()
+        let fields = div()
             .flex()
             .gap_4()
             .max_w(px(760.))
@@ -221,6 +243,124 @@ impl Workbench {
                             cx.notify();
                         })),
                 )
-            })
+            });
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_w(px(760.))
+            .child(fields);
+        if let Some(line) = self.vault_line(target, inputs, cx) {
+            column = column.child(line);
+        }
+        column
+    }
+
+    /// Linha abaixo dos campos com o botão que guarda o campo secreto no cofre, o aviso de que
+    /// ele já é do cofre ou o erro da última gravação. Ausente quando não há nada a mostrar.
+    fn vault_line(&self, target: TabKey, inputs: &AuthInputs, cx: &Context<Self>) -> Option<Div> {
+        let value = inputs.secret()?.read(cx).value();
+        let show = from_vault(&value) || can_save(&value) || inputs.vault_error.is_some();
+        if !show {
+            return None;
+        }
+        let saving = inputs.saving;
+        let mut line = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(rgb(TEXT_MUTED));
+        if from_vault(&value) {
+            line = line.child("do cofre");
+        } else if can_save(&value) {
+            line = line.child(
+                action("save-auth-secret")
+                    .self_start()
+                    .h(px(30.))
+                    .px_2()
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    .text_color(rgb(if saving { TEXT_MUTED } else { TEXT }))
+                    .child(if saving {
+                        "Guardando…"
+                    } else {
+                        "Guardar no cofre"
+                    })
+                    .when(!saving, |button| {
+                        button.on_click(cx.listener(move |this, _, window, cx| {
+                            this.auth_save_to_vault(target, window, cx)
+                        }))
+                    }),
+            );
+        }
+        if let Some(error) = &inputs.vault_error {
+            line = line.child(div().text_color(rgb(DANGER)).child(error.clone()));
+        }
+        Some(line)
+    }
+
+    /// Manda o campo secreto ao cofre fora da thread da tela. Só depois disso ele vira referência.
+    fn auth_save_to_vault(&mut self, target: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inputs) = self.auth_inputs_mut(target) else {
+            return;
+        };
+        if inputs.saving {
+            return;
+        }
+        let Some(field) = inputs.secret().cloned() else {
+            return;
+        };
+        let sent = field.read(cx).value().to_string();
+        if !can_save(&sent) {
+            return;
+        }
+        inputs.saving = true;
+        inputs.vault_error = None;
+        cx.notify();
+        let to_store = sent.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let keyring = shared_keyring().map_err(|error| error.to_string())?;
+                    save_literal(&*keyring, &to_store, AUTH_LABEL)
+                })
+                .await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.auth_vault_done(target, field, sent, saved, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Troca o campo pela referência, se ele ainda tem o valor enviado; senão mantém o que está.
+    fn auth_vault_done(
+        &mut self,
+        target: TabKey,
+        field: Entity<InputState>,
+        sent: String,
+        saved: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inputs) = self.auth_inputs_mut(target) else {
+            return;
+        };
+        inputs.saving = false;
+        let current = field.read(cx).value().to_string();
+        match replace_saved(&current, &sent, saved) {
+            Ok(reference) => {
+                inputs.vault_error = None;
+                field.update(cx, |input, cx| input.set_value(reference, window, cx));
+                self.auth_changed(target, cx);
+            }
+            Err(message) => inputs.vault_error = Some(message),
+        }
+        cx.notify();
     }
 }
+
+/// Rótulo do item no cofre do sistema. Não traz o valor.
+const AUTH_LABEL: &str = "myhttp · autenticação";

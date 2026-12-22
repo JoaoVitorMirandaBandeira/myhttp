@@ -29,7 +29,10 @@ pub use scopes::{
     scope_target, uses_name,
 };
 pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef};
-pub use vault::{FROM_VAULT, Prepared, from_vault, shared_vault, simulated_vault, system_vault};
+pub use vault::{
+    FROM_VAULT, Prepared, can_save, from_vault, replace_saved, save_literal, shared_keyring,
+    shared_vault, simulated_vault, system_vault,
+};
 
 /// Chaves deste programa nos campos `extra` do formato v2.
 const DESCRIPTIONS: &str = "desktop_descriptions";
