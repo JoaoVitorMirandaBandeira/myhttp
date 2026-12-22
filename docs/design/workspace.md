@@ -2,7 +2,7 @@
 
 Este documento descreve a nova área de trabalho do myhttp. Ele serve de base para implementá-la no protótipo GPUI em `prototypes/desktop`. O layout segue as convenções de clientes HTTP como o Postman, com barra lateral de coleções, abas de requisições, barra de URL, editor e resposta. A identidade visual é a do myhttp: tema escuro com o lilás e o menta do ícone.
 
-A referência visual e de comportamento é o protótipo clicável [`prototipo-workspace.dc.html`](prototipo-workspace.dc.html), cuja versão aprovada também está no canvas [myhttp — layout estilo Postman](https://claude.ai/artifact/J9WQ5jbRh85DtPNz3u5Khm). Em caso de dúvida, o comportamento do protótipo prevalece sobre a descrição em texto, exceto onde esta especificação diz que algo é só simulação. O arquivo HTML roda apenas no canvas, porque depende do runtime dele. No repositório, leia-o como código de referência: o markup descreve a estrutura e os estilos, e a lógica fica na classe `Component`, no fim do arquivo.
+A referência visual e de comportamento é o protótipo clicável [`prototipo-workspace.dc.html`](prototipo-workspace.dc.html), cuja versão aprovada também está no canvas [myhttp — layout estilo Postman](https://claude.ai/artifact/J9WQ5jbRh85DtPNz3u5Khm). Em caso de dúvida, o comportamento do protótipo prevalece sobre a descrição em texto. O arquivo HTML roda apenas no canvas, porque depende do runtime dele. No repositório, leia-o como código de referência: o markup descreve a estrutura e os estilos, e a lógica fica na classe `Component`, no fim do arquivo.
 
 Itens relacionados no backlog: P0-04, P0-05, P0-06, P0-07, P0-10, P1-05, P1-08 e P1-09.
 
@@ -137,7 +137,7 @@ O cabeçalho tem 44 px, com o título da seção em 600 e um botão **+** de 28 
 
 **Histórico**
 
-- Sem **+**. Lista os envios reais, do mais recente ao mais antigo; a simulação não é registrada.
+- Sem **+**. Lista os envios, do mais recente ao mais antigo.
 - No topo: filtros por coleção, método e status (2xx a 5xx e falha), a retenção (quantidade e idade) e **Apagar tudo**. Apagar tudo e reduzir a retenção pedem confirmação.
 - Cada item mostra método, nome e status (ou a categoria da falha), a URL limpa e, por fim, momento, duração e ambiente. O **×** ao lado apaga só aquele item.
 - Clicar abre uma cópia em aba nova, para revisão, sem enviar nem alterar a original. A aba avisa o que ficou de fora e se o ambiente ativo é outro.
@@ -323,7 +323,7 @@ A resolução de variáveis deve usar o núcleo (`myhttp-core`), e não uma cóp
 
 ## Simulação do protótipo
 
-O protótipo HTML responde com uma API fictícia para demonstrar os estados. No GPUI, mantenha esse comportamento em `demo.rs` enquanto o motor (P0-02) não estiver ligado:
+O protótipo HTML responde com uma API fictícia para demonstrar os estados. A tabela a seguir vale só para o protótipo HTML; a janela Rust não simula e envia pela rede:
 
 | Requisição | Resultado |
 | --- | --- |
@@ -340,7 +340,7 @@ Dados iniciais:
 
 - **Ambientes:**
   - **Local**, com `baseUrl = http://localhost:8080` e `token = demo-token` (secreto), ativo.
-  - **Produção**, só com `baseUrl = https://api.exemplo.com`, sem `token`; o envio de "Consultar conta" falha por variável não definida, e o 401 da simulação aparece quando há um `token` resolvido diferente de `demo-token`.
+  - **Produção**, só com `baseUrl = https://api.exemplo.com`, sem `token`; o envio de "Consultar conta" falha por variável não definida, e o 401 do protótipo aparece quando há um `token` resolvido diferente de `demo-token`.
 - **Requisições** (coleção "Demo API"):
   - Pasta **Contas:** "Consultar conta" (GET `{{baseUrl}}/contas/42?expand=limites`, Bearer `{{token}}`) e "Criar conta" (POST, raw JSON).
   - Pasta **Usuários:** "Listar usuários", "Atualizar usuário" (PUT) e "Remover usuário" (DELETE).

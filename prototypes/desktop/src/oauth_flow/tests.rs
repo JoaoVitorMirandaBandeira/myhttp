@@ -191,7 +191,7 @@ impl Harness {
     fn save(&mut self, profile: Profile, secret: SecretChange) -> Result<Profile, String> {
         let previous = self.saved(&profile.id);
         let id = profile.id.clone();
-        let next = commit(previous.as_ref(), profile, secret, Some(&self.vault))?;
+        let next = commit(previous.as_ref(), profile, secret, &self.vault)?;
         self.store.save_oauth_profile(&next)?;
         Ok(self.saved(&id).unwrap())
     }
@@ -540,8 +540,6 @@ fn trocar_de_provedor_apaga_os_tokens_antes_de_salvar() {
         token_url: "https://outro.exemplo/token".into(),
         ..profile.clone()
     };
-    // Sem cofre (simulação), a troca é recusada.
-    assert!(commit(Some(&profile), moved.clone(), SecretChange::Keep, None).is_err());
     let moved = harness.save(moved, SecretChange::Keep).unwrap();
     assert_eq!(moved.metadata, TokenMetadata::default());
     assert!(harness.authorization(&moved).is_err());
@@ -549,6 +547,34 @@ fn trocar_de_provedor_apaga_os_tokens_antes_de_salvar() {
     let public = harness.save(moved.clone(), SecretChange::Remove);
     assert!(public.is_err(), "Client Credentials exige o segredo");
     assert!(harness.vault.resolve(&moved.client_secret.unwrap()).is_ok());
+}
+
+#[test]
+fn trocar_de_provedor_com_cofre_bloqueado_e_recusado() {
+    let provider = Provider::start(|_| tokens("acesso-1", Some("renovacao-1")));
+    let mut harness = Harness::new();
+    let mut profile = harness
+        .save(
+            provider.profile(FlowKind::AuthorizationCode),
+            SecretChange::Keep,
+        )
+        .unwrap();
+    assert_eq!(
+        harness.authorize(&mut profile, "state={state}&code=codigo-1"),
+        None
+    );
+    let before = harness.file();
+    harness.locked.store(true, Ordering::SeqCst);
+    let moved = Profile {
+        token_url: "https://outro.exemplo/token".into(),
+        ..profile.clone()
+    };
+    let error = harness.save(moved, SecretChange::Keep).unwrap_err();
+    assert!(error.contains("Os tokens não foram apagados"), "{error}");
+    assert_eq!(harness.file(), before);
+    assert_eq!(harness.saved(&profile.id), Some(profile.clone()));
+    harness.locked.store(false, Ordering::SeqCst);
+    assert_eq!(harness.authorization(&profile).unwrap(), "Bearer acesso-1");
 }
 
 #[test]
@@ -578,10 +604,7 @@ fn trocar_de_provedor_apaga_token_orfao_do_cofre() {
         token_url: "https://outro.exemplo/token".into(),
         ..orphan.clone()
     };
-    // Sem cofre (simulação), a troca passa e o órfão continua no cofre de quem a usa.
-    assert!(commit(Some(&orphan), moved.clone(), SecretChange::Keep, None).is_ok());
     assert!(items.iter().all(|item| harness.vault.resolve(item).is_ok()));
-
     harness.save(moved, SecretChange::Keep).unwrap();
     assert!(
         items

@@ -62,8 +62,7 @@ impl Store {
     /// Cópia síncrona para os testes que não exercitam o cofre real.
     #[cfg(test)]
     pub fn copy_curl(&self, edit: &Edit, screen: &Screen) -> Result<Copied, String> {
-        self.curl_outgoing(edit, screen)?
-            .copy(super::simulated_vault)
+        self.curl_outgoing(edit, screen)?.copy(super::test_vault)
     }
 }
 

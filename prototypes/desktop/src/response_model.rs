@@ -241,7 +241,7 @@ impl Prepared {
         } else {
             hex_preview(&[], 0)
         };
-        let transport = exchange.transport.as_ref();
+        let transport = &exchange.transport;
         let original_rows = text_rows(&exchange.original);
         let formatted_rows = text_rows(&exchange.formatted);
         let (original_colors, formatted_colors) = if exchange.is_json {
@@ -264,10 +264,10 @@ impl Prepared {
             tree,
             hex,
             sent,
-            final_url: transport.map(|transport| redactor.url(&transport.final_url)),
+            final_url: Some(redactor.url(&transport.final_url)),
             redirects: transport
-                .into_iter()
-                .flat_map(|transport| &transport.redirects)
+                .redirects
+                .iter()
                 .map(|hop| {
                     let target = url::Url::parse(&hop.target_url)
                         .map_or_else(|_| "destino ilegível".to_owned(), |url| redactor.url(&url));

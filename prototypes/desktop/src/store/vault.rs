@@ -20,8 +20,9 @@ use crate::demo::SendError;
 /// O que a tela mostra no lugar de um valor que vem do cofre.
 pub const FROM_VAULT: &str = "•••• (do cofre)";
 
-/// Valor usado pela simulação, que não lê o cofre. Cabe numa URL e num cabeçalho.
-const SIMULATED: &str = "valor-do-cofre";
+/// Valor devolvido pelo cofre falso dos testes, que não lê o cofre do sistema.
+#[cfg(test)]
+const TEST_VAULT_VALUE: &str = "valor-do-cofre";
 
 /// Aviso quando o campo muda enquanto o valor vai para o cofre. Não cita o valor.
 pub const CHANGED_DURING_SAVE: &str = "O campo mudou durante a gravação. O valor foi guardado no cofre, mas não está em uso; o campo foi mantido.";
@@ -164,8 +165,9 @@ pub fn system_vault() -> impl FnMut(&SecretRef) -> Result<SecretValue, SecretErr
     |reference| shared_vault()?.resolve(reference)
 }
 
-pub fn simulated_vault(_: &SecretRef) -> Result<SecretValue, SecretError> {
-    Ok(SecretValue::new(SIMULATED))
+#[cfg(test)]
+pub fn test_vault(_: &SecretRef) -> Result<SecretValue, SecretError> {
+    Ok(SecretValue::new(TEST_VAULT_VALUE))
 }
 
 /// A requisição da tela, ainda sem nenhuma referência lida. Pode ir para outra thread.

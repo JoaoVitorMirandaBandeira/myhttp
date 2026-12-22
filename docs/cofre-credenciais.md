@@ -2,7 +2,7 @@
 
 A crate `myhttp-secrets` oferece referências a credenciais, migração seletiva e exportação sanitizada. O motor Rust usa essas referências nos comandos `check` e `send`.
 
-A janela Rust resolve as mesmas referências no envio em "HTTP real", com as regras do `send`. A prévia e o modo de simulação não leem o cofre. A janela cria referências `keyring/` pelo botão "Guardar no cofre", na autenticação (token, senha ou chave) e nas variáveis marcadas como secretas: o valor vai ao cofre do sistema e o campo passa a mostrar a referência `keyring/`, só depois de a gravação dar certo. Quando essa gravação falha porque o cofre está bloqueado ou indisponível, o botão "Usar só nesta sessão" guarda o valor só em memória e o campo passa a mostrar a referência `session/`; ela some ao fechar o aplicativo, e o envio então pede a credencial de novo. Apagar itens do cofre ainda não existe nela, e um valor trocado fica no cofre sem uso. A resposta do servidor aparece como foi recebida, mesmo que devolva a credencial.
+A janela Rust resolve as mesmas referências no envio, com as regras do `send`. A prévia não lê o cofre. A janela cria referências `keyring/` pelo botão "Guardar no cofre", na autenticação (token, senha ou chave) e nas variáveis marcadas como secretas: o valor vai ao cofre do sistema e o campo passa a mostrar a referência `keyring/`, só depois de a gravação dar certo. Quando essa gravação falha porque o cofre está bloqueado ou indisponível, o botão "Usar só nesta sessão" guarda o valor só em memória e o campo passa a mostrar a referência `session/`; ela some ao fechar o aplicativo, e o envio então pede a credencial de novo. Apagar itens do cofre ainda não existe nela, e um valor trocado fica no cofre sem uso. A resposta do servidor aparece como foi recebida, mesmo que devolva a credencial.
 
 ## Formato das referências
 
@@ -49,7 +49,7 @@ myhttp-engine --workspace workspace.json secrets apply --all
 
 Feche o aplicativo antes, para que um salvamento dele não regrave os valores antigos. Os IDs são os do plano; use aspas nos que têm espaços. Sem IDs nem `--all`, o comando só mostra o plano. Um ID fora do plano (inclusive um já migrado) interrompe tudo antes de gravar. Com o cofre bloqueado ou indisponível, o comando termina com erro e não altera o workspace.
 
-A janela Rust resolve as referências no envio em HTTP real, com as regras do `send`; a prévia e o modo de simulação não leem o cofre.
+A janela Rust resolve as referências no envio, com as regras do `send`; a prévia não lê o cofre.
 
 ### Backups antigos
 
