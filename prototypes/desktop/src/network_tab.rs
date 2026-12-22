@@ -151,7 +151,7 @@ impl Workbench {
                     .line_height(px(18.))
                     .text_color(rgb(TEXT_MUTED))
                     .child(
-                        "Vale para todos os envios deste workspace no modo HTTP real. Fica só neste computador, fora do arquivo do workspace.",
+                        "Vale para todos os envios deste workspace. Fica só neste computador, fora do arquivo do workspace.",
                     ),
             )
     }

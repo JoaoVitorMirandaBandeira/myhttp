@@ -77,13 +77,6 @@ pub struct Transport {
     pub redirects: Vec<RedirectHop>,
 }
 
-impl Transport {
-    /// Mantém os chamadores que ainda tratam o transporte como opcional compilando.
-    pub fn as_ref(&self) -> Option<&Self> {
-        Some(self)
-    }
-}
-
 pub struct SendError {
     pub title: &'static str,
     pub detail: String,

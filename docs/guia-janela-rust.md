@@ -40,7 +40,7 @@ Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python ne
 - **OAuth 2…** (botão na aba **Autorização**) abre a tela **OAuth 2**, no lugar das abas. **Voltar (Esc)** fecha.
   - Fluxos: **Authorization Code com PKCE** e **Client Credentials**. No primeiro, **Obter token** prepara a espera e mostra **Abrir navegador** e **Copiar endereço**: o navegador não abre sozinho. O endereço de retorno (porta e caminho) aparece na tela e precisa ser cadastrado no provedor.
   - Ações: **Salvar configuração**, **Obter token**, **Renovar**, **Cancelar** (encerra a espera), **Esquecer tokens** (apaga só do cofre local; o provedor não é avisado), **Remover segredo** e **Usar na requisição atual** (põe `Bearer` com a referência do token na aba).
-  - Tokens e o segredo do cliente ficam no cofre, não no arquivo. Obter, renovar, esquecer e mudar o segredo do cliente usam o cofre e a rede.
+  - Tokens e o segredo do cliente ficam no cofre, não no arquivo. Obter e renovar usam o cofre e a rede; esquecer tokens e mudar o segredo do cliente usam só o cofre.
   - O envio não renova o token sozinho: use **Renovar**. Trocar fluxo, endpoints ou ID do cliente apaga os tokens. Essa troca é recusada, e a configuração salva não muda, se o cofre falhar. Não há como excluir uma configuração.
 
 ## Ambientes e segredos

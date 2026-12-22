@@ -76,8 +76,8 @@ Motivações principais:
 
 ## Tela "Rede" da janela Rust (`#19`)
 
-- Proxy, exceções, CA adicional, certificado e chave do cliente (só os caminhos, em PEM ou DER) e os cookies valem para os envios no modo HTTP real. A configuração é validada ao salvar; os certificados são relidos a cada envio.
-- Há um arquivo por workspace em `$XDG_DATA_HOME/myhttp/rede/`, identificado pelo caminho do workspace, com permissão `0600` e gravação atômica. Nada disso entra no workspace nem em exportações. Se o arquivo não puder ser lido, o envio real e a gravação ficam bloqueados.
+- Proxy, exceções, CA adicional, certificado e chave do cliente (só os caminhos, em PEM ou DER) e os cookies valem para os envios. A configuração é validada ao salvar; os certificados são relidos a cada envio.
+- Há um arquivo por workspace em `$XDG_DATA_HOME/myhttp/rede/`, identificado pelo caminho do workspace, com permissão `0600` e gravação atômica. Nada disso entra no workspace nem em exportações. Se o arquivo não puder ser lido, o envio e a gravação ficam bloqueados.
 - URL de proxy com `@` é recusada: a senha não é gravada.
 - Cookies podem ser listados (sem o valor inteiro), apagados e desativados, com efeito imediato.
 

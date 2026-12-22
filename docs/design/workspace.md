@@ -323,7 +323,7 @@ A resolução de variáveis deve usar o núcleo (`myhttp-core`), e não uma cóp
 
 ## Simulação do protótipo
 
-O protótipo HTML responde com uma API fictícia para demonstrar os estados. No GPUI, mantenha esse comportamento em `demo.rs` enquanto o motor (P0-02) não estiver ligado:
+O protótipo HTML responde com uma API fictícia para demonstrar os estados. A tabela a seguir vale só para o protótipo HTML; a janela Rust não simula e envia pela rede:
 
 | Requisição | Resultado |
 | --- | --- |

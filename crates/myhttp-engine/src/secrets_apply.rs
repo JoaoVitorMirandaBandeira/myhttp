@@ -145,7 +145,7 @@ fn print_outcome(outcome: &MigrationOutcome, out: &mut impl Write) -> Result<(),
             writeln!(
                 out,
                 "Próximos passos:\n\
-                 1. Valide as requisições principais com `check` e `send`, ou pela janela em HTTP real.\n\
+                 1. Valide as requisições principais com `check` e `send`, ou pela janela.\n\
                  2. Depois, apague os backups acima e as cópias deles em outros lugares (sincronização, backup do sistema).\n\
                  3. Se algum foi compartilhado ou saiu desta máquina, troque (rotacione) os tokens."
             )

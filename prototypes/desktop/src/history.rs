@@ -259,7 +259,7 @@ impl Workbench {
         Some((id, environment.label(cx).to_string()))
     }
 
-    /// O que registrar de um envio real, lido da tela antes de ele sair.
+    /// O que registrar de um envio, lido da tela antes de ele sair.
     pub fn history_snapshot(&self, edit: &Edit, screen: &Screen, cx: &App) -> Option<Snapshot> {
         let environment = self.active_environment_key(cx).unwrap_or_default().0;
         // Se a tela não dá para montar, o envio também não sai, e a resposta mostra o motivo.

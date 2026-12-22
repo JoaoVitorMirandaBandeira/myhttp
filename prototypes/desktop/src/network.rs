@@ -126,7 +126,7 @@ impl Network {
                 }
                 Err(reason) => {
                     inner.load_error = Some(format!(
-                        "Erro ao abrir as preferências de rede em {}: {reason} O envio real e a gravação estão bloqueados; corrija ou remova o arquivo e reabra o myhttp.",
+                        "Erro ao abrir as preferências de rede em {}: {reason} O envio e a gravação estão bloqueados; corrija ou remova o arquivo e reabra o myhttp.",
                         location.file.display()
                     ));
                 }

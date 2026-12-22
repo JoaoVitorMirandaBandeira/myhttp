@@ -178,7 +178,7 @@ def write_private_json(path, document):
 
 
 class LocalHttpServer:
-    """Servidor HTTP efêmero em 127.0.0.1 para provar o envio real pelo teclado."""
+    """Servidor HTTP efêmero em 127.0.0.1 para provar o envio pelo teclado."""
 
     def __init__(self):
         self._requests = []

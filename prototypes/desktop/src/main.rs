@@ -936,7 +936,7 @@ impl Workbench {
         });
     }
 
-    fn toolbar(&self, _cx: &Context<Self>) -> Div {
+    fn toolbar(&self) -> Div {
         div()
             .flex()
             .items_center()
@@ -1006,7 +1006,7 @@ impl Workbench {
                             .child("Ctrl+K"),
                     ),
             )
-            .child(div().w(px(300.)).min_w(px(150.)).flex().justify_end())
+            .child(div().w(px(300.)).min_w(px(150.)))
     }
 
     fn footer(&self, narrow: bool, side_by_side: bool, cx: &Context<Self>) -> impl IntoElement {
@@ -2345,7 +2345,7 @@ impl Render for Workbench {
                         .child(div().text_color(rgb(TEXT_SECONDARY)).child("myhttp")),
                 )
             })
-            .child(self.toolbar(cx))
+            .child(self.toolbar())
             .children(banner)
             .child(
                 div()
