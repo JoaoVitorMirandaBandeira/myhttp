@@ -341,7 +341,8 @@ fn sanitize_document(
                         }
                     }
                     "headers" => sanitize_headers(value, &names.headers, &location, export),
-                    "body" | "upload" => {}
+                    "body" => {}
+                    "upload" => sanitize_upload(value, &names.query, &location, export),
                     "auth_value" => sanitize_auth_value(value, &location, export),
                     "token" | "password" | "api_key" => {
                         sanitize_value(value, true, &location, export);
@@ -531,16 +532,65 @@ fn sanitize_pair(
         Some((_, after_route)) if in_fragment => after_route,
         _ => name,
     };
-    if is_sensitive_query_name(checked, auth_names) {
-        if is_header_reference(&percent_decode(value)) {
-            export.preserved_references += 1;
+    if is_sensitive_query_name(checked, auth_names)
+        && !keep_sensitive_value(value, location, export)
+    {
         // Sem decodificar: o preparo do envio trata `%7B%7Bx%7D%7D` como texto literal.
-        } else if !is_only_variables(value) {
-            record_removal(location, export);
-            return format!("{name}=");
-        }
+        return format!("{name}=");
     }
     pair.to_owned()
+}
+
+/// Regra comum aos valores nomeados como sensíveis: referências ao cofre e valores feitos só de
+/// `{{variáveis}}` ficam; o restante é esvaziado. Devolve `false` quando o valor deve ser apagado.
+fn keep_sensitive_value(value: &str, location: &str, export: &mut SanitizedExport) -> bool {
+    if is_header_reference(&percent_decode(value)) {
+        export.preserved_references += 1;
+        true
+    } else if is_only_variables(value) {
+        true
+    } else {
+        record_removal(location, export);
+        false
+    }
+}
+
+/// Esvazia valores de texto nomeados como sensíveis em um `upload` multipart, preservando nomes e
+/// campos de arquivo como no corpo de formulário.
+fn sanitize_upload(
+    upload: &mut Value,
+    auth_names: &[String],
+    location: &str,
+    export: &mut SanitizedExport,
+) {
+    let Some(fields) = upload
+        .as_object_mut()
+        .filter(|fields| fields.get("type").and_then(Value::as_str) == Some("multipart"))
+        .and_then(|fields| fields.get_mut("fields"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for (index, field) in fields.iter_mut().enumerate() {
+        let Some(field) = field.as_object_mut() else {
+            continue;
+        };
+        let sensitive = field.get("type").and_then(Value::as_str) == Some("text")
+            && field
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| is_sensitive_query_name(name, auth_names));
+        if !sensitive {
+            continue;
+        }
+        let Some(Value::String(value)) = field.get_mut("value") else {
+            continue;
+        };
+        let location = format!("{location}.fields[{index}].value");
+        if !keep_sensitive_value(value, &location, export) {
+            value.clear();
+        }
+    }
 }
 
 fn is_sensitive_query_name(raw: &str, auth_names: &[String]) -> bool {
