@@ -134,7 +134,7 @@ pub struct Resolution {
 // TODO(P0-07): mover para myhttp-core
 pub fn resolve(text: &str, vars: &HashMap<SharedString, SharedString>) -> Resolution {
     static REFERENCE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}").unwrap());
+        LazyLock::new(|| Regex::new(r"\{\{\s*([^{}\r\n]+?)\s*\}\}").unwrap());
     let mut result = Resolution {
         text: String::new(),
         missing: Vec::new(),
@@ -143,7 +143,7 @@ pub fn resolve(text: &str, vars: &HashMap<SharedString, SharedString>) -> Resolu
     let mut end = 0;
     for capture in REFERENCE.captures_iter(text) {
         let whole = capture.get(0).unwrap();
-        let key = &capture[1];
+        let key = capture[1].trim();
         let value = vars.get(&SharedString::new(key));
         result.text.push_str(&text[end..whole.start()]);
         result.references.push((whole.range(), value.is_some()));
@@ -185,6 +185,19 @@ impl Workbench {
 
     pub fn preview_variables(&self, cx: &App) -> HashMap<SharedString, SharedString> {
         self.environment_values(cx, true)
+    }
+
+    pub fn secret_values(&self, cx: &App) -> Vec<SharedString> {
+        self.active_environment
+            .into_iter()
+            .flat_map(|id| self.environments[id].variables.iter())
+            .filter(|variable| variable.enabled && variable.secret)
+            .filter_map(|variable| {
+                let key = variable.key.read(cx).value();
+                let value = variable.value.read(cx).value();
+                (!key.is_empty() && !value.is_empty()).then_some(value)
+            })
+            .collect()
     }
 
     fn environment_values(

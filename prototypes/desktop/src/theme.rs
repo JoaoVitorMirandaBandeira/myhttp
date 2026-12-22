@@ -60,6 +60,11 @@ pub fn apply(cx: &mut App) {
     theme.colors.list_active = rgb(BG_SELECTED).into();
     theme.mono_font_family = MONO.into();
     theme.mono_font_size = px(CODE_SIZE);
+    let highlight = std::sync::Arc::make_mut(&mut theme.highlight_theme);
+    highlight.style.editor_background = Some(rgb(BG_FIELD).into());
+    highlight.style.editor_gutter_background = Some(rgb(BG_FIELD).into());
+    highlight.style.editor_active_line = None;
+    highlight.style.editor_invisible = Some(rgb(BORDER).into());
     theme.tokens = (&theme.colors).into();
 }
 
@@ -69,6 +74,7 @@ pub fn method_color(method: &str) -> u32 {
         "POST" => WARNING,
         "PUT" => PUT,
         "PATCH" => PATCH,
-        _ => DANGER,
+        "DELETE" => DANGER,
+        _ => ACCENT_TEXT,
     }
 }
