@@ -194,6 +194,7 @@ impl Workbench {
     pub fn scope_editor(&self, id: usize, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let tab = &self.scopes[id];
         let dirty = self.scope_dirty(id, cx);
+        let save_label = crate::save_label(dirty);
         div()
             .id("scope-editor")
             .flex_1()
@@ -224,7 +225,7 @@ impl Workbench {
                             .child(div().flex_1())
                             .child(
                                 action("save-scope")
-                                    .accessibility_label(if dirty { "Salvar" } else { "Salvo" })
+                                    .accessibility_label(save_label)
                                     .h(px(30.))
                                     .px(px(14.))
                                     .gap(px(6.))
@@ -233,7 +234,7 @@ impl Workbench {
                                     .border_color(rgb(BORDER_STRONG))
                                     .text_color(rgb(if dirty { TEXT } else { TEXT_MUTED }))
                                     .child(Icon::new(IconName::Save).size(px(14.)))
-                                    .child(if dirty { "Salvar" } else { "Salvo" })
+                                    .child(save_label)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.save_scope(id, cx);
                                     })),
