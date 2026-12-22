@@ -19,6 +19,9 @@ impl Workbench {
             environment: self
                 .active_environment
                 .map(|id| self.environments[id].form(cx)),
+            environment_slot: self
+                .active_environment
+                .and_then(|id| self.environments[id].slot),
             scopes: (0..self.scopes.len())
                 .filter(|&id| self.scope_dirty(id, cx))
                 .map(|id| (self.scopes[id].node.clone(), self.scopes[id].form(cx)))

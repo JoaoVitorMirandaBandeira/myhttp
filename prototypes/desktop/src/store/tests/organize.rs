@@ -717,6 +717,41 @@ fn a_draft_keeps_references_and_the_authentication_already_saved() {
 }
 
 #[test]
+fn a_reference_typed_over_a_missing_credential_does_not_erase_it_on_save() {
+    let (dir, mut store) = opened();
+    let mut next = store.workspace().clone();
+    next.collections[0].requests[1].auth_type = AuthType::Bearer;
+    next.collections[0].requests[1].auth_value = "token-antigo".into();
+    next.collections[0].requests[1].headers = "X-Api-Key: chave-antiga".into();
+    store.write(next).unwrap();
+
+    let mut tab = edit(Some((0, 1)), form_at(&store, 0, 1));
+    tab.form.token = "novo-token".into();
+    tab.form.headers = vec![Row::new("X-Api-Key", "chave-nova")];
+    store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+
+    // Digitar referências no lugar do que foi retirado: o aviso some, mas o arquivo não muda.
+    let (mut store, mut tab, notice) = recovered_tab(&dir);
+    assert!(notice.is_some());
+    tab.form.token = "{{token}}".into();
+    tab.form.headers[0].value = "{{chave}}".into();
+    store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+
+    // Apagar os dois campos e salvar, com um salvamento automático antes, não pode apagar a
+    // credencial do arquivo.
+    let (mut store, mut tab, notice) = recovered_tab(&dir);
+    assert_eq!(notice, None);
+    tab.form.token = String::new();
+    tab.form.headers[0].value = String::new();
+    store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    let outcome = store.save_edit(&tab, Active::Keep).unwrap();
+    assert!(outcome.notice.is_some());
+    let saved = &store.workspace().collections[0].requests[1];
+    assert_eq!(saved.auth_value, "token-antigo");
+    assert_eq!(saved.headers, "X-Api-Key: chave-antiga");
+}
+
+#[test]
 fn a_draft_redacts_a_literal_mixed_with_references() {
     let (dir, mut store) = opened();
     let mut tab = changed(&store, (0, 1));

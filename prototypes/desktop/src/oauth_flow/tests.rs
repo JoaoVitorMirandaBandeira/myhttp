@@ -552,6 +552,60 @@ fn trocar_de_provedor_apaga_os_tokens_antes_de_salvar() {
 }
 
 #[test]
+fn trocar_de_provedor_apaga_token_orfao_do_cofre() {
+    let provider = Provider::start(|_| tokens("acesso-1", Some("renovacao-1")));
+    let mut harness = Harness::new();
+    let mut profile = harness
+        .save(
+            provider.profile(FlowKind::AuthorizationCode),
+            SecretChange::Keep,
+        )
+        .unwrap();
+    harness.authorize(&mut profile, "state={state}&code=codigo-1");
+    let items: Vec<SecretRef> = ["access", "refresh"]
+        .into_iter()
+        .map(|suffix| SecretRef::keyring(format!("{}.{suffix}", profile.id)).unwrap())
+        .collect();
+    assert!(items.iter().all(|item| harness.vault.resolve(item).is_ok()));
+
+    // O arquivo perdeu as referências, mas o cofre ainda tem os tokens.
+    let orphan = Profile {
+        metadata: TokenMetadata::default(),
+        ..profile.clone()
+    };
+    harness.store.save_oauth_profile(&orphan).unwrap();
+    let moved = Profile {
+        token_url: "https://outro.exemplo/token".into(),
+        ..orphan.clone()
+    };
+    // Sem cofre (simulação), a troca passa e o órfão continua no cofre de quem a usa.
+    assert!(commit(Some(&orphan), moved.clone(), SecretChange::Keep, None).is_ok());
+    assert!(items.iter().all(|item| harness.vault.resolve(item).is_ok()));
+
+    harness.save(moved, SecretChange::Keep).unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|item| harness.vault.resolve(item).is_err())
+    );
+}
+
+#[test]
+fn caminho_de_retorno_invalido_nao_chega_ao_arquivo() {
+    let provider = Provider::start(|_| tokens("acesso-1", None));
+    let mut harness = Harness::new();
+    for path in ["callback", "/call?back", "/com espaco", "/fim#x"] {
+        let profile = Profile {
+            path: path.into(),
+            ..provider.profile(FlowKind::AuthorizationCode)
+        };
+        let error = harness.save(profile, SecretChange::Keep).unwrap_err();
+        assert!(error.contains("caminho de retorno"), "{error}");
+    }
+    assert!(!harness.directory.join("desktop.json").exists());
+}
+
+#[test]
 fn configuracao_invalida_nao_chega_ao_arquivo() {
     let provider = Provider::start(|_| tokens("acesso-1", None));
     let mut harness = Harness::new();

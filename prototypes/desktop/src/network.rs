@@ -74,6 +74,9 @@ struct Inner {
     written: String,
     /// O arquivo existe e não foi entendido: nada é gravado nem enviado.
     load_error: Option<String>,
+    /// O arquivo foi lido, mas a configuração não monta o cliente: envios falham, e a tela
+    /// avisa. Os campos seguem editáveis e a gravação não é bloqueada.
+    settings_error: Option<String>,
     write_error: Option<String>,
     clients: Option<Clients>,
 }
@@ -102,6 +105,7 @@ impl Network {
             settings: Settings::default(),
             written: String::new(),
             load_error: None,
+            settings_error: None,
             write_error: None,
             clients: None,
         };
@@ -112,7 +116,14 @@ impl Network {
                 Err(error) => Err(error.to_string()),
             };
             match loaded {
-                Ok(settings) => inner.settings = settings,
+                Ok(settings) => {
+                    // Como o envio a usaria, sem `trimmed()`: é o que `clients()` lê.
+                    match check(&settings, &jar) {
+                        Ok(client) => inner.clients = Some(client),
+                        Err(reason) => inner.settings_error = Some(reason),
+                    }
+                    inner.settings = settings;
+                }
                 Err(reason) => {
                     inner.load_error = Some(format!(
                         "Erro ao abrir as preferências de rede em {}: {reason} O envio real e a gravação estão bloqueados; corrija ou remova o arquivo e reabra o myhttp.",
@@ -141,12 +152,13 @@ impl Network {
         self.lock().settings.clone()
     }
 
-    /// Falha ao abrir ou a última falha ao gravar.
+    /// Falha ao abrir, configuração que não envia, ou a última falha ao gravar.
     pub fn error(&self) -> Option<String> {
         let inner = self.lock();
         inner
             .load_error
             .clone()
+            .or_else(|| inner.settings_error.clone())
             .or_else(|| inner.write_error.clone())
     }
 
@@ -156,14 +168,13 @@ impl Network {
             return Err(error.clone());
         }
         let settings = settings.trimmed();
-        let client = options(&settings, &self.jar)
-            .and_then(build)
-            .map_err(|error| describe(&error))?;
+        let client = check(&settings, &self.jar)?;
         let mut inner = self.lock();
         let previous = std::mem::replace(&mut inner.settings, settings);
         match self.write(&mut inner) {
             Ok(()) => {
                 inner.clients = Some(client);
+                inner.settings_error = None;
                 inner.write_error = None;
                 Ok(())
             }
@@ -190,7 +201,10 @@ impl Network {
             return Ok(clients);
         }
         let clients = build(options)?;
-        self.lock().clients = Some(clients.clone());
+        // Um certificado que voltou a ser lido torna o aviso de abertura obsoleto.
+        let mut inner = self.lock();
+        inner.clients = Some(clients.clone());
+        inner.settings_error = None;
         Ok(clients)
     }
 
@@ -384,6 +398,14 @@ fn read_der<T>(
     }
     let bytes = fs::read(path).map_err(unreadable)?;
     decode(&bytes).map_err(fail)
+}
+
+/// Monta o cliente da configuração como o envio o faria. Salvar e abrir usam esta mesma
+/// validação, para que a tela não aceite como válido o que falha no envio.
+fn check(settings: &Settings, jar: &CookieJar) -> Result<Clients, String> {
+    options(settings, jar)
+        .and_then(build)
+        .map_err(|error| describe(&error))
 }
 
 fn build(options: TransportOptions) -> Result<Clients, TransportError> {

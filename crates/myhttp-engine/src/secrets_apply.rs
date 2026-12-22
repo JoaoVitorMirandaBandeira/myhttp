@@ -5,8 +5,8 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use myhttp_secrets::{
-    MigrationPlan, SecretError, SecretStore, VaultStatus, apply_workspace_migration,
-    plan_workspace_migration,
+    MigrationOutcome, MigrationPlan, SecretError, SecretStore, VaultStatus,
+    apply_workspace_migration, plan_workspace_migration,
 };
 
 use crate::one_line;
@@ -54,7 +54,7 @@ pub fn apply(
         return writeln!(
             out,
             "Nada foi gravado. Para aplicar, use `secrets apply <ID>...` ou `secrets apply --all`.\n\
-             Feche o aplicativo antes. A janela ainda não lê o cofre: envie o que for migrado pela linha de comando."
+             Feche o aplicativo antes."
         )
         .map_err(output_error);
     }
@@ -94,52 +94,70 @@ pub fn apply(
     }
     let outcome = apply_workspace_migration(path, (!all).then_some(ids), store.as_ref()).map_err(
         |error| match error {
-            // Uma falha de E/S pode ocorrer depois da troca do arquivo; em `WorkspaceChanged`,
-            // outro processo o alterou.
-            SecretError::Io(_) | SecretError::WorkspaceChanged => error.to_string(),
+            // Em `WorkspaceChanged`, outro processo alterou o arquivo antes da troca.
+            SecretError::WorkspaceChanged => error.to_string(),
             _ => format!("{error} {UNCHANGED}"),
         },
     )?;
+    print_outcome(&outcome, out)
+}
 
+/// Mostra o resultado. Se a sincronização falhou depois da troca, o relatório com o backup sai
+/// antes, e o erro avisa que a migração foi aplicada.
+fn print_outcome(outcome: &MigrationOutcome, out: &mut impl Write) -> Result<(), String> {
+    let output_error = |error: io::Error| format!("Falha ao escrever a saída: {error}");
+    // Com backup, o arquivo já foi trocado: uma falha de escrita não desfaz a migração.
+    let applied = |error: io::Error| match &outcome.backup {
+        Some(backup) => format!(
+            "Falha ao escrever a saída: {error}. A migração já foi aplicada e o workspace foi alterado. Backup do arquivo anterior, com os valores em claro: {}. Confira com `secrets plan`.",
+            one_line(&backup.display().to_string())
+        ),
+        None => output_error(error),
+    };
     writeln!(
         out,
         "{} credencial(is) gravada(s) no cofre e trocada(s) por referências; {} mantida(s) em texto claro.",
         outcome.migrated_count, outcome.skipped_count
     )
-    .map_err(output_error)?;
-    let Some(backup) = &outcome.backup else {
-        return Ok(());
-    };
-    let mut report = || -> io::Result<()> {
-        writeln!(
-            out,
-            "Backup do arquivo anterior, com os valores em claro: {}",
-            one_line(&backup.display().to_string())
-        )?;
-        let older: Vec<_> = outcome
-            .backup_guidance
-            .legacy_backups
-            .iter()
-            .filter(|path| *path != backup)
-            .collect();
-        if !older.is_empty() {
+    .map_err(applied)?;
+    if let Some(backup) = &outcome.backup {
+        let mut report = || -> io::Result<()> {
             writeln!(
                 out,
-                "Backups antigos, que também podem ter valores em claro:"
+                "Backup do arquivo anterior, com os valores em claro: {}",
+                one_line(&backup.display().to_string())
             )?;
-            for path in older {
-                writeln!(out, "- {}", one_line(&path.display().to_string()))?;
+            let older: Vec<_> = outcome
+                .backup_guidance
+                .legacy_backups
+                .iter()
+                .filter(|path| *path != backup)
+                .collect();
+            if !older.is_empty() {
+                writeln!(
+                    out,
+                    "Backups antigos, que também podem ter valores em claro:"
+                )?;
+                for path in older {
+                    writeln!(out, "- {}", one_line(&path.display().to_string()))?;
+                }
             }
-        }
-        writeln!(
-            out,
-            "Próximos passos:\n\
-             1. Valide as requisições principais com `check` e `send`; a janela ainda não lê o cofre.\n\
-             2. Depois, apague os backups acima e as cópias deles em outros lugares (sincronização, backup do sistema).\n\
-             3. Se algum foi compartilhado ou saiu desta máquina, troque (rotacione) os tokens."
-        )
-    };
-    report().map_err(output_error)
+            writeln!(
+                out,
+                "Próximos passos:\n\
+                 1. Valide as requisições principais com `check` e `send`, ou pela janela em HTTP real.\n\
+                 2. Depois, apague os backups acima e as cópias deles em outros lugares (sincronização, backup do sistema).\n\
+                 3. Se algum foi compartilhado ou saiu desta máquina, troque (rotacione) os tokens."
+            )
+        };
+        report().map_err(applied)?;
+    }
+    match &outcome.sync_error {
+        Some(error) => Err(format!(
+            "A migração foi aplicada, mas a sincronização do diretório falhou: {error}. Confira o backup acima."
+        )),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -147,12 +165,36 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
-    use myhttp_secrets::{MemorySecretStore, UnavailableStore};
+    use myhttp_secrets::{BackupGuidance, MemorySecretStore, UnavailableStore};
 
     use super::*;
 
     const TOKEN: &str = "sintetico-token-do-ambiente";
     const AUTH: &str = "sintetico-autenticacao-da-requisicao";
+
+    #[test]
+    fn sync_failure_after_the_swap_keeps_the_backup_and_says_it_was_applied() {
+        let outcome = MigrationOutcome {
+            migrated_count: 1,
+            skipped_count: 0,
+            backup: Some(PathBuf::from("/tmp/workspace.json.bak")),
+            backup_guidance: BackupGuidance {
+                legacy_backups: Vec::new(),
+                summary: String::new(),
+                steps: Vec::new(),
+            },
+            sync_error: Some("Erro de entrada e saída (os error 5)".into()),
+        };
+        let mut out = Vec::new();
+        let error = print_outcome(&outcome, &mut out).unwrap_err();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("/tmp/workspace.json.bak"), "{out}");
+        assert!(
+            error.contains("foi aplicada") && error.contains("backup acima"),
+            "{error}"
+        );
+        assert!(!error.contains(UNCHANGED), "{error}");
+    }
 
     fn workspace() -> (tempfile::TempDir, PathBuf, Vec<u8>) {
         let directory = tempfile::tempdir().unwrap();
@@ -303,5 +345,45 @@ mod tests {
                 .contains("Nenhuma credencial")
         );
         assert_eq!(files(&path), ["workspace.json", "workspace.json.2.bak"]);
+    }
+
+    /// Saída que se comporta como pipe fechado no texto `refused` e aceita o resto.
+    struct Refusing {
+        refused: &'static str,
+    }
+
+    impl Write for Refusing {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if std::str::from_utf8(bytes).is_ok_and(|text| text.contains(self.refused)) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe fechado"));
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_failure_after_the_swap_says_the_migration_was_applied() {
+        // Uma falha no resumo e uma no relatório do backup, depois de o arquivo já ter mudado.
+        for refused in ["credencial(is) gravada(s)", "Backup do arquivo"] {
+            let (_directory, path, bytes) = workspace();
+            let ids = BTreeSet::from(["req:r:auth".to_owned()]);
+            let error = apply(
+                &path,
+                &ids,
+                false,
+                || Ok(Box::new(MemorySecretStore::new())),
+                &mut Refusing { refused },
+            )
+            .unwrap_err();
+            assert!(error.contains("já foi aplicada"), "{error}");
+            assert!(error.contains("workspace.json.bak"), "{error}");
+            assert!(error.contains("secrets plan"), "{error}");
+            assert!(!error.contains(TOKEN) && !error.contains(AUTH), "{error}");
+            assert_ne!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 }

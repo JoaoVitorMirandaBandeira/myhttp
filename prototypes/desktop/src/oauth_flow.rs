@@ -13,7 +13,7 @@ use myhttp_oauth::{
 use myhttp_secrets::{SecretRef, SecretResolver, SecretValue, StoredIn};
 use myhttp_transport::{HttpRuntime, TransportOptions};
 
-use crate::store::Profile;
+use crate::store::{FlowKind, Profile};
 
 /// Nunca é descartado: uma renovação cuja espera foi cancelada segue nele até o fim.
 pub fn runtime() -> Result<&'static HttpRuntime, String> {
@@ -53,14 +53,25 @@ pub fn commit(
         .config(has_secret.then(|| SecretValue::new("-")))?
         .validate()
         .map_err(|error| error.to_string())?;
+    // Só o Authorization Code usa o retorno local.
+    if profile.flow == FlowKind::AuthorizationCode {
+        CallbackOptions {
+            path: profile.path.clone(),
+            ..CallbackOptions::default()
+        }
+        .validate()
+        .map_err(|error| error.to_string())?;
+    }
     let vault = || {
         vault.ok_or_else(|| {
             "O modo simulação não usa o cofre. Troque para \"Modo: HTTP real\".".to_owned()
         })
     };
-    // Os tokens saem antes de o segredo novo entrar, para não ir ao provedor antigo.
+    // Os tokens saem antes de o segredo novo entrar, para não ir ao provedor antigo. Um token
+    // pode estar no cofre sem referência no arquivo, então o cofre é consultado mesmo sem
+    // tokens listados. Na simulação ele não é acessível: um órfão, se houver, fica lá.
     if let Some(previous) = previous.filter(|previous| !previous.same_provider(&profile)) {
-        if previous.has_tokens() {
+        if previous.has_tokens() || vault().is_ok() {
             forget(previous, vault()?)?;
         }
         profile.metadata = TokenMetadata::default();
@@ -98,13 +109,13 @@ pub fn commit(
 pub fn forget(profile: &Profile, vault: &SecretResolver) -> Result<Profile, String> {
     let metadata = &profile.metadata;
     let known = [&metadata.access_token, &metadata.refresh_token];
-    // Sem a referência de um deles, segue-se o lugar em que o outro está.
-    let session_only = known.iter().any(|reference| reference.is_some())
-        && known
-            .iter()
-            .copied()
-            .flatten()
-            .all(|reference| matches!(reference, SecretRef::Session { .. }));
+    // Sem a referência de um deles, segue-se o lugar em que o outro está. Sem nenhuma, a
+    // sessão vale: um cofre indisponível não impede a troca de provedor.
+    let session_only = known
+        .iter()
+        .copied()
+        .flatten()
+        .all(|reference| matches!(reference, SecretRef::Session { .. }));
     for (suffix, reference) in ["access", "refresh"].into_iter().zip(known) {
         let item = format!("{}.{suffix}", profile.id);
         let reference = match reference {
