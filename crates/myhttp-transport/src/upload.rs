@@ -278,7 +278,7 @@ fn escape_name(name: &str) -> String {
 }
 
 /// `tipo/subtipo` com parâmetros opcionais `nome=valor` ou `nome="valor"` (RFC 9110).
-fn is_valid_mime(value: &str) -> bool {
+pub fn is_valid_mime(value: &str) -> bool {
     fn is_token(text: &str) -> bool {
         !text.is_empty()
             && text

@@ -1,6 +1,6 @@
 use myhttp_core::{
-    AuthType, BodyType, Collection, PreparedRequest, Request, Workspace, import_curl,
-    split_curl_words,
+    AuthType, BodyType, Collection, PreparedRequest, Request, Upload, UploadField, Workspace,
+    import_curl, split_curl_words,
 };
 use myhttp_secrets::{CurlCopy, CurlCopyError, copy_as_curl};
 
@@ -16,6 +16,7 @@ fn request() -> Request {
         params: String::new(),
         body_type: BodyType::None,
         body: String::new(),
+        upload: None,
         auth_type: AuthType::None,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -89,6 +90,22 @@ fn assert_same_fields(left: &Request, right: &Request) {
         )
     };
     assert_eq!(fields(left), fields(right));
+}
+
+#[test]
+fn linhas_desativadas_ficam_fora_do_comando() {
+    let mut original = request();
+    original.method = "POST".into();
+    original.headers = format!("# Authorization: {SECRET}\n# sem separador\nAccept: */*");
+    original.params = format!("# token={SECRET}\na=1\n# solta");
+    original.body_type = BodyType::Form;
+    original.body = format!("# senha={SECRET}\nb=2\n# outra");
+    let copied = copy(&original);
+    assert!(!copied.masked);
+    assert!(copied.notes.is_empty(), "{:?}", copied.notes);
+    assert!(!copied.command.contains(SECRET), "{}", copied.command);
+    assert!(!copied.command.contains('#'), "{}", copied.command);
+    round_trip(&original);
 }
 
 #[test]
@@ -532,4 +549,33 @@ fn desliga_curingas_quando_a_url_precisa() {
     assert!(copy(&original).command.starts_with("curl --globoff \\\n"));
     original.url = "https://api.example/itens".into();
     assert!(!copy(&original).command.contains("--globoff"));
+}
+
+#[test]
+fn upload_avisa_que_nao_e_suportado_no_curl_e_respeita_head() {
+    let mut original = request();
+    original.method = "POST".into();
+    original.upload = Some(Upload::Multipart {
+        fields: vec![
+            UploadField::Text {
+                name: "senha".into(),
+                value: SECRET.into(),
+            },
+            UploadField::File {
+                name: "arquivo".into(),
+                path: "/tmp/dados.bin".into(),
+                file_name: Some("dados.bin".into()),
+                content_type: None,
+            },
+        ],
+    });
+    let copied = copy(&original);
+    assert_eq!(copied.notes.len(), 1);
+    assert!(copied.notes[0].contains("não é suportado"));
+    assert!(copied.command.contains("-X 'POST'"));
+    assert!(!copied.command.contains(SECRET));
+    assert!(!copied.command.contains("/tmp/dados.bin"));
+
+    original.method = "HEAD".into();
+    assert_eq!(copy_as_curl(&original), Err(CurlCopyError::HeadBody));
 }

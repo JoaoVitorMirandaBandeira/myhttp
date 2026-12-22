@@ -5,8 +5,8 @@ use zeroize::Zeroizing;
 
 use crate::error::SecretError;
 
-/// Prefixo padrão das referências persistidas em vez de segredos em texto claro.
-pub const SECRET_REF_PREFIX: &str = "myhttp-secret://";
+// Definido no núcleo, que o usa para limpar arquivos importados.
+pub use myhttp_core::SECRET_REF_PREFIX;
 
 /// Referência simbólica para um segredo fora do arquivo do workspace.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

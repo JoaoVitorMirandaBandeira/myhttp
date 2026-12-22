@@ -63,7 +63,7 @@ Por padrão, o workspace fica em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/de
 
 ### Núcleo e ferramentas Rust
 
-O workspace Cargo inclui o núcleo de preparação de requisições e o executável `myhttp-engine`. Os comandos `inspect` e `check` leem os formatos v1 e v2 sem gravar nem enviar tráfego. Para testar com uma fixture sintética:
+O workspace Cargo inclui o núcleo de preparação de requisições e o executável `myhttp-engine`. Os comandos `inspect` e `check` leem os formatos v1 e v2 sem gravar nem enviar tráfego. `send` envia uma requisição e `run` executa uma coleção com asserções e relatórios para CI, como descrito em [docs/execucao-de-colecoes.md](docs/execucao-de-colecoes.md). Para testar com uma fixture sintética:
 
 ```sh
 cargo test --workspace --locked
@@ -94,6 +94,10 @@ O comando grava o backup `copia.json.v1.bak` com os bytes originais e substitui 
 
 O protótipo aberto por `./run` exige um arquivo v1. O workspace e seus backups podem conter credenciais e ficam com permissão `0600` quando gravados pelo migrador.
 
+### Referências ao cofre em arquivos importados
+
+Os importadores de Postman, Insomnia, OpenAPI e cURL do motor em Rust removem as referências `myhttp-secret://` que vierem no arquivo, porque o envio mandaria o valor local ao endereço definido por quem o escreveu. O relatório diz onde estavam, sem repetir o nome. Só a referência sai do texto; uma linha de cabeçalho, parâmetro ou formulário que fique sem nome é removida. Isso vale também ao reimportar um arquivo exportado por você: refaça as referências depois. Nomes de requisições, pastas, coleções e ambientes não são alterados, pois não são resolvidos no envio. Abrir um workspace existente não muda nada. O **Importar Postman** do protótipo em Python não faz essa limpeza: revise o arquivo antes de importar por ele.
+
 ### Importar um arquivo do Postman
 
 A opção `import-postman` cria um workspace v2 novo a partir de uma coleção Postman v2.1 ou de um ambiente exportado. Indique um caminho de destino que ainda não exista.
@@ -104,7 +108,7 @@ cargo run --locked -p myhttp-engine -- --workspace /caminho/workspace-novo.json 
 
 Coleções mantêm a hierarquia de pastas, variáveis, cabeçalhos e os modos de autenticação (Bearer, Basic e API key) e de corpo (JSON, texto e urlencoded) suportados pelo núcleo. Corpos XML, HTML e JavaScript ganham o `Content-Type` correspondente quando a requisição não define um. A autenticação e as variáveis da coleção e das pastas continuam nelas: requisições sem `auth` herdam e `noauth` fica como Nenhuma. Ao importar um ambiente em um workspace novo, ele se torna o ambiente ativo.
 
-O comando lista, por item, o que não foi importado ou foi ajustado: scripts (nunca executados), autenticações sem suporte (definidas como Nenhuma), corpos form-data, binários e GraphQL, exemplos de resposta, itens desativados e pastas renomeadas. O relatório não mostra valores de campos. Os valores importados ficam no arquivo com permissão `0600`.
+O comando lista, por item, o que não foi importado ou foi ajustado: scripts (nunca executados), autenticações sem suporte (definidas como Nenhuma), corpos form-data, binários e GraphQL, exemplos de resposta, variáveis e corpos desativados e pastas renomeadas. Cabeçalhos, parâmetros e campos de formulário desativados são mantidos como linhas começadas por `# `, que não são enviadas. O relatório não mostra valores de campos. Os valores importados ficam no arquivo com permissão `0600`.
 
 ### Importar e exportar no Insomnia
 
@@ -117,7 +121,7 @@ cargo run --locked -p myhttp-engine -- --workspace /caminho/workspace.json expor
 
 Cada workspace vira uma coleção, com pastas, variáveis e autenticação Bearer, Basic e API key. O ambiente base vira as variáveis da coleção, e cada subambiente vira um ambiente; ele só fica ativo se for o único. `{{ _.nome }}` vira `{{nome}}`. Tags `{% %}` ficam como texto e nunca são executadas. O relatório lista o que foi ignorado ou ajustado. No myhttp o ambiente vence a pasta; nomes definidos nos dois são informados, e vale conferir o valor usado em cada ferramenta.
 
-A exportação escreve o JSON no stdout e as perdas no stderr. Credenciais de autenticação e variáveis, cabeçalhos e parâmetros reconhecidos como sensíveis são sempre removidos. Em autenticação e em variáveis de nome sensível, referências como `{{senha}}` também saem vazias. O corpo das requisições, o caminho das URLs e variáveis com outros nomes **não** são verificados: revise o arquivo antes de compartilhar.
+A exportação escreve o JSON no stdout e as perdas no stderr. Credenciais de autenticação e variáveis, cabeçalhos e parâmetros reconhecidos como sensíveis são sempre removidos. Em autenticação, um `auth_value` formado só por `{{variáveis}}`, com ou sem `Bearer`/`Basic`, é preservado; valores literais ou mistos saem vazios e a variável citada continua sujeita às regras de limpeza. Em variáveis de nome sensível, referências como `{{senha}}` também saem vazias. O corpo JSON e o de texto, o caminho das URLs e variáveis com outros nomes **não** são verificados: revise o arquivo antes de compartilhar. `export-insomnia` e `secrets sanitize-export` repetem esse aviso no stderr.
 
 ### Referência do protótipo
 
