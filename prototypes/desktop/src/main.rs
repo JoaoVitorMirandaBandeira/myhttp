@@ -1,9 +1,11 @@
 mod auth;
 mod auth_response;
 mod body;
+mod curl;
 mod demo;
 mod dialog;
 mod environments;
+mod history;
 mod import;
 mod inspection;
 mod json_format;
@@ -17,7 +19,7 @@ mod theme;
 mod tree;
 mod upload;
 
-use std::{borrow::Cow, collections::VecDeque, fmt};
+use std::{borrow::Cow, fmt};
 
 use auth::AuthInputs;
 use body::{BodyDraft, BodyKind};
@@ -31,7 +33,7 @@ use gpui_kit::{
     base::Button,
     component::{
         IndexPath, TITLE_BAR_HEIGHT, TitleBar,
-        input::{Escape as InputEscape, Input, InputEvent, InputState},
+        input::{Escape as InputEscape, Input, InputEvent, InputState, Paste as InputPaste},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         select::{Select, SelectEvent, SelectItem, SelectState},
         tooltip::Tooltip,
@@ -40,8 +42,9 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+use history::HistoryPanel;
 use pairs::{PairEditor, PairKind};
-use response::{HistoryEntry, ResponseState, ResponseTab, ResponseView};
+use response::{ResponseState, ResponseTab, ResponseView};
 use scope_tab::ScopeTab;
 use session::CloseWarning;
 use store::{Active, Form, Store, auth_label};
@@ -315,6 +318,8 @@ struct Draft {
     removed: bool,
     /// Por que a edição não está guardada como rascunho.
     draft_notice: Option<String>,
+    /// Avisos ou erro da última colagem ou cópia de cURL.
+    curl_notice: Vec<String>,
     _name_subscription: Subscription,
     method: HttpMethod,
     method_select: MethodSelectState,
@@ -452,6 +457,7 @@ impl Draft {
             edited: false,
             removed: false,
             draft_notice: None,
+            curl_notice: Vec::new(),
             _name_subscription: name_subscription,
             method,
             method_select,
@@ -623,7 +629,7 @@ struct Workbench {
     side_by_side: bool,
     live_http: bool,
     stacked_panels: [StackedPanel; RequestTab::ALL.len()],
-    history: VecDeque<HistoryEntry>,
+    history: HistoryPanel,
     _filter_subscription: Subscription,
     _shortcut_subscription: Subscription,
 }
@@ -684,6 +690,9 @@ impl Workbench {
             .collections
             .iter()
             .position(|collection| !collection.requests.is_empty());
+        let history = HistoryPanel::new(
+            store.history_file(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME")),
+        );
         let mut workbench = Self {
             filter,
             store,
@@ -715,7 +724,7 @@ impl Workbench {
                 preferred: None,
                 resized: false,
             }),
-            history: VecDeque::new(),
+            history,
             _filter_subscription: filter_subscription,
             _shortcut_subscription: shortcuts,
         };
@@ -724,6 +733,7 @@ impl Workbench {
         {
             workbench.open_request(collection, 0, window, cx);
         }
+        workbench.open_history(cx);
         workbench
     }
 
@@ -1386,7 +1396,9 @@ impl Workbench {
             Some(TabKey::Request(id)) => {
                 self.save_request(id, window, cx);
             }
-            Some(TabKey::Environment(id)) => self.save_environment(id, cx),
+            Some(TabKey::Environment(id)) => {
+                self.save_environment(id, cx);
+            }
             Some(TabKey::Scope(id)) => {
                 self.save_scope(id, cx);
             }
@@ -1406,12 +1418,14 @@ impl Workbench {
         let saves_active = active != Active::Keep;
         let draft = &self.drafts[id];
         let name = draft.name.read(cx).value();
+        let mut notice = None;
         let result = draft
             .edit(cx)
             .and_then(|edit| self.store.save_edit(&edit, active))
-            .map(|slot| {
+            .map(|outcome| {
                 let draft = &mut self.drafts[id];
-                draft.slot = Some(slot);
+                draft.slot = Some(outcome.slot);
+                notice = outcome.notice;
                 draft.settle();
                 if saves_active {
                     self.active_environment_touched = false;
@@ -1424,10 +1438,33 @@ impl Workbench {
             self.schedule_autosave(cx);
         }
         self.report_save(result, cx);
+        if let Some(notice) = notice {
+            self.show_saved_credentials(id, window, cx);
+            self.save_error = Some(notice);
+        }
         saved
     }
 
-    fn save_environment(&mut self, id: usize, cx: &mut Context<Self>) {
+    /// Mostra o que o salvamento manteve do arquivo; o campo vazio na tela o apagaria no
+    /// próximo. Recriar os campos não conta como edição.
+    fn show_saved_credentials(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((collection, request)) = self.drafts[id].slot else {
+            return;
+        };
+        let saved = &self.store.workspace().collections[collection].requests[request];
+        let form = store::form_from_request(saved);
+        self.drafts[id].auth = AuthInputs::new(
+            TabKey::Request(id),
+            form.auth,
+            &form.auth_fields(),
+            window,
+            cx,
+        );
+        self.drafts[id].headers = PairEditor::new(id, PairKind::Headers, &form.headers, window, cx);
+    }
+
+    /// Salva o ambiente e devolve se deu certo.
+    fn save_environment(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
         let active = if self.active_environment_touched && self.active_environment == Some(id) {
             Active::Saved
         } else {
@@ -1446,7 +1483,9 @@ impl Workbench {
                 }
             })
             .map_err(|error| format!("Ambiente \"{}\" não foi salvo. {error}", form.name));
+        let saved = result.is_ok();
         self.report_save(result, cx);
+        saved
     }
 
     fn save_active_environment(&mut self, cx: &mut Context<Self>) {
@@ -1472,6 +1511,7 @@ impl Workbench {
     fn choose_environment(&mut self, id: Option<usize>) {
         self.active_environment = id;
         self.active_environment_touched = true;
+        self.close_warning.edited();
     }
 
     /// O ambiente ativo a gravar junto. Um ambiente que ainda não está no arquivo não é
@@ -1497,10 +1537,12 @@ impl Workbench {
 
     fn environment_dirty(&self, id: usize, cx: &App) -> bool {
         let environment = &self.environments[id];
-        environment.slot.is_none_or(|slot| {
-            let saved = &self.store.workspace().environments[slot];
-            store::apply_env_form(saved, &environment.form(cx)).map_or(true, |next| next != *saved)
-        })
+        !environment.removed
+            && environment.slot.is_none_or(|slot| {
+                let saved = &self.store.workspace().environments[slot];
+                store::apply_env_form(saved, &environment.form(cx))
+                    .map_or(true, |next| next != *saved)
+            })
     }
 
     fn breadcrumb(&self, draft: &Draft) -> String {
@@ -1523,6 +1565,7 @@ impl Workbench {
             .or_else(|| self.store.load_error())
             .into_iter()
             .chain(self.draft_error.as_deref())
+            .chain(self.history.error())
             .collect()
     }
 
@@ -1621,6 +1664,21 @@ impl Workbench {
                         ),
                     )
                     .child(div().flex_1())
+                    .child(
+                        action("copy-curl")
+                            .accessibility_label("Copiar como cURL")
+                            .h(px(30.))
+                            .px(px(14.))
+                            .gap(px(6.))
+                            .flex_none()
+                            .border_1()
+                            .border_color(rgb(BORDER_STRONG))
+                            .child(Icon::new(IconName::Copy).size(px(14.)))
+                            .child("Copiar como cURL")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy_curl(request_id, window, cx);
+                            })),
+                    )
                     .child(
                         action("save-request")
                             .accessibility_label(save_label)
@@ -1748,6 +1806,14 @@ impl Workbench {
                                     .relative()
                                     .overflow_hidden()
                                     .font_family(MONO)
+                                    // Antes do campo, que juntaria as linhas do comando.
+                                    .capture_action(cx.listener(
+                                        move |this, _: &InputPaste, window, cx| {
+                                            if this.paste_curl(request_id, window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
                                     .when(styled_url, |url| {
                                         url.child(
                                             div()
@@ -1808,6 +1874,7 @@ impl Workbench {
                             ),
                     ),
             )
+            .children(self.history_notice(request_id, cx))
             .when_some(draft.draft_notice.clone(), |bar, reason| {
                 let notice = format!("Sem rascunho automático destas alterações. {reason}");
                 bar.child(
@@ -1822,6 +1889,7 @@ impl Workbench {
                         .child(notice),
                 )
             })
+            .children(self.curl_notice(request_id, cx))
             .when_some(draft.method_error.clone(), |bar, error| {
                 bar.child(
                     div()
@@ -2014,11 +2082,24 @@ impl Render for Workbench {
         let has_draft_notice = self
             .current_request()
             .is_some_and(|id| self.drafts[id].draft_notice.is_some());
+        let curl_lines = self
+            .current_request()
+            .map_or(0, |id| self.drafts[id].curl_notice.len());
+        // Como no banner: a margem do bloco e uma linha por aviso do histórico.
+        let history_height = match self
+            .current_request()
+            .map_or(0, |id| self.history_notices(id, cx).len())
+        {
+            0 => 0.,
+            count => 10. + 18. * count as f32,
+        };
         let extra = px(24.
             * (usize::from(missing_url)
                 + usize::from(has_method_error)
-                + usize::from(has_draft_notice)) as f32
-            + banner_height);
+                + usize::from(has_draft_notice)
+                + curl_lines) as f32
+            + banner_height
+            + history_height);
         let title_height = if client_decorated {
             TITLE_BAR_HEIGHT
         } else {

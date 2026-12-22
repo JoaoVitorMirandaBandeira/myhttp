@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -118,7 +119,11 @@ pub struct MigrationPlan {
 pub struct MigrationOutcome {
     pub migrated_count: usize,
     pub skipped_count: usize,
+    /// Cópia do workspace anterior, com os valores em claro. `None` se nada foi gravado.
+    pub backup: Option<PathBuf>,
     pub backup_guidance: BackupGuidance,
+    /// Falha ao sincronizar o diretório depois da troca. A migração já está aplicada.
+    pub sync_error: Option<String>,
 }
 
 struct FoundSecret {
@@ -162,6 +167,8 @@ pub fn plan_workspace_migration(
 }
 
 /// Grava os segredos aprovados no cofre e substitui os valores por referências de forma atômica.
+///
+/// Antes de substituir o arquivo, guarda os bytes originais num backup privado ao lado dele.
 pub fn apply_workspace_migration(
     workspace_path: &Path,
     selected_ids: Option<&BTreeSet<String>>,
@@ -190,6 +197,7 @@ pub fn apply_workspace_migration(
     let (found, _) = scan_workspace(&document)?;
 
     let mut written = Vec::new();
+    let mut backup = None;
     let update = (|| {
         let mut skipped = 0;
         for item in found {
@@ -222,6 +230,8 @@ pub fn apply_workspace_migration(
                 .map_err(|err| SecretError::Backend(err.to_string()))?;
             temp.write_all(b"\n")?;
             temp.as_file().sync_all()?;
+            backup = Some(write_backup(&canonical, directory, &original)?);
+            File::open(directory)?.sync_all()?;
             if fs::read(&canonical)? != original {
                 return Err(SecretError::WorkspaceChanged);
             }
@@ -235,19 +245,92 @@ pub fn apply_workspace_migration(
             for id in &written {
                 let _ = store.delete(id);
             }
+            // O workspace não mudou: a cópia só deixaria mais um arquivo com os valores em claro.
+            if let Some(path) = &backup {
+                let _ = fs::remove_file(path);
+            }
             return Err(error);
         }
     };
     let migrated_count = written.len();
-    if migrated_count > 0 {
-        File::open(directory)?.sync_all()?;
-    }
+    // A troca já aconteceu: falhar aqui não desfaz nada, então a falha vira aviso.
+    let sync_error = if migrated_count > 0 {
+        File::open(directory)
+            .and_then(|dir| dir.sync_all())
+            .err()
+            .map(|error| error.to_string())
+    } else {
+        None
+    };
 
     Ok(MigrationOutcome {
         migrated_count,
         skipped_count,
+        backup,
         backup_guidance: build_backup_guidance(Some(&canonical)),
+        sync_error,
     })
+}
+
+/// Caminho do backup de número `number`: `.bak`, depois `.2.bak`, `.3.bak`...
+fn backup_path(workspace: &Path, number: u32) -> PathBuf {
+    if number == 1 {
+        adjacent_path(workspace, ".bak")
+    } else {
+        adjacent_path(workspace, &format!(".{number}.bak"))
+    }
+}
+
+/// Grava os bytes originais em um arquivo `0600` novo, sem sobrescrever backups anteriores.
+fn write_backup(workspace: &Path, directory: &Path, original: &[u8]) -> io::Result<PathBuf> {
+    let mut temp = NamedTempFile::new_in(directory)?;
+    temp.write_all(original)?;
+    temp.as_file().sync_all()?;
+    let mut number = 1;
+    loop {
+        let path = backup_path(workspace, number);
+        match temp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                temp = error.file;
+                number += 1;
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
+}
+
+/// Backups `.N.bak` existentes, em ordem, mesmo que os anteriores já tenham sido apagados.
+fn numbered_backups(workspace: &Path) -> Vec<PathBuf> {
+    // Compara bytes: o nome do workspace pode não ser UTF-8, e os backups continuam listáveis.
+    let Some(name) = workspace.file_name().map(OsStr::as_bytes) else {
+        return Vec::new();
+    };
+    let directory = workspace
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut numbers: Vec<u32> = fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name();
+            let digits = file
+                .as_bytes()
+                .strip_prefix(name)?
+                .strip_prefix(b".")?
+                .strip_suffix(b".bak")?;
+            let digits = std::str::from_utf8(digits).ok()?;
+            let number: u32 = digits.parse().ok()?;
+            (number >= 2 && number.to_string() == digits).then_some(number)
+        })
+        .collect();
+    numbers.sort_unstable();
+    numbers
+        .into_iter()
+        .map(|number| backup_path(workspace, number))
+        .collect()
 }
 
 fn new_keyring_id() -> io::Result<String> {
@@ -391,7 +474,9 @@ impl Scan {
         let masked_preview = if target.header_line.is_some() {
             "••••".to_owned()
         } else {
-            mask_secret_str(raw)
+            // Caracteres de controle não podem chegar à tela: saem antes de contar e mascarar.
+            let visible: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+            mask_secret_str(&visible)
         };
         self.found.push(FoundSecret {
             candidate: MigrationCandidate {
@@ -642,6 +727,7 @@ fn build_backup_guidance(workspace_path: Option<&Path>) -> BackupGuidance {
                 legacy_backups.push(candidate);
             }
         }
+        legacy_backups.extend(numbered_backups(path));
     }
     let summary = if legacy_backups.is_empty() {
         "Backups antigos (como workspace.json.v1.bak) preservam valores em texto claro se existirem.".to_owned()
@@ -654,7 +740,7 @@ fn build_backup_guidance(workspace_path: Option<&Path>) -> BackupGuidance {
     let steps = vec![
         "1. Revise as referências propostas e confirme que o cofre do sistema está disponível antes de gravar.".to_owned(),
         "2. Após migrar, valide o envio das requisições principais antes de descartar qualquer backup.".to_owned(),
-        "3. Remova com segurança arquivos `.v1.bak` antigos se não precisar mais reverter para a versão anterior, pois eles mantêm valores antigos em texto claro.".to_owned(),
+        "3. Remova com segurança os arquivos `.v1.bak`, `.bak` e `.N.bak` se não precisar mais reverter, pois eles mantêm valores em texto claro.".to_owned(),
         "4. Se algum backup antigo tiver sido compartilhado ou copiado para fora da máquina, considere rotacionar os tokens envolvidos.".to_owned(),
     ];
     BackupGuidance {

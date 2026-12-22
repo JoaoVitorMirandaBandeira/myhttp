@@ -468,9 +468,9 @@ fn what_cannot_be_saved_does_not_become_a_draft() {
     let bytes = fs::read(dir.file()).unwrap();
     let mut graphql = changed(&store, (0, 0));
     graphql.form.body_kind = BodyKind::GraphQl;
-    let mut disabled = changed(&store, (0, 1));
-    disabled.form.headers[0].enabled = false;
-    let states = store.store_drafts(&[graphql, disabled]).unwrap();
+    let mut nameless = changed(&store, (0, 1));
+    nameless.form.headers[0].key.clear();
+    let states = store.store_drafts(&[graphql, nameless]).unwrap();
     assert!(
         states
             .iter()
@@ -714,4 +714,81 @@ fn a_draft_keeps_references_and_the_authentication_already_saved() {
     assert_eq!(draft.auth_value, "{{token}}");
     assert!(draft.headers.contains("Bearer {{token}}"));
     assert!(draft.headers.contains("myhttp-secret://env/KEY"));
+}
+
+#[test]
+fn a_draft_redacts_a_literal_mixed_with_references() {
+    let (dir, mut store) = opened();
+    let mut tab = changed(&store, (0, 1));
+    tab.form.auth = AuthType::Bearer;
+    tab.form.token = "Bearer literal-um{{x}}".into();
+    tab.form.headers = vec![
+        Row::new("Authorization", "Bearer literal-dois{{x}}"),
+        Row::new("X-Api-Key", "{{a}}literal-tres{{b}}"),
+        Row::new("X-Auth-Token", "literal-quatro myhttp-secret://env/KEY"),
+        Row::new("Proxy-Authorization", "basic {{x}}"),
+        Row::new("X-Secret", "{{a}} {{b}}"),
+    ];
+    let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    assert!(matches!(states[0], DraftState::Redacted(_)), "{states:?}");
+
+    let bytes = fs::read_to_string(dir.file()).unwrap();
+    assert!(!bytes.contains("literal-"), "{bytes}");
+    let draft = &store.workspace().list_drafts().unwrap()[0].request;
+    assert_eq!(draft.auth_value, "");
+    assert!(draft.headers.contains("Proxy-Authorization: basic {{x}}"));
+    assert!(draft.headers.contains("X-Secret: {{a}} {{b}}"));
+}
+
+#[test]
+fn saving_a_recovered_tab_keeps_the_redacted_credentials_still_empty() {
+    // Sem mudança, com o tipo trocado e com o cabeçalho removido.
+    for (kind, remove_header) in [
+        (AuthType::Bearer, false),
+        (AuthType::Basic, false),
+        (AuthType::None, true),
+    ] {
+        let (dir, mut store) = opened();
+        let mut next = store.workspace().clone();
+        next.collections[0].requests[1].auth_type = AuthType::Bearer;
+        next.collections[0].requests[1].auth_value = "token-antigo".into();
+        next.collections[0].requests[1].headers = "X-Api-Key: chave-antiga".into();
+        store.write(next).unwrap();
+
+        let mut tab = edit(Some((0, 1)), form_at(&store, 0, 1));
+        tab.form.token = "token-novo".into();
+        tab.form.headers = vec![Row::new("X-Api-Key", "chave-nova")];
+        store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+
+        let (mut store, mut tab, _) = recovered_tab(&dir);
+        tab.form.auth = kind;
+        if remove_header {
+            tab.form.headers = Vec::new();
+        }
+        let outcome = store.save_edit(&tab, Active::Keep).unwrap();
+        assert_eq!(outcome.notice.is_some(), !remove_header, "{kind:?}");
+        let saved = &store.workspace().collections[0].requests[1];
+        let token = if kind == AuthType::Bearer {
+            "token-antigo"
+        } else {
+            ""
+        };
+        assert_eq!(saved.auth_value, token, "{kind:?}");
+        let headers = if remove_header {
+            ""
+        } else {
+            "X-Api-Key: chave-antiga"
+        };
+        assert_eq!(saved.headers, headers, "{kind:?}");
+
+        // Com os campos mostrando o que foi mantido, salvar de novo não apaga.
+        let mut again = edit(Some((0, 1)), form_at(&store, 0, 1));
+        again.form.url = "http://localhost/outra".into();
+        again.form.params = Vec::new();
+        let outcome = store.save_edit(&again, Active::Keep).unwrap();
+        assert_eq!(outcome.notice, None);
+        let saved = &store.workspace().collections[0].requests[1];
+        assert_eq!(saved.auth_value, token, "{kind:?}");
+        assert_eq!(saved.headers, headers, "{kind:?}");
+    }
 }
