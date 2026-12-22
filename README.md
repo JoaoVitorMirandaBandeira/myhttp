@@ -41,7 +41,7 @@ A janela Rust tem um pacote `.deb` para Ubuntu 24.04. Veja [como instalar, atual
 
 O [estudo de mercado](docs/pesquisa-de-mercado.md) reúne as referências de Postman, Insomnia, Bruno e OpenAPI. O [backlog](docs/backlog.md) detalha prioridades, dependências e critérios de aceite. A [arquitetura](docs/arquitetura-rust.md) descreve a migração. A [referência de desempenho](docs/desempenho.md) registra os comandos de smoke e benchmark do motor. A [especificação de design](docs/design/workspace.md) define a nova área de trabalho.
 
-### Protótipo de layout em Rust
+### Janela em Rust
 
 Para instalar o **myhttp** com ícone no menu de aplicativos do Linux, execute na raiz do repositório com Python 3 e Cargo disponíveis:
 
@@ -51,17 +51,15 @@ python3 tools/install_desktop.py
 
 O comando instala para a sua conta e pode ser repetido para atualizar o executável. Depois, procure **myhttp** no menu de aplicativos. Na janela, arraste a barra de título para mover e as bordas ou os cantos para redimensionar.
 
-Também é possível abrir o protótipo Rust pelo terminal em uma sessão gráfica Linux:
+Também é possível abrir a janela pelo terminal em uma sessão gráfica Linux:
 
 ```sh
 CARGO_TARGET_DIR=target/desktop-prototype cargo run --locked --manifest-path prototypes/desktop/Cargo.toml
 ```
 
-Abra requisições pela árvore de coleções e alterne entre elas pelas abas. Edite parâmetros e cabeçalhos diretamente na tabela ou use **Edição em lote**. Clique em **Enviar** para simular uma resposta e revisite a requisição no **Histórico**. Em uma janela larga, use **Lado a lado** no rodapé. Em janelas estreitas, os painéis ficam empilhados e o trilho abre as coleções.
+Na árvore lateral, crie coleções, pastas e requisições e use o menu de contexto para renomear, duplicar, mover, reordenar ou excluir. Abra requisições, ambientes e configurações de coleção ou pasta em abas. Edite parâmetros e cabeçalhos na tabela ou use **Edição em lote**. Em **Ambientes**, edite as variáveis de cada ambiente e escolha o ativo; em **Autorização** da requisição e em **Variáveis e autenticação** de coleções e pastas, escolha Herdar, Bearer, Basic ou API key no cabeçalho ou na URL. Clique em **Enviar** e reabra a requisição pelo **Histórico**. Em uma janela larga, use **Lado a lado** no rodapé. Em janelas estreitas, os painéis ficam empilhados e o trilho abre as seções.
 
-Em **Consultar conta**, envie com **Local** para ver um 200, com **Produção** para ver um 401 e sem ambiente para ver um erro de variável. Use **Ctrl+Enter** para enviar ou cancelar e **Ctrl+N** para criar um rascunho. O protótipo usa dados de demonstração em memória.
-
-Para testar uma requisição real, abra **Nova requisição** e alterne **Modo: simulação** para **Modo: HTTP real** na barra superior. Use o método **GET**, deixe o corpo como **Nenhum** e informe a URL do seu servidor, por exemplo `http://127.0.0.1:8080/`. Clique em **Enviar**. A janela mostra status, versão HTTP, cabeçalhos e corpo. **Cancelar** interrompe o envio, e **Salvar corpo** grava a resposta completa quando ela cabe no limite do transporte.
+Por padrão, o workspace fica em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/desktop.json`. Sem esse arquivo, a janela abre com a coleção de exemplos **Demo API** e os ambientes **Local** e **Produção**, e grava no primeiro salvamento. O modo de simulação continua disponível e vem selecionado. No modo de simulação, **Consultar conta** retorna 200 com **Local**; **Produção** não define `token` e mostra erro de variável, como acontece sem ambiente. Alterne para **Modo: HTTP real** na barra superior para enviar a uma URL de verdade, como `http://127.0.0.1:8080/`, com o método e os campos que precisar. A janela mostra status, versão HTTP, cabeçalhos e corpo. Use **Ctrl+Enter** para enviar ou cancelar e **Ctrl+N** para criar um rascunho. **Cancelar** interrompe o envio, e **Salvar corpo** grava a resposta completa quando ela cabe no limite do transporte.
 
 ### Núcleo e ferramentas Rust
 
