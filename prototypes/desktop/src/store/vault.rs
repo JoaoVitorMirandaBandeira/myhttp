@@ -184,8 +184,7 @@ pub struct Outgoing {
 pub struct Prepared {
     pub request: PreparedRequest,
     pub upload: Option<PreparedUpload>,
-    pub auth: EffectiveAuth,
-    /// O que o painel de 401 e 403 mascara, inclusive tudo o que veio do cofre.
+    /// Credenciais do envio, inclusive tudo o que veio do cofre. O histórico e a tela Detalhes as mascaram.
     pub credentials: Vec<String>,
     /// Valor das variáveis sensíveis, onde quer que apareçam. Só para mascarar o que se mostra.
     pub secrets: Vec<String>,
@@ -275,7 +274,6 @@ impl Outgoing {
         Ok(Prepared {
             request,
             upload,
-            auth: self.auth.clone(),
             credentials,
             secrets: self.secrets.clone(),
             redactor,
