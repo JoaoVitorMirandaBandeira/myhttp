@@ -157,7 +157,11 @@ fn an_upload_saved_in_the_file_is_reported_as_omitted() {
     edit.base = Some(request);
     let copied = store.copy_curl(&edit, &screen(&store)).expect("cópia");
     assert!(!copied.command.contains(SECRET), "{}", copied.command);
-    assert!(has(&copied.warnings, "upload"), "{:?}", copied.warnings);
+    assert!(
+        has(&copied.warnings, "ficou fora do comando"),
+        "{:?}",
+        copied.warnings
+    );
 }
 
 #[test]
@@ -187,18 +191,62 @@ fn inherited_authentication_is_reported_only_when_there_is_a_rule() {
 }
 
 #[test]
-fn what_the_form_cannot_represent_is_refused_without_a_command() {
+fn an_unreadable_scope_still_reports_the_inherited_authentication() {
     let (_dir, store) = plain();
     let mut form = form_at(&store, 0, 0);
-    form.headers = vec![Row {
-        enabled: false,
-        ..row("X-A", "1")
-    }];
-    let error = store
-        .copy_curl(&edit(Some((0, 0)), form), &screen(&store))
-        .expect_err("linha desativada");
-    assert!(error.contains("desativada"), "{error}");
+    form.auth = AuthType::Inherit;
+    // Duas variáveis com o mesmo nome: o ambiente não pode ser lido.
+    let mut bad = screen(&store);
+    let environment = bad.environment.as_mut().expect("ambiente");
+    let variable = environment.variables[0].clone();
+    environment.variables.push(variable);
+    let copied = store
+        .copy_curl(&edit(Some((0, 0)), form.clone()), &bad)
+        .expect("cópia");
+    assert!(
+        !copied.command.contains("Authorization"),
+        "{}",
+        copied.command
+    );
+    assert!(
+        has(&copied.warnings, "não foram conferidas"),
+        "{:?}",
+        copied.warnings
+    );
+    assert!(has(&copied.warnings, "herdada"), "{:?}", copied.warnings);
 
+    // Sem herança, o aviso sobre ela não aparece.
+    form.auth = AuthType::None;
+    let copied = store
+        .copy_curl(&edit(Some((0, 0)), form), &bad)
+        .expect("cópia");
+    assert!(
+        has(&copied.warnings, "não foram conferidas"),
+        "{:?}",
+        copied.warnings
+    );
+    assert!(!has(&copied.warnings, "herdada"), "{:?}", copied.warnings);
+}
+
+#[test]
+fn disabled_rows_stay_out_of_the_command() {
+    let (_dir, store) = plain();
+    let mut form = form_at(&store, 0, 0);
+    let off = |key: &str| Row {
+        enabled: false,
+        ..row(key, SECRET)
+    };
+    form.headers = vec![row("X-A", "1"), off("X-Fora")];
+    form.params.push(off("fora"));
+    let copied = copy(&store, form);
+    assert!(copied.command.contains("X-A"), "{}", copied.command);
+    assert!(!copied.command.contains("ora"), "{}", copied.command);
+    assert!(!copied.command.contains(SECRET), "{}", copied.command);
+}
+
+#[test]
+fn what_the_form_cannot_represent_is_refused_without_a_command() {
+    let (_dir, store) = plain();
     let mut form = form_at(&store, 0, 0);
     form.url = "file:///etc/passwd".into();
     form.params = Vec::new();

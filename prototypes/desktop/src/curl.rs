@@ -12,12 +12,21 @@ use crate::{
     theme::*,
 };
 
-/// `None` quando o texto não é um comando cURL e a colagem segue normal.
+/// `None` quando o texto não é um comando cURL e a colagem segue normal. Comentários antes
+/// do comando são pulados, como no importador, e `/usr/bin/curl` também vale.
 fn read(text: &str) -> Option<Result<CurlImport, CurlError>> {
-    text.trim_start()
-        .strip_prefix("curl")
-        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        .then(|| import_curl(text))
+    let mut command = text.trim_start();
+    while let Some(comment) = command.strip_prefix('#') {
+        command = comment
+            .split_once('\n')
+            .map_or("", |(_, rest)| rest)
+            .trim_start();
+    }
+    let (program, rest) = command.split_once(char::is_whitespace)?;
+    // Uma URL que termina em `/curl` não é o programa: ela tem `://` ou fica sem argumentos.
+    let is_curl = program == "curl"
+        || (program.ends_with("/curl") && !program.contains("://") && !rest.trim().is_empty());
+    is_curl.then(|| import_curl(text))
 }
 
 /// O formulário não tem nada além do que uma requisição nova já traz. O nome não conta,
@@ -253,6 +262,27 @@ mod tests {
             "curl.exemplo.test/caminho",
             "https://curl.se",
             "$ curl https://exemplo.test",
+        ] {
+            assert!(read(text).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_or_a_comment_before_the_command_is_taken_from_the_paste() {
+        for command in [
+            "/usr/bin/curl https://exemplo.test",
+            "# o comando d'água\n\ncurl https://exemplo.test",
+            "# só um comentário\n\n  /usr/bin/curl -I https://exemplo.test",
+        ] {
+            let (request, _) = import(command);
+            assert_eq!(request.url, "https://exemplo.test", "{command:?}");
+        }
+        for text in [
+            "https://exemplo.test/curl\n",
+            "{{base}}/curl\n",
+            "# só comentário",
+            "# nota\nhttps://exemplo.test",
+            "/usr/bin/curly https://exemplo.test",
         ] {
             assert!(read(text).is_none(), "{text:?}");
         }

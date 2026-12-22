@@ -957,6 +957,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "myhttp-history"
+version = "0.2.0"
+dependencies = [
+ "myhttp-core",
+ "myhttp-secrets",
+ "myhttp-transport",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "myhttp-oauth"
 version = "0.2.0"
 dependencies = [
