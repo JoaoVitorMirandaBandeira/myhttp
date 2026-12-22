@@ -63,9 +63,69 @@ pub struct VariableFragment {
     pub query: String,
 }
 
-/// Acha o `{{` aberto mais próximo antes do cursor. Um `}}` entre ele e o cursor já
-/// fechou a referência.
-pub fn variable_fragment(text: &str, cursor: usize) -> Option<VariableFragment> {
+fn editor_variable_name(name: &str) -> bool {
+    is_variable_name(name) && !name.contains([',', '[', ']', ':'])
+}
+
+/// O `}}` só pode ser reaproveitado se as chaves de objetos/arrays antes da referência
+/// ainda tiverem fechamento suficiente depois dele; senão ele fecha o JSON, não a variável.
+fn editor_closer_is_reference(text: &str, start: usize, close_end: usize) -> bool {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut pending = Vec::new();
+    let bytes = text.as_bytes();
+    for &byte in &bytes[..start] {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => pending.push(b'}'),
+            b'[' => pending.push(b']'),
+            b'}' | b']' if pending.last() == Some(&byte) => {
+                pending.pop();
+            }
+            _ => {}
+        }
+    }
+    if pending.is_empty() {
+        return true;
+    }
+    for &byte in &bytes[close_end..] {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => pending.push(b'}'),
+            b'[' => pending.push(b']'),
+            b'}' | b']' if pending.last() == Some(&byte) => {
+                pending.pop();
+                if pending.is_empty() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn variable_fragment_with(text: &str, cursor: usize, editor: bool) -> Option<VariableFragment> {
     if cursor > text.len() || !text.is_char_boundary(cursor) {
         return None;
     }
@@ -81,7 +141,17 @@ pub fn variable_fragment(text: &str, cursor: usize) -> Option<VariableFragment> 
             // Nome vazio ou só com espaços (`{{|}}`) também é absorvido: escolher põe `{{nome}}`.
             let candidate = format!("{}{}", typed, &tail[..close]);
             let candidate = candidate.trim();
-            if candidate.is_empty() || is_variable_name(candidate) {
+            let closes_reference = if editor {
+                editor_closer_is_reference(text, start, cursor + close + 2)
+            } else {
+                true
+            };
+            let named = if editor {
+                candidate.is_empty() || editor_variable_name(candidate)
+            } else {
+                candidate.is_empty() || is_variable_name(candidate)
+            };
+            if named && closes_reference {
                 cursor + close + 2
             } else {
                 cursor
@@ -94,6 +164,17 @@ pub fn variable_fragment(text: &str, cursor: usize) -> Option<VariableFragment> 
         end,
         query: typed.trim().to_owned(),
     })
+}
+
+/// Acha o `{{` aberto mais próximo antes do cursor em campos de uma linha. Um `}}` entre
+/// ele e o cursor já fechou a referência, e um `}}` depois pode ser reaproveitado.
+pub fn variable_fragment(text: &str, cursor: usize) -> Option<VariableFragment> {
+    variable_fragment_with(text, cursor, false)
+}
+
+/// No editor de várias linhas, só reaproveita o `}}` que de fato fecha a referência.
+pub fn variable_fragment_in_editor(text: &str, cursor: usize) -> Option<VariableFragment> {
+    variable_fragment_with(text, cursor, true)
 }
 
 /// Filtra sem diferenciar maiúsculas nem minúsculas.
@@ -126,8 +207,13 @@ pub struct VariableEdit {
     pub cursor: usize,
 }
 
-pub fn apply_variable(text: &str, cursor: usize, name: &str) -> Option<VariableEdit> {
-    let fragment = variable_fragment(text, cursor)?;
+fn apply_variable_with(
+    text: &str,
+    cursor: usize,
+    name: &str,
+    editor: bool,
+) -> Option<VariableEdit> {
+    let fragment = variable_fragment_with(text, cursor, editor)?;
     let inserted = format!("{}{}{}", "{{", name, "}}");
     let mut out = String::with_capacity(text.len() + inserted.len());
     out.push_str(&text[..fragment.start]);
@@ -138,6 +224,14 @@ pub fn apply_variable(text: &str, cursor: usize, name: &str) -> Option<VariableE
         text: out,
         cursor: fragment.start + inserted.len(),
     })
+}
+
+pub fn apply_variable(text: &str, cursor: usize, name: &str) -> Option<VariableEdit> {
+    apply_variable_with(text, cursor, name, false)
+}
+
+pub fn apply_variable_in_editor(text: &str, cursor: usize, name: &str) -> Option<VariableEdit> {
+    apply_variable_with(text, cursor, name, true)
 }
 
 /// Valores comuns para o cabeçalho informado, sem diferenciar maiúsculas.
@@ -535,7 +629,13 @@ impl Workbench {
         let text = target.value(cx);
         let cursor = target.cursor(cx);
         if kind == CompletionKind::Variable {
-            let Some(edit) = apply_variable(&text, cursor, &suggestion.label) else {
+            let edit = match &target {
+                CompletionTarget::Input(_) => apply_variable(&text, cursor, &suggestion.label),
+                CompletionTarget::Editor(_) => {
+                    apply_variable_in_editor(&text, cursor, &suggestion.label)
+                }
+            };
+            let Some(edit) = edit else {
                 self.completion.open = None;
                 cx.notify();
                 return false;
@@ -562,21 +662,12 @@ impl Workbench {
             let len = text.len();
             let label = suggestion.label.clone();
             self.completion.open = None;
-            match &target {
-                CompletionTarget::Input(input) => {
-                    input.update(cx, |state, cx| {
-                        state.set_selected_range(0..len, cx);
-                        state.replace(label.clone(), window, cx);
-                        state.set_selected_range(label.len()..label.len(), cx);
-                    });
-                }
-                CompletionTarget::Editor(editor) => {
-                    editor.update(cx, |state, cx| {
-                        state.set_selected_range(0..len, cx);
-                        state.replace(label.clone(), window, cx);
-                        state.set_selected_range(label.len()..label.len(), cx);
-                    });
-                }
+            if let CompletionTarget::Input(input) = &target {
+                input.update(cx, |state, cx| {
+                    state.set_selected_range(0..len, cx);
+                    state.replace(label.clone(), window, cx);
+                    state.set_selected_range(label.len()..label.len(), cx);
+                });
             }
         }
         // A troca emite Change: a lista fica fechada depois de escolher.
@@ -615,7 +706,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let (text, cursor) = (target.value(cx), target.cursor(cx));
-        let Some(fragment) = variable_fragment(&text, cursor) else {
+        let fragment = match &target {
+            CompletionTarget::Input(_) => variable_fragment(&text, cursor),
+            CompletionTarget::Editor(_) => variable_fragment_in_editor(&text, cursor),
+        };
+        let Some(fragment) = fragment else {
             if self.completion.is_open_for(target.entity_id()) {
                 self.completion.open = None;
                 cx.notify();
@@ -854,8 +949,8 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCEPT_VALUES, apply_variable, filter_items, filter_strs, header_options, matches_query,
-        variable_fragment,
+        ACCEPT_VALUES, apply_variable, apply_variable_in_editor, filter_items, filter_strs,
+        header_options, matches_query, variable_fragment, variable_fragment_in_editor,
     };
 
     #[test]
@@ -956,6 +1051,56 @@ mod tests {
         let cursor = tail.find("ba").unwrap() + 2;
         let edit = apply_variable(tail, cursor, "baseUrl").unwrap();
         assert_eq!(edit.text, "{{baseUrl}} e {{outra}}/contas");
+    }
+
+    #[test]
+    fn editor_variable_selection_preserves_json_closers() {
+        let cases = [
+            (r#"{"a":{"b":{{}}"#, r#"{"a":{"b":{{nome}}}}"#),
+            (r#"{"a":{"b":[{{,2]}}"#, r#"{"a":{"b":[{{nome}},2]}}"#),
+            (
+                r#"{"nome": {{, "idade": 42}"#,
+                r#"{"nome": {{nome}}, "idade": 42}"#,
+            ),
+            (
+                r#"{"nome": {{}}, "idade": 42}"#,
+                r#"{"nome": {{nome}}, "idade": 42}"#,
+            ),
+            (r#"{"a":{"b":{{}}}}"#, r#"{"a":{"b":{{nome}}}}"#),
+            ("{{}}", "{{nome}}"),
+            ("{{nome}}", "{{nome}}"),
+        ];
+        for (text, expected) in cases {
+            let cursor = if text == "{{nome}}" {
+                text.find("no").unwrap() + 2
+            } else {
+                text.find("{{").unwrap() + 2
+            };
+            let fragment = variable_fragment_in_editor(text, cursor).unwrap();
+            assert_eq!(
+                fragment.query,
+                if text == "{{nome}}" { "no" } else { "" },
+                "{text}"
+            );
+            let edit = apply_variable_in_editor(text, cursor, "nome").unwrap();
+            assert_eq!(edit.text, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn one_line_fields_keep_reusing_the_closing_braces() {
+        // Fora do editor de corpo, nada muda: o próximo `}}` ainda é reaproveitado.
+        let text = r#"{"a":{"b":{{}}"#;
+        let cursor = text.find("{{").unwrap() + 2;
+        let edit = apply_variable(text, cursor, "nome").unwrap();
+        assert_eq!(edit.text, r#"{"a":{"b":{{nome}}"#);
+
+        let footer = "{{nome}}";
+        let cursor = footer.find("no").unwrap() + 2;
+        let edit = apply_variable(footer, cursor, "nome").unwrap();
+        assert_eq!(edit.text, "{{nome}}");
+        let fragment = variable_fragment(footer, cursor).unwrap();
+        assert_eq!(fragment.end, footer.len());
     }
 
     #[test]

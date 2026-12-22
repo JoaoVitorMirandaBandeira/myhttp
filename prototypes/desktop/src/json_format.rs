@@ -6,6 +6,8 @@ use crate::environments::resolve;
 
 /// Único espaço em branco que o JSON aceita; U+00A0 e afins são conteúdo.
 const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+/// Acima disto a colagem não é formatada na thread da interface.
+pub const MAX_PASTED_FORMAT_BYTES: usize = 256 * 1024;
 
 /// Erro retornado quando um texto JSON com `{{variáveis}}` não pode ser formatado com segurança.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +147,9 @@ pub fn format_pasted_json(
     selection: std::ops::Range<usize>,
     pasted: &str,
 ) -> Option<String> {
+    if pasted.len() > MAX_PASTED_FORMAT_BYTES {
+        return None;
+    }
     let target_is_free =
         existing.is_empty() || (selection.start == 0 && selection.end == existing.len());
     if !target_is_free || pasted.trim_matches(JSON_WHITESPACE).is_empty() {
@@ -492,6 +497,26 @@ mod tests {
         assert_eq!(format_pasted_json("", 0..0, r#"{"a":{{x}}{{y}}}"#), None);
         // Já formatado não precisa trocar.
         assert_eq!(format_pasted_json("", 0..0, &formatted), None);
+    }
+
+    #[test]
+    fn leaves_pasted_json_unformatted_above_256_kib() {
+        let json_of_len = |len: usize| {
+            let prefix = "{\"a\":\"";
+            let suffix = "\"}";
+            format!(
+                "{prefix}{}{suffix}",
+                "x".repeat(len - prefix.len() - suffix.len())
+            )
+        };
+        let at_limit = json_of_len(MAX_PASTED_FORMAT_BYTES);
+        let formatted = format_pasted_json("", 0..0, &at_limit).unwrap();
+        assert!(formatted.starts_with("{\n    \"a\": \""));
+        assert!(formatted.len() > at_limit.len());
+
+        let above_limit = json_of_len(MAX_PASTED_FORMAT_BYTES + 1);
+        assert_eq!(format_pasted_json("", 0..0, &above_limit), None);
+        assert_eq!(format_pasted_json("", 0..0, &format!("{at_limit} ")), None);
     }
 
     #[test]
