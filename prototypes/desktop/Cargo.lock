@@ -4204,10 +4204,29 @@ dependencies = [
  "gpui-kit",
  "http",
  "myhttp-core",
+ "myhttp-oauth",
  "myhttp-secrets",
  "myhttp-transport",
  "regex",
  "serde_json",
+ "url",
+]
+
+[[package]]
+name = "myhttp-oauth"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "http",
+ "myhttp-core",
+ "myhttp-secrets",
+ "myhttp-transport",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
  "url",
 ]
 

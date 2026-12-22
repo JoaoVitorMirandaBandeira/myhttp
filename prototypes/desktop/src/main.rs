@@ -8,6 +8,8 @@ mod import;
 mod inspection;
 mod json_format;
 mod live_http;
+mod oauth;
+mod oauth_flow;
 mod pairs;
 mod response;
 mod scope_tab;
@@ -612,6 +614,7 @@ struct Workbench {
     live_http: bool,
     stacked_panels: [StackedPanel; RequestTab::ALL.len()],
     history: VecDeque<HistoryEntry>,
+    oauth: oauth::OAuthPanel,
     _filter_subscription: Subscription,
     _shortcut_subscription: Subscription,
 }
@@ -644,8 +647,10 @@ impl Workbench {
             }
             let _ = workbench.update(cx, |this, cx| {
                 let search_focused = this.filter.read(cx).focus_handle(cx).is_focused(window);
+                // Os atalhos das abas não valem com a tela de OAuth no lugar delas.
+                let covered = this.dialog.is_some() || this.oauth.visible;
                 if let Some(shortcut) =
-                    workspace_shortcut(&event.keystroke, this.dialog.is_some(), search_focused)
+                    workspace_shortcut(&event.keystroke, covered, search_focused)
                 {
                     this.tree.close_menu();
                     this.environment_popup = None;
@@ -704,6 +709,7 @@ impl Workbench {
                 resized: false,
             }),
             history: VecDeque::new(),
+            oauth: oauth::OAuthPanel::default(),
             _filter_subscription: filter_subscription,
             _shortcut_subscription: shortcuts,
         };
@@ -823,6 +829,7 @@ impl Workbench {
             self.discard_custom_method(id);
         }
         self.active = Some(key);
+        self.oauth.visible = false;
         self.tab_scroll.scroll_to_item(position);
         self.narrow_sidebar = false;
         self.environment_popup = None;
@@ -1899,6 +1906,7 @@ impl Workbench {
             .gap_3()
             .child(self.auth_editor(TabKey::Request(id), &self.drafts[id].auth, cx))
             .child(self.effective_rule(id, cx))
+            .child(self.oauth_entry(cx))
             .child(div().text_size(px(12.)).text_color(rgb(TEXT_MUTED)).child(
                 "A regra em vigor substitui um cabeçalho ou parâmetro de mesmo nome \
                          informado na requisição.",
@@ -2085,6 +2093,11 @@ impl Render for Workbench {
                 if this.dismiss_menu(window, cx) {
                     return;
                 }
+                if this.oauth.visible {
+                    this.oauth.visible = false;
+                    cx.notify();
+                    return;
+                }
                 if let Some(id) = this.current_request()
                     && this.drafts[id].editing_custom_method
                 {
@@ -2138,8 +2151,9 @@ impl Render for Workbench {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(self.open_requests(cx))
+                            .children((!self.oauth.visible).then(|| self.open_requests(cx)))
                             .child(match self.active {
+                                _ if self.oauth.visible => self.oauth_screen(cx).into_any_element(),
                                 None => div()
                                     .flex_1()
                                     .flex()
