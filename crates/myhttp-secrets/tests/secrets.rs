@@ -434,6 +434,40 @@ fn failed_migration_removes_vault_items_and_leaves_no_backup() {
 }
 
 #[test]
+fn numbered_backups_stay_listed_when_the_workspace_name_is_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(OsStr::from_bytes(b"workspace-\xff.json"));
+    std::fs::write(&path, b"{}").unwrap();
+    let second = path.with_file_name(OsStr::from_bytes(b"workspace-\xff.json.2.bak"));
+    let third = path.with_file_name(OsStr::from_bytes(b"workspace-\xff.json.3.bak"));
+    std::fs::write(&second, b"{}").unwrap();
+    std::fs::write(&third, b"{}").unwrap();
+
+    let plan = plan_workspace_migration(b"{}", Some(&path)).unwrap();
+    assert_eq!(plan.backup_guidance.legacy_backups, [second, third]);
+}
+
+#[test]
+fn masked_preview_leaves_out_control_characters() {
+    let bytes = serde_json::to_vec(&json!({
+        "environments": [{"id": "dev", "variables": {
+            "token": "sintetico-token-abcd\u{1b}WX\tYZ"
+        }}]
+    }))
+    .unwrap();
+    let plan = plan_workspace_migration(&bytes, None).unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(plan.candidates[0].masked_preview, "••••WXYZ");
+}
+
+#[test]
 fn migration_gives_repeated_ids_distinct_and_stable_candidates() {
     let dir = tempfile::tempdir().unwrap();
     let workspace_path = dir.path().join("workspace.json");
