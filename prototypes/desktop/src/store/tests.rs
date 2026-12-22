@@ -6,6 +6,31 @@ use std::{
 
 use super::*;
 
+mod organize;
+
+impl Store {
+    /// Salva um formulário direto numa posição, como uma aba sem rascunho recuperado.
+    fn save_request(
+        &mut self,
+        slot: Option<(usize, usize)>,
+        form: &Form,
+        active: Active,
+    ) -> Result<(usize, usize), String> {
+        self.save_edit(&edit(slot, form.clone()), active)
+    }
+}
+
+fn edit(slot: Option<(usize, usize)>, form: Form) -> Edit {
+    Edit {
+        draft_id: "d1".into(),
+        slot,
+        request_id: new_id(),
+        collection_id: None,
+        base: None,
+        form,
+    }
+}
+
 /// Diretório temporário próprio de cada teste.
 struct TempDir(PathBuf);
 

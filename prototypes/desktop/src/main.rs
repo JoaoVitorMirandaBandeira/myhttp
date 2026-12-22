@@ -1,20 +1,20 @@
 mod body;
 mod demo;
+mod dialog;
 mod environments;
 mod json_format;
 mod live_http;
 mod pairs;
 mod response;
+mod session;
 mod store;
 mod theme;
+mod tree;
 
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet, VecDeque},
-    fmt,
-};
+use std::{borrow::Cow, collections::VecDeque, fmt};
 
 use body::{BodyDraft, BodyKind};
+use dialog::{Dialog, NameTarget};
 use environments::{Environment, EnvironmentPopup, mask_token, resolve};
 use gpui_kit::{
     assets::IconName,
@@ -35,7 +35,8 @@ use gpui_kit::{
 };
 use pairs::{PairEditor, PairKind};
 use response::{HistoryEntry, ResponseState, ResponseTab, ResponseView};
-use store::{Active, AuthChoice, Form, Node, Store};
+use store::{Active, AuthChoice, Form, Store};
+use tree::TreeState;
 
 use theme::*;
 
@@ -251,9 +252,21 @@ struct Draft {
     name: Entity<InputState>,
     /// Posição (coleção, requisição) no arquivo; ausente até o primeiro salvamento.
     slot: Option<(usize, usize)>,
-    /// Requisição nova que já aparece na árvore.
-    in_tree: bool,
+    /// ID do rascunho desta aba no arquivo.
+    draft_id: String,
+    /// ID que a requisição ainda não salva terá.
+    request_id: String,
+    /// Coleção de destino da requisição não salva; sem ela, a primeira.
+    collection_id: Option<String>,
+    /// Requisição do rascunho recuperado, até salvar ou descartar.
+    base: Option<myhttp_core::Request>,
     dirty: bool,
+    /// Houve edição; uma requisição nova intocada não vira rascunho.
+    edited: bool,
+    /// Excluída ou descartada. Continua na lista porque o índice identifica a aba.
+    removed: bool,
+    /// Por que a edição não está guardada como rascunho.
+    draft_notice: Option<String>,
     _name_subscription: Subscription,
     method: HttpMethod,
     method_select: MethodSelectState,
@@ -288,9 +301,17 @@ impl Draft {
         let form = store::form_from_request(request);
         let preserved_auth = store::preserved_auth(request.auth_type);
         let name = cx.new(|cx| InputState::new(window, cx).default_value(form.name.clone()));
-        let name_subscription = cx.subscribe(&name, move |this, _, event: &InputEvent, cx| {
+        let name_subscription = cx.subscribe(&name, move |this, name, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.drafts[index].dirty = true;
+                let draft = &this.drafts[index];
+                // Mostrar o nome gravado pela árvore não é uma edição.
+                let saved = draft.slot.is_some_and(|(collection, request)| {
+                    this.store.workspace().collections[collection].requests[request].name
+                        == name.read(cx).value().as_ref()
+                });
+                if draft.dirty || !saved {
+                    this.touch(index, cx);
+                }
                 cx.notify();
             }
         });
@@ -306,8 +327,7 @@ impl Draft {
                 InputEvent::Change => {
                     let url = input.read(cx).value();
                     this.drafts[index].parameters.read_url(&url, window, cx);
-                    this.drafts[index].dirty = true;
-                    cx.notify();
+                    this.touch(index, cx);
                 }
                 InputEvent::PressEnter { .. } if this.active == Some(TabKey::Request(index)) => {
                     this.send(cx)
@@ -351,7 +371,7 @@ impl Draft {
                                 this.drafts[index].editing_custom_method = false;
                                 this.sync_method_select(index, window, cx);
                                 if changed {
-                                    this.drafts[index].dirty = true;
+                                    this.touch(index, cx);
                                 }
                                 cx.notify();
                             }
@@ -369,9 +389,12 @@ impl Draft {
                     InputEvent::PressEnter { .. } => {
                         this.confirm_custom_method(index, window, cx);
                     }
-                    InputEvent::Change if this.drafts[index].method_error.is_some() => {
-                        this.drafts[index].method_error = None;
-                        cx.notify();
+                    InputEvent::Change => {
+                        // Depois de um novo texto, o fechamento volta a avisar.
+                        this.close_warned = false;
+                        if this.drafts[index].method_error.take().is_some() {
+                            cx.notify();
+                        }
                     }
                     _ => {}
                 },
@@ -387,23 +410,27 @@ impl Draft {
                         } else {
                             AuthChoice::Keep
                         };
-                        this.drafts[index].dirty = true;
-                        cx.notify();
+                        this.touch(index, cx);
                     }
                 },
             ),
             cx.subscribe(&token, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.drafts[index].dirty = true;
-                    cx.notify();
+                    this.touch(index, cx);
                 }
             }),
         ];
         Self {
             name,
             slot,
-            in_tree: false,
+            draft_id: store::new_id(),
+            request_id: store::new_id(),
+            collection_id: None,
+            base: None,
             dirty: slot.is_none(),
+            edited: false,
+            removed: false,
+            draft_notice: None,
             _name_subscription: name_subscription,
             method,
             method_select,
@@ -477,12 +504,6 @@ enum TabKey {
     Environment(usize),
 }
 
-/// Busca atual e requisições já abertas, por posição no arquivo.
-struct TreeQuery {
-    filter: String,
-    opened: HashMap<(usize, usize), usize>,
-}
-
 struct StackedPanel {
     state: Entity<ResizableState>,
     preferred: Option<Pixels>,
@@ -506,8 +527,17 @@ struct Workbench {
     section: Section,
     focus: FocusHandle,
     narrow_sidebar: bool,
-    /// Coleções e pastas recolhidas; caminho vazio é a própria coleção.
-    closed_folders: HashSet<(usize, String)>,
+    tree: TreeState,
+    dialog: Option<Dialog>,
+    dialog_focus: FocusHandle,
+    /// Onde estava o foco quando a pergunta de fechar a aba apareceu.
+    return_focus: Option<FocusHandle>,
+    /// Espera do rascunho automático.
+    autosave: Option<Task<()>>,
+    /// Falha ao guardar os rascunhos; fica até uma gravação dar certo.
+    draft_error: Option<String>,
+    /// O fechamento da janela já foi segurado uma vez.
+    close_warned: bool,
     side_by_side: bool,
     live_http: bool,
     stacked_panels: [StackedPanel; 4],
@@ -546,7 +576,13 @@ impl Workbench {
                 return;
             }
             if matches!(key.key.as_str(), "k" | "enter" | "s" | "n" | "w") {
-                let _ = workbench.update(cx, |this, cx| this.shortcut(&key.key, window, cx));
+                let _ = workbench.update(cx, |this, cx| {
+                    // Com uma caixa aberta, a resposta vem antes dos atalhos.
+                    if this.dialog.is_none() {
+                        this.tree.close_menu();
+                        this.shortcut(&key.key, window, cx);
+                    }
+                });
                 cx.stop_propagation();
             }
         });
@@ -582,7 +618,13 @@ impl Workbench {
             section: Section::Collections,
             focus: cx.focus_handle(),
             narrow_sidebar: false,
-            closed_folders: HashSet::new(),
+            tree: TreeState::new(cx),
+            dialog: None,
+            dialog_focus: cx.focus_handle(),
+            return_focus: None,
+            autosave: None,
+            draft_error: None,
+            close_warned: false,
             side_by_side: false,
             live_http: false,
             stacked_panels: std::array::from_fn(|_| StackedPanel {
@@ -594,7 +636,9 @@ impl Workbench {
             _filter_subscription: filter_subscription,
             _shortcut_subscription: shortcuts,
         };
-        if let Some(collection) = first_request {
+        if !workbench.restore_drafts(window, cx)
+            && let Some(collection) = first_request
+        {
             workbench.open_request(collection, 0, window, cx);
         }
         workbench
@@ -609,7 +653,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let slot = Some((collection, request));
-        let index = match self.drafts.iter().position(|draft| draft.slot == slot) {
+        let index = match self
+            .drafts
+            .iter()
+            .position(|draft| !draft.removed && draft.slot == slot)
+        {
             Some(index) => index,
             None => {
                 let index = self.drafts.len();
@@ -637,14 +685,10 @@ impl Workbench {
                 }
             }
             "s" => self.save_current(window, cx),
-            "n" => self.new_request(false, window, cx),
+            "n" => self.new_request(window, cx),
             "w" => {
-                if let Some(index) = self
-                    .open_tabs
-                    .iter()
-                    .position(|key| Some(*key) == self.active)
-                {
-                    self.close_tab(index, cx);
+                if let Some(key) = self.active {
+                    self.request_close(key, window, cx);
                 }
             }
             _ => {}
@@ -686,8 +730,11 @@ impl Workbench {
         cx.notify();
     }
 
-    fn close_tab(&mut self, position: usize, cx: &mut Context<Self>) {
-        let closed = self.open_tabs.remove(position);
+    fn close_tab(&mut self, closed: TabKey, cx: &mut Context<Self>) {
+        let Some(position) = self.open_tabs.iter().position(|key| *key == closed) else {
+            return;
+        };
+        self.open_tabs.remove(position);
         if let TabKey::Request(id) = closed {
             self.discard_custom_method(id);
             if matches!(self.drafts[id].response, ResponseState::Sending(_)) {
@@ -704,16 +751,17 @@ impl Workbench {
         cx.notify();
     }
 
-    fn new_request(&mut self, in_collection: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Requisição ainda sem lugar no arquivo, que só entra nele ao salvar.
+    fn new_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.drafts.len();
-        let mut draft = Draft::new(index, None, &store::new_request(), window, cx);
-        if in_collection {
-            draft.in_tree = true;
-            self.closed_folders.remove(&(0, String::new()));
-        }
+        let draft = Draft::new(index, None, &store::new_request(), window, cx);
         self.drafts.push(draft);
         self.select(index, cx);
-        let name = self.drafts[index].name.clone();
+        self.focus_name(window, cx);
+    }
+
+    fn focus_name(&self, window: &mut Window, _: &mut Context<Self>) {
+        let name = self.draft().name.clone();
         window.on_next_frame(move |window, cx| {
             name.read(cx).focus_handle(cx).focus(window, cx);
         });
@@ -918,9 +966,9 @@ impl Workbench {
 
     fn sidebar(&self, cx: &Context<Self>) -> Div {
         let content = match self.section {
-            Section::Collections => self.collection_tree(cx),
-            Section::Environments => self.environment_list(cx),
-            Section::History => self.history_list(cx),
+            Section::Collections => self.collection_tree(cx).into_any_element(),
+            Section::Environments => self.environment_list(cx).into_any_element(),
+            Section::History => self.history_list(cx).into_any_element(),
         };
         div()
             .flex()
@@ -942,9 +990,28 @@ impl Workbench {
                     .pr_2()
                     .child(
                         div()
+                            .flex_1()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.section.title()),
                     )
+                    .when(self.section == Section::Collections, |heading| {
+                        heading.child(
+                            action("add-collection")
+                                .h(px(28.))
+                                .px_2()
+                                .text_size(px(12.))
+                                .child("+ Coleção")
+                                .accessibility_label("Nova coleção")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.ask_name(
+                                        NameTarget::NewCollection,
+                                        "Nova coleção",
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
                     .when(self.section != Section::History, |heading| {
                         let collections = self.section == Section::Collections;
                         heading.child(
@@ -959,7 +1026,7 @@ impl Workbench {
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if collections {
-                                        this.new_request(true, window, cx);
+                                        this.new_in(None, String::new(), window, cx);
                                     } else {
                                         this.new_environment(window, cx);
                                     }
@@ -977,130 +1044,6 @@ impl Workbench {
                     .pb_3()
                     .child(content),
             )
-    }
-
-    fn collection_tree(&self, cx: &Context<Self>) -> Div {
-        let filter = self.filter.read(cx).value().trim().to_lowercase();
-        let opened: HashMap<_, _> = self
-            .drafts
-            .iter()
-            .enumerate()
-            .filter_map(|(id, draft)| Some((draft.slot?, id)))
-            .collect();
-        let mut unsaved: Vec<_> = self
-            .drafts
-            .iter()
-            .enumerate()
-            .filter(|(_, draft)| draft.in_tree && draft.slot.is_none())
-            .filter(|(_, draft)| draft.name.read(cx).value().to_lowercase().contains(&filter))
-            .map(|(id, draft)| self.draft_row(id, draft, 1, cx))
-            .collect();
-        let query = TreeQuery { filter, opened };
-        let mut rows = Vec::new();
-        for (collection, node) in self.store.tree().iter().enumerate() {
-            // Requisições novas vão para a primeira coleção.
-            let extra = std::mem::take(&mut unsaved);
-            rows.extend(self.folder_rows(collection, node, 0, &query, extra, cx));
-        }
-        // Sem coleção, as novas ficam soltas até o primeiro salvamento.
-        rows.append(&mut unsaved);
-        let empty = rows.is_empty();
-        div().flex().flex_col().children(rows).when(empty, |tree| {
-            tree.child(
-                div()
-                    .p_2()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(if query.filter.is_empty() {
-                        "Nenhuma requisição ainda."
-                    } else {
-                        "Nenhuma requisição encontrada."
-                    }),
-            )
-        })
-    }
-
-    /// Linhas de uma coleção ou pasta. Na busca, some o que não tem resultado.
-    fn folder_rows(
-        &self,
-        collection: usize,
-        node: &Node,
-        depth: usize,
-        query: &TreeQuery,
-        extra: Vec<AnyElement>,
-        cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
-        let filter = query.filter.as_str();
-        let searching = !filter.is_empty();
-        let mut children = Vec::new();
-        for folder in &node.folders {
-            children.extend(self.folder_rows(collection, folder, depth + 1, query, Vec::new(), cx));
-        }
-        for &index in &node.requests {
-            let slot = (collection, index);
-            let request = &self.store.workspace().collections[collection].requests[index];
-            let id = query.opened.get(&slot).copied();
-            let name = id.map_or_else(
-                || SharedString::from(request.name.clone()),
-                |id| self.drafts[id].name.read(cx).value(),
-            );
-            if !name.to_lowercase().contains(filter) {
-                continue;
-            }
-            children.push(match id {
-                Some(id) => self.draft_row(id, &self.drafts[id], depth + 1, cx),
-                None => {
-                    let method = HttpMethod::parse(&request.method)
-                        .unwrap_or_else(|_| HttpMethod(SharedString::new_static("?")));
-                    request_row(
-                        SharedString::from(format!("request-{collection}-{index}")),
-                        name,
-                        &method,
-                        depth + 1,
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_request(collection, index, window, cx)
-                    }))
-                    .into_any_element()
-                }
-            });
-        }
-        children.extend(extra);
-        if searching && children.is_empty() {
-            return Vec::new();
-        }
-        let key = (collection, node.path.clone());
-        let open = searching || !self.closed_folders.contains(&key);
-        let header = tree_button(
-            SharedString::from(format!("folder-{collection}-{}", node.path)),
-            open,
-            node.name.clone(),
-        )
-        .pl(px(8. + 18. * depth as f32))
-        .when(depth == 0, |button| button.font_weight(FontWeight::MEDIUM))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if !this.closed_folders.remove(&key) {
-                this.closed_folders.insert(key.clone());
-            }
-            cx.notify();
-        }));
-        let mut rows = vec![header.into_any_element()];
-        if open {
-            rows.extend(children);
-        }
-        rows
-    }
-
-    fn draft_row(&self, id: usize, draft: &Draft, depth: usize, cx: &Context<Self>) -> AnyElement {
-        request_row(
-            ("draft", id),
-            draft.name.read(cx).value(),
-            &draft.method,
-            depth,
-            self.active == Some(TabKey::Request(id)),
-        )
-        .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx)))
-        .into_any_element()
     }
 
     fn open_requests(&self, cx: &Context<Self>) -> Div {
@@ -1186,8 +1129,8 @@ impl Workbench {
                                     .flex_none()
                                     .child("×")
                                     .accessibility_label(format!("Fechar aba {name}"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.close_tab(position, cx)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.request_close(key, window, cx)
                                     })),
                             )
                     }))
@@ -1198,9 +1141,9 @@ impl Workbench {
                             .text_size(px(18.))
                             .child("+")
                             .accessibility_label("Nova requisição")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.new_request(false, window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.new_request(window, cx)),
+                            ),
                     ),
             )
             .child(div().flex_1())
@@ -1270,11 +1213,11 @@ impl Workbench {
         if let Ok(changed) =
             try_update_method(&mut draft.method, &mut draft.method_error, &candidate)
         {
-            if changed {
-                draft.dirty = true;
-            }
             draft.editing_custom_method = false;
             let select = draft.method_select.clone();
+            if changed {
+                self.touch(index, cx);
+            }
             self.sync_method_select(index, window, cx);
             window.on_next_frame(move |window, cx| {
                 select.update(cx, |state, cx| state.focus(window, cx));
@@ -1285,39 +1228,46 @@ impl Workbench {
 
     fn save_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active {
-            Some(TabKey::Request(id)) => self.save_request(id, window, cx),
+            Some(TabKey::Request(id)) => {
+                self.save_request(id, window, cx);
+            }
             Some(TabKey::Environment(id)) => self.save_environment(id, cx),
             None => self.save_active_environment(cx),
         }
     }
 
-    fn save_request(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Salva a aba e devolve se deu certo.
+    fn save_request(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Um verbo digitado e ainda não confirmado também é salvo; se for inválido, nada é.
         self.confirm_custom_method(id, window, cx);
         if self.drafts[id].editing_custom_method {
             self.report_save(Err("Corrija o verbo HTTP antes de salvar.".to_owned()), cx);
-            return;
+            return false;
         }
         let active = self.active_environment_change();
         let saves_active = active != Active::Keep;
         let draft = &self.drafts[id];
         let name = draft.name.read(cx).value();
         let result = draft
-            .form(cx)
-            .and_then(|form| self.store.save_request(draft.slot, &form, active))
+            .edit(cx)
+            .and_then(|edit| self.store.save_edit(&edit, active))
             .map(|slot| {
                 let draft = &mut self.drafts[id];
                 draft.slot = Some(slot);
-                draft.dirty = false;
+                draft.settle();
                 if saves_active {
                     self.active_environment_touched = false;
                 }
             })
             .map_err(|error| format!("\"{name}\" não foi salva. {error}"));
-        if result.is_ok() {
+        let saved = result.is_ok();
+        if saved {
             self.drop_replaced_auth(id, window, cx);
+            // A gravação voltou a funcionar: tenta de novo os rascunhos das outras abas.
+            self.schedule_autosave(cx);
         }
         self.report_save(result, cx);
+        saved
     }
 
     /// Gravado outro tipo, o que veio do arquivo deixa de existir e sai do seletor.
@@ -1419,18 +1369,28 @@ impl Workbench {
         }
     }
 
-    /// Erros de abertura e de salvamento, sempre em texto.
-    fn error_banner(&self) -> Option<Stateful<Div>> {
-        let message = self
-            .save_error
+    /// Erros de abertura, de salvamento e de rascunho. Um não esconde o outro.
+    fn error_messages(&self) -> Vec<&str> {
+        self.save_error
             .as_deref()
-            .or_else(|| self.store.load_error())?
-            .to_owned();
+            .or_else(|| self.store.load_error())
+            .into_iter()
+            .chain(self.draft_error.as_deref())
+            .collect()
+    }
+
+    /// Sempre em texto.
+    fn error_banner(&self) -> Option<Stateful<Div>> {
+        let messages = self.error_messages();
+        if messages.is_empty() {
+            return None;
+        }
+        let label = messages.join(" ");
         Some(
             div()
                 .id("file-error")
                 .role(Role::Status)
-                .aria_label(message.clone())
+                .aria_label(label)
                 .flex_none()
                 .px_4()
                 .py_2()
@@ -1438,7 +1398,11 @@ impl Workbench {
                 .border_b_1()
                 .border_color(rgb(DANGER_BANNER_BORDER))
                 .text_color(rgb(DANGER_BANNER_TEXT))
-                .child(format!("Erro: {message}")),
+                .children(
+                    messages
+                        .into_iter()
+                        .map(|message| div().child(format!("Erro: {message}"))),
+                ),
         )
     }
 
@@ -1682,6 +1646,20 @@ impl Workbench {
                             })),
                     ),
             )
+            .when_some(draft.draft_notice.clone(), |bar, reason| {
+                let notice = format!("Sem rascunho automático destas alterações. {reason}");
+                bar.child(
+                    div()
+                        .id("draft-notice")
+                        .role(Role::Status)
+                        .aria_label(notice.clone())
+                        .mx_5()
+                        .mb(px(10.))
+                        .text_size(px(12.))
+                        .text_color(rgb(WARNING))
+                        .child(notice),
+                )
+            })
             .when_some(draft.method_error.clone(), |bar, error| {
                 bar.child(
                     div()
@@ -1738,7 +1716,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.drafts[id].dirty = true;
+        self.touch(id, cx);
         if kind == PairKind::Params
             && let Some(query) = self.pair_editor(id, kind).url_query(cx)
         {
@@ -1915,10 +1893,19 @@ impl Render for Workbench {
             .current_request()
             .is_some_and(|id| self.drafts[id].method_error.is_some());
         let banner = self.error_banner();
-        let extra = px(
-            24. * (usize::from(missing_url) + usize::from(has_method_error)) as f32
-                + if banner.is_some() { 36. } else { 0. },
-        );
+        // 36 px para a primeira mensagem e uma linha para cada outra.
+        let banner_height = match self.error_messages().len() {
+            0 => 0.,
+            count => 18. + 18. * count as f32,
+        };
+        let has_draft_notice = self
+            .current_request()
+            .is_some_and(|id| self.drafts[id].draft_notice.is_some());
+        let extra = px(24.
+            * (usize::from(missing_url)
+                + usize::from(has_method_error)
+                + usize::from(has_draft_notice)) as f32
+            + banner_height);
         let title_height = if client_decorated {
             TITLE_BAR_HEIGHT
         } else {
@@ -1990,6 +1977,13 @@ impl Render for Workbench {
             .key_context("MyhttpWorkspace")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &DismissPopup, window, cx| {
+                if this.dialog.is_some() {
+                    this.close_dialog(window, cx);
+                    return;
+                }
+                if this.dismiss_menu(window, cx) {
+                    return;
+                }
                 if let Some(id) = this.current_request()
                     && this.drafts[id].editing_custom_method
                 {
@@ -2003,6 +1997,7 @@ impl Render for Workbench {
             .on_action(|_: &FocusNextControl, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPreviousControl, window, cx| window.focus_prev(cx))
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(rgb(BG_APP))
@@ -2013,6 +2008,12 @@ impl Render for Workbench {
                     TitleBar::new()
                         .bg(rgb(BG_CHROME))
                         .border_color(rgb(BORDER))
+                        // O botão de fechar próprio não passa pelo aviso da janela.
+                        .on_close_window(cx.listener(|this, _, window, cx| {
+                            if this.may_close(window, cx) {
+                                window.remove_window();
+                            }
+                        }))
                         .child(div().text_color(rgb(TEXT_SECONDARY)).child("myhttp")),
                 )
             })
@@ -2053,7 +2054,7 @@ impl Render for Workbench {
                                     ))
                                     .child(control("empty-add", "Nova requisição", true).on_click(
                                         cx.listener(|this, _, window, cx| {
-                                            this.new_request(false, window, cx)
+                                            this.new_request(window, cx)
                                         }),
                                     ))
                                     .into_any_element(),
@@ -2082,6 +2083,7 @@ impl Render for Workbench {
                     ),
             )
             .child(self.footer(narrow, side_by_side, cx))
+            .children(self.dialog_layer(cx))
     }
 }
 
@@ -2111,50 +2113,6 @@ fn field() -> Div {
         .border_1()
         .border_color(rgb(BORDER))
         .bg(rgb(BG_FIELD))
-}
-
-fn request_row(
-    id: impl Into<ElementId>,
-    name: SharedString,
-    method: &HttpMethod,
-    depth: usize,
-    selected: bool,
-) -> Button {
-    action(id)
-        .accessibility_label(name.clone())
-        .justify_start()
-        .h(px(30.))
-        .pl(px(8. + 18. * depth as f32))
-        .pr_2()
-        .gap(px(10.))
-        .text_color(rgb(if selected { TEXT } else { TEXT_SECONDARY }))
-        .when(selected, |button| button.bg(rgb(BG_SELECTED)))
-        .child(method_label(method))
-        .child(div().flex_1().min_w_0().truncate().child(name))
-}
-
-fn tree_button(id: impl Into<ElementId>, expanded: bool, label: impl Into<SharedString>) -> Button {
-    let label = label.into();
-    Button::new(id)
-        .accessibility_label(format!(
-            "{} {label}",
-            if expanded { "Recolher" } else { "Expandir" }
-        ))
-        .justify_start()
-        .gap_2()
-        .h(px(30.))
-        .px_1()
-        .rounded_md()
-        .text_size(px(BASE_SIZE))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(BG_ROW_HOVER)))
-        .child(
-            div()
-                .w(px(12.))
-                .text_color(rgb(TEXT_MUTED))
-                .child(if expanded { "▾" } else { "▸" }),
-        )
-        .child(label)
 }
 
 fn method_label(method: &HttpMethod) -> Div {
@@ -2251,6 +2209,8 @@ fn main() {
                 Some("MyhttpWorkspace > Input"),
             ),
         ]);
+        tree::bind_keys(cx);
+        dialog::bind_keys(cx);
         let reference = size(px(1440.), px(900.));
         let window_size = cx.primary_display().map_or(reference, |display| {
             let screen = display.bounds().size;
@@ -2277,6 +2237,12 @@ fn main() {
                 cx.new(|cx| {
                     let view = Workbench::new(store, window, cx);
                     view.focus.focus(window, cx);
+                    let workbench = cx.weak_entity();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        workbench
+                            .update(cx, |this, cx| this.may_close(window, cx))
+                            .unwrap_or(true)
+                    });
                     view
                 })
             },

@@ -1,0 +1,519 @@
+//! Organização da árvore e rascunhos.
+
+use super::*;
+
+fn collection(id: &str) -> NodeRef {
+    NodeRef::Collection(id.into())
+}
+
+fn folder(collection: &str, path: &str) -> NodeRef {
+    NodeRef::Folder {
+        collection: collection.into(),
+        path: path.into(),
+    }
+}
+
+fn request(id: &str) -> NodeRef {
+    NodeRef::Request(id.into())
+}
+
+fn request_ids(store: &Store, collection: usize) -> Vec<&str> {
+    store.workspace().collections[collection]
+        .requests
+        .iter()
+        .map(|request| request.id.as_str())
+        .collect()
+}
+
+fn folder_names(node: &Node) -> Vec<&str> {
+    node.folders
+        .iter()
+        .map(|folder| folder.name.as_str())
+        .collect()
+}
+
+/// Uma coleção com pastas declaradas e requisições nos caminhos dados.
+fn workspace_with(declared: &[&str], folders: &[&str]) -> (TempDir, Store) {
+    let dir = TempDir::new();
+    let mut value = document();
+    value["collections"][0]["folders"] = declared
+        .iter()
+        .enumerate()
+        .map(|(index, path)| json!({ "id": format!("f{index}"), "path": path }))
+        .collect();
+    value["collections"][0]["requests"] = folders
+        .iter()
+        .enumerate()
+        .map(|(index, folder)| request_json(&format!("r{index}"), folder))
+        .collect();
+    write(&dir.file(), &value);
+    let store = open(&dir.file());
+    (dir, store)
+}
+
+fn opened() -> (TempDir, Store) {
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    let store = open(&dir.file());
+    (dir, store)
+}
+
+/// A edição de uma requisição salva com um cabeçalho e uma URL novos.
+fn changed(store: &Store, slot: (usize, usize)) -> Edit {
+    let mut form = form_at(store, slot.0, slot.1);
+    form.url = "http://localhost/editada".into();
+    form.params = Vec::new();
+    form.headers = vec![Row::new("X-Rascunho", "sim")];
+    edit(Some(slot), form)
+}
+
+#[test]
+fn moving_and_deleting_tell_where_each_open_request_went() {
+    let (dir, mut store) = opened();
+    let moved = store
+        .change(&Change::Move {
+            node: request("r2"),
+            collection: "c2".into(),
+            folder: String::new(),
+        })
+        .unwrap();
+    assert_eq!(moved.slot((0, 0)), Some((1, 0)));
+    assert_eq!(moved.slot((0, 1)), Some((0, 0)));
+    // A pasta esvaziada continua.
+    assert_eq!(folder_names(&store.tree()[0]), ["Contas"]);
+
+    assert_eq!(store.removal_count(&collection("c1")), Ok(1));
+    let deleted = store.change(&Change::Delete(collection("c1"))).unwrap();
+    assert_eq!(deleted.slot((0, 0)), None);
+    assert_eq!(deleted.slot((1, 0)), Some((0, 0)));
+    let reopened = open(&dir.file());
+    assert_eq!(request_ids(&reopened, 0), ["r2"]);
+    assert_eq!(reopened.workspace().collections.len(), 1);
+}
+
+#[test]
+fn a_pending_edit_follows_its_request_through_a_structure_change() {
+    let changes = [
+        Change::Delete(request("r2")),
+        Change::Move {
+            node: request("r2"),
+            collection: "c2".into(),
+            folder: String::new(),
+        },
+    ];
+    for change in changes {
+        let (dir, mut store) = opened();
+        let original = store.workspace().collections[0].requests[1].clone();
+        let mut tab = changed(&store, (0, 1));
+        store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+
+        let outcome = store.change(&change).unwrap();
+        // A mudança de estrutura não grava a edição junto nem a perde.
+        assert!(store.workspace().collections[0].requests == [original]);
+        assert_eq!(store.recover_drafts().0.len(), 1);
+
+        tab.slot = outcome.slot((0, 1));
+        let others: Vec<_> = store.workspace().collections[1].requests.clone();
+        store.save_edit(&tab, Active::Keep).unwrap();
+        let reopened = open(&dir.file());
+        assert_eq!(request_ids(&reopened, 0), ["r1"]);
+        assert_eq!(form_at(&reopened, 0, 0), tab.form);
+        assert!(reopened.workspace().collections[1].requests == others);
+        assert!(reopened.recover_drafts().0.is_empty());
+    }
+}
+
+#[test]
+fn a_repeated_draft_id_blocks_only_its_own_tab() {
+    let dir = TempDir::new();
+    let mut value = document();
+    let repeated = json!({ "id": "d1", "request": request_json("sumida", "") });
+    value["drafts"] = json!([repeated.clone(), repeated]);
+    write(&dir.file(), &value);
+    let mut store = open(&dir.file());
+    let mut other = changed(&store, (0, 0));
+    other.draft_id = "d2".into();
+    let states = store
+        .store_drafts(&[changed(&store, (0, 1)), other])
+        .unwrap();
+    assert!(matches!(states[0], DraftState::Blocked(_)), "{states:?}");
+    assert_eq!(states[1], DraftState::Stored);
+}
+
+#[test]
+fn organizing_keeps_ids_order_and_unknown_fields() {
+    let (dir, mut store) = opened();
+    store
+        .change(&Change::Shift(collection("c2"), Direction::Up))
+        .unwrap();
+    store
+        .change(&Change::Rename(collection("c1"), "Outra".into()))
+        .unwrap();
+    store
+        .change(&Change::Rename(folder("c1", "Contas"), "Clientes".into()))
+        .unwrap();
+    store
+        .change(&Change::Rename(request("r2"), "Nova".into()))
+        .unwrap();
+    let copy = store.change(&Change::Duplicate(request("r2"))).unwrap();
+    let Some(NodeRef::Request(copy)) = copy.created else {
+        panic!("duplicar devolve a cópia");
+    };
+
+    let reopened = open(&dir.file());
+    let collections = &reopened.workspace().collections;
+    assert_eq!(collections[0].id, "c2");
+    assert_eq!(collections[1].id, "c1");
+    assert_eq!(collections[1].name, "Outra");
+    assert_eq!(collections[1].extra["cor"], "azul");
+    assert_eq!(collections[1].folders[0].id, "f1");
+    assert_eq!(collections[1].folders[0].path, "Clientes");
+    assert_eq!(request_ids(&reopened, 1), ["r2", copy.as_str(), "r1"]);
+    assert_eq!(collections[1].requests[0].folder, "Clientes");
+    assert_eq!(collections[1].requests[0].name, "Nova");
+    assert_eq!(reopened.workspace().extra["futuro"], json!([1, 2]));
+}
+
+#[test]
+fn new_items_are_written_at_once() {
+    let (dir, mut store) = opened();
+    let new_collection = store
+        .change(&Change::NewCollection {
+            name: "Terceira".into(),
+        })
+        .unwrap();
+    let new_folder = store
+        .change(&Change::NewFolder {
+            collection: "c1".into(),
+            parent: "Contas".into(),
+            name: "Filha".into(),
+        })
+        .unwrap();
+    assert_eq!(new_folder.created, Some(folder("c1", "Contas / Filha")));
+    let new_request = store
+        .change(&Change::NewRequest {
+            collection: Some("c1".into()),
+            folder: "Contas / Filha".into(),
+        })
+        .unwrap();
+    let reopened = open(&dir.file());
+    let Some(NodeRef::Collection(id)) = new_collection.created else {
+        panic!("coleção criada");
+    };
+    assert_eq!(reopened.workspace().collections[2].id, id);
+    let Some(NodeRef::Request(id)) = new_request.created else {
+        panic!("requisição criada");
+    };
+    assert_eq!(request_ids(&reopened, 0), ["r2", "r1", id.as_str()]);
+
+    for name in ["", "A / B", "Filha"] {
+        let change = Change::NewFolder {
+            collection: "c1".into(),
+            parent: "Contas".into(),
+            name: name.into(),
+        };
+        assert!(store.change(&change).is_err(), "{name:?}");
+    }
+}
+
+#[test]
+fn a_folder_moves_with_everything_inside_it() {
+    let (dir, mut store) = workspace_with(&["A", "A / B", "C"], &["A / B", "C"]);
+    assert_eq!(folder_names(&store.tree()[0]), ["A", "C"]);
+    store
+        .change(&Change::Shift(folder("c1", "A"), Direction::Down))
+        .unwrap();
+    assert_eq!(folder_names(&store.tree()[0]), ["C", "A"]);
+    store
+        .change(&Change::Shift(folder("c1", "A"), Direction::Up))
+        .unwrap();
+    let reopened = open(&dir.file());
+    assert_eq!(folder_names(&reopened.tree()[0]), ["A", "C"]);
+    assert_eq!(folder_names(&reopened.tree()[0].folders[0]), ["B"]);
+    assert_eq!(request_ids(&reopened, 0), ["r0", "r1"]);
+}
+
+#[test]
+fn folders_that_exist_only_in_requests_keep_their_order() {
+    let (_dir, mut store) = workspace_with(&[], &["A", "B", "C"]);
+    store
+        .change(&Change::Rename(folder("c1", "B"), "Meio".into()))
+        .unwrap();
+    assert_eq!(folder_names(&store.tree()[0]), ["A", "Meio", "C"]);
+    store
+        .change(&Change::Shift(folder("c1", "C"), Direction::Up))
+        .unwrap();
+    assert_eq!(folder_names(&store.tree()[0]), ["A", "C", "Meio"]);
+    store.change(&Change::Delete(request("r0"))).unwrap();
+    assert_eq!(folder_names(&store.tree()[0]), ["A", "C", "Meio"]);
+}
+
+#[test]
+fn a_missing_ancestor_folder_can_be_renamed_duplicated_and_deleted() {
+    let (dir, mut store) = workspace_with(&["A / B / C", "D"], &[]);
+    store
+        .change(&Change::Rename(folder("c1", "A"), "Z".into()))
+        .unwrap();
+    let reopened = open(&dir.file());
+    assert_eq!(folder_names(&reopened.tree()[0]), ["Z", "D"]);
+    assert_eq!(folder_names(&reopened.tree()[0].folders[0]), ["B"]);
+    assert_eq!(
+        folder_names(&reopened.tree()[0].folders[0].folders[0]),
+        ["C"]
+    );
+
+    let (_dir, mut store) = workspace_with(&["A / B", "D"], &[]);
+    let copy = store.change(&Change::Duplicate(folder("c1", "A"))).unwrap();
+    let Some(NodeRef::Folder { path, .. }) = copy.created else {
+        panic!("duplicar devolve a cópia");
+    };
+    let root = &store.tree()[0];
+    assert_eq!(folder_names(root), ["A", path.as_str(), "D"]);
+    assert_eq!(folder_names(&root.folders[1]), ["B"]);
+
+    let (_dir, mut store) = workspace_with(&["A / B", "D"], &[]);
+    assert_eq!(store.removal_count(&folder("c1", "A")), Ok(0));
+    store.change(&Change::Delete(folder("c1", "A"))).unwrap();
+    assert_eq!(folder_names(&store.tree()[0]), ["D"]);
+}
+
+#[test]
+fn a_missing_ancestor_is_declared_once_and_only_as_written() {
+    // Duas filhas e uma requisição citam a mesma ancestral.
+    let (_dir, mut store) = workspace_with(&["A / B", "A / D"], &["A"]);
+    store
+        .change(&Change::Rename(folder("c1", "A"), "Z".into()))
+        .unwrap();
+    assert_eq!(folder_names(&store.tree()[0]), ["Z"]);
+    assert_eq!(folder_names(&store.tree()[0].folders[0]), ["B", "D"]);
+    assert_eq!(store.workspace().collections[0].folders.len(), 3);
+
+    // Declarar "A " a gravaria como "A", que já existe.
+    let (_dir, mut store) = workspace_with(&["A  / B", "A"], &[]);
+    store
+        .change(&Change::Rename(folder("c1", "A"), "Z".into()))
+        .unwrap();
+    assert_eq!(store.workspace().collections[0].folders.len(), 2);
+}
+
+#[test]
+fn requests_move_only_among_the_ones_in_the_same_folder() {
+    let (_dir, mut store) = workspace_with(&[], &["P", "", "P", ""]);
+    store
+        .change(&Change::Shift(request("r2"), Direction::Up))
+        .unwrap();
+    assert_eq!(request_ids(&store, 0), ["r2", "r0", "r1", "r3"]);
+    store
+        .change(&Change::Shift(request("r1"), Direction::Down))
+        .unwrap();
+    assert_eq!(request_ids(&store, 0), ["r2", "r0", "r3", "r1"]);
+    // Nas pontas nada muda.
+    store
+        .change(&Change::Shift(request("r1"), Direction::Down))
+        .unwrap();
+    assert_eq!(request_ids(&store, 0), ["r2", "r0", "r3", "r1"]);
+}
+
+#[test]
+fn a_folder_goes_to_another_collection_and_cannot_enter_itself() {
+    let (_dir, mut store) = workspace_with(&["A", "A / B", "C"], &["A / B"]);
+    let labels: Vec<_> = store
+        .destinations(&folder("c1", "A"))
+        .into_iter()
+        .map(|destination| destination.label)
+        .collect();
+    assert_eq!(labels, ["Primeira / C", "Segunda"]);
+
+    let outcome = store
+        .change(&Change::Move {
+            node: folder("c1", "A"),
+            collection: "c2".into(),
+            folder: String::new(),
+        })
+        .unwrap();
+    assert_eq!(outcome.slot((0, 0)), Some((1, 0)));
+    assert_eq!(
+        outcome.moved,
+        Some(MovedFolder {
+            from: ("c1".into(), "A".into()),
+            to: ("c2".into(), "A".into()),
+        })
+    );
+    assert_eq!(store.workspace().collections[1].requests[0].folder, "A / B");
+}
+
+#[test]
+fn repeated_ids_stop_the_change_without_touching_the_file() {
+    let dir = TempDir::new();
+    let mut value = document();
+    value["collections"][1]["requests"] = json!([request_json("r2", "")]);
+    write(&dir.file(), &value);
+    let bytes = fs::read(dir.file()).unwrap();
+    let mut store = open(&dir.file());
+
+    for change in [
+        Change::Rename(request("r2"), "Outro".into()),
+        Change::Delete(request("r2")),
+        Change::Delete(collection("c2")),
+        Change::Shift(collection("c2"), Direction::Up),
+    ] {
+        let error = store.change(&change).unwrap_err();
+        assert!(error.contains("ID repetido"), "{error}");
+    }
+    assert!(store.removal_count(&request("r2")).is_err());
+    let states = store.store_drafts(&[changed(&store, (1, 0))]).unwrap();
+    assert!(matches!(states[0], DraftState::Blocked(_)), "{states:?}");
+    assert_eq!(fs::read(dir.file()).unwrap(), bytes);
+}
+
+#[test]
+fn a_draft_comes_back_after_reopening_and_the_request_stays_as_saved() {
+    let (dir, mut store) = opened();
+    let saved = store.workspace().collections.clone();
+    let existing = changed(&store, (0, 1));
+    let mut new = edit(None, form_from_request(&new_request()));
+    new.draft_id = "d2".into();
+    new.form.name = "Sem salvar".into();
+    let states = store
+        .store_drafts(&[existing.clone(), new.clone()])
+        .unwrap();
+    assert_eq!(states, [DraftState::Stored, DraftState::Stored]);
+
+    let reopened = open(&dir.file());
+    assert!(reopened.workspace().collections == saved);
+    let (recovered, notice) = reopened.recover_drafts();
+    assert_eq!(notice, None);
+    assert_eq!(recovered[0].slot, Some((0, 1)));
+    assert_eq!(recovered[0].draft_id, "d1");
+    assert_eq!(form_from_request(&recovered[0].request), existing.form);
+    assert_eq!(recovered[1].slot, None);
+    assert_eq!(recovered[1].request.id, new.request_id);
+    assert_eq!(form_from_request(&recovered[1].request), new.form);
+}
+
+#[test]
+fn saving_discards_the_draft_and_going_back_to_the_saved_text_does_too() {
+    let (dir, mut store) = opened();
+    let tab = changed(&store, (0, 1));
+    store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    store.save_edit(&tab, Active::Keep).unwrap();
+    let reopened = open(&dir.file());
+    assert!(reopened.recover_drafts().0.is_empty());
+    assert_eq!(form_at(&reopened, 0, 1), tab.form);
+
+    let mut tab = changed(&store, (0, 0));
+    store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    tab.form = form_at(&store, 0, 0);
+    let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    assert_eq!(states, [DraftState::Clean]);
+    assert!(open(&dir.file()).recover_drafts().0.is_empty());
+}
+
+#[test]
+fn deleting_a_request_takes_its_draft_and_keeps_unrelated_new_ones() {
+    let (dir, mut store) = opened();
+    let mut new = edit(None, form_from_request(&new_request()));
+    new.draft_id = "d2".into();
+    store.store_drafts(&[changed(&store, (0, 1)), new]).unwrap();
+    store.change(&Change::Delete(collection("c1"))).unwrap();
+    let (recovered, _) = open(&dir.file()).recover_drafts();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].draft_id, "d2");
+}
+
+#[test]
+fn renaming_in_the_tree_is_not_undone_by_a_recovered_draft() {
+    let (dir, mut store) = opened();
+    store.store_drafts(&[changed(&store, (0, 1))]).unwrap();
+    store
+        .change(&Change::Rename(request("r1"), "Na árvore".into()))
+        .unwrap();
+
+    let mut store = open(&dir.file());
+    let recovered = store.recover_drafts().0.remove(0);
+    let mut tab = edit(recovered.slot, form_from_request(&recovered.request));
+    tab.base = Some(recovered.request);
+    store.save_edit(&tab, Active::Keep).unwrap();
+    let saved = &store.workspace().collections[0].requests[1];
+    assert_eq!(saved.name, "Na árvore");
+    assert_eq!(saved.url, "http://localhost/editada");
+}
+
+#[test]
+fn a_recovered_draft_can_return_to_the_authentication_of_the_file() {
+    let (_dir, mut store) = opened();
+    let mut tab = changed(&store, (0, 1));
+    tab.form.auth = AuthChoice::Bearer;
+    store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    let recovered = store.recover_drafts().0.remove(0);
+
+    let mut next = store.workspace().clone();
+    next.collections[0].requests[1].auth_type = AuthType::Basic;
+    next.collections[0].requests[1].auth_value = "segredo".into();
+    store.write(next).unwrap();
+    tab.base = Some(recovered.request);
+    tab.form.auth = AuthChoice::Keep;
+    store.save_edit(&tab, Active::Keep).unwrap();
+    let saved = &store.workspace().collections[0].requests[1];
+    assert_eq!(saved.auth_type, AuthType::Basic);
+    assert_eq!(saved.auth_value, "segredo");
+}
+
+#[test]
+fn what_cannot_be_saved_does_not_become_a_draft() {
+    let (dir, mut store) = opened();
+    let bytes = fs::read(dir.file()).unwrap();
+    let mut form_data = changed(&store, (0, 0));
+    form_data.form.body_kind = BodyKind::FormData;
+    let mut disabled = changed(&store, (0, 1));
+    disabled.form.headers[0].enabled = false;
+    let states = store.store_drafts(&[form_data, disabled]).unwrap();
+    assert!(
+        states
+            .iter()
+            .all(|state| matches!(state, DraftState::Blocked(_))),
+        "{states:?}"
+    );
+    assert_eq!(fs::read(dir.file()).unwrap(), bytes);
+}
+
+#[test]
+fn a_failed_write_loses_neither_the_edit_nor_the_tree() {
+    let (dir, mut store) = opened();
+    let lock = dir.0.join("desktop.json.lock");
+    fs::create_dir(&lock).unwrap();
+    let tab = changed(&store, (0, 1));
+    assert!(store.store_drafts(std::slice::from_ref(&tab)).is_err());
+    assert!(store.change(&Change::Delete(request("r1"))).is_err());
+    assert_eq!(request_ids(&store, 0), ["r2", "r1"]);
+    assert!(store.recover_drafts().0.is_empty());
+
+    fs::remove_dir(&lock).unwrap();
+    assert_eq!(
+        store.store_drafts(std::slice::from_ref(&tab)),
+        Ok(vec![DraftState::Stored])
+    );
+    // A gravação deixa o arquivo de bloqueio no lugar.
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    assert!(store.save_edit(&tab, Active::Keep).is_err());
+    assert!(store.discard_draft("d1").is_err());
+    assert_eq!(store.recover_drafts().0.len(), 1);
+}
+
+#[test]
+fn an_unreadable_drafts_field_is_kept_and_does_not_block_saving() {
+    let dir = TempDir::new();
+    let mut value = document();
+    value["drafts"] = json!({ "de": "outro programa" });
+    write(&dir.file(), &value);
+    let mut store = open(&dir.file());
+    assert!(store.recover_drafts().1.is_some());
+    let tab = changed(&store, (0, 1));
+    assert!(store.store_drafts(std::slice::from_ref(&tab)).is_err());
+    store.save_edit(&tab, Active::Keep).unwrap();
+    store
+        .change(&Change::Rename(request("r1"), "Outra".into()))
+        .unwrap();
+    assert_eq!(store.workspace().extra["drafts"], value["drafts"]);
+}

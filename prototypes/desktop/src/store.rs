@@ -12,6 +12,12 @@ use serde_json::{Value, json};
 
 use crate::{HttpMethod, body::BodyKind, demo::EXAMPLES};
 
+mod drafts;
+mod structure;
+
+pub use drafts::{DraftState, Edit, new_id};
+pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef};
+
 /// Chaves deste programa nos campos `extra` do formato v2.
 const DESCRIPTIONS: &str = "desktop_descriptions";
 const DISABLED: &str = "desktop_disabled_variables";
@@ -775,43 +781,6 @@ impl Store {
 
     pub fn load_error(&self) -> Option<&str> {
         self.load_error.as_deref()
-    }
-
-    /// Salva uma requisição e devolve sua posição (coleção, requisição).
-    pub fn save_request(
-        &mut self,
-        position: Option<(usize, usize)>,
-        form: &Form,
-        active: Active,
-    ) -> Result<(usize, usize), String> {
-        let mut next = self.workspace.clone();
-        let position = match position {
-            Some((collection, index)) => {
-                let request = next
-                    .collections
-                    .get_mut(collection)
-                    .and_then(|collection| collection.requests.get_mut(index))
-                    .ok_or("Requisição não encontrada.")?;
-                *request = apply_form(request, form)?;
-                (collection, index)
-            }
-            None => {
-                let mut request = apply_form(&new_request(), form)?;
-                request.id = fresh_id();
-                if next.collections.is_empty() {
-                    next.create_collection("Minha coleção")
-                        .map_err(|error| error.to_string())?;
-                }
-                let requests = &mut next.collections[0].requests;
-                requests.push(request);
-                (0, requests.len() - 1)
-            }
-        };
-        if let Active::Id(id) = active {
-            next.active_environment = id;
-        }
-        self.write(next)?;
-        Ok(position)
     }
 
     /// Salva um ambiente e devolve sua posição.

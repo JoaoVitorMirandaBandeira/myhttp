@@ -1,0 +1,299 @@
+//! Caixas de nome, de exclusão e de fechamento de aba.
+
+use gpui_kit::{
+    component::input::{Escape as InputEscape, Input, InputEvent, InputState},
+    prelude::*,
+    *,
+};
+
+use crate::{
+    Workbench, action,
+    store::{Change, NodeRef},
+    theme::*,
+};
+
+// Escolha entre as opções de um menu ou de uma caixa, só com o teclado.
+actions!(escolhas, [PickNext, PickPrevious, PickConfirm]);
+
+pub const CHOICES_CONTEXT: &str = "MyhttpChoices";
+
+pub fn bind_keys(cx: &mut App) {
+    let context = Some(CHOICES_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("down", PickNext, context),
+        KeyBinding::new("right", PickNext, context),
+        KeyBinding::new("tab", PickNext, context),
+        KeyBinding::new("up", PickPrevious, context),
+        KeyBinding::new("left", PickPrevious, context),
+        KeyBinding::new("shift-tab", PickPrevious, context),
+        KeyBinding::new("enter", PickConfirm, context),
+        KeyBinding::new("space", PickConfirm, context),
+    ]);
+}
+
+pub enum NameTarget {
+    NewCollection,
+    NewFolder { collection: String, parent: String },
+    Rename(NodeRef),
+}
+
+pub enum Dialog {
+    Name {
+        target: NameTarget,
+        input: Entity<InputState>,
+        error: Option<String>,
+        _subscription: Subscription,
+    },
+    Delete {
+        node: NodeRef,
+        question: String,
+        loss: String,
+        highlighted: usize,
+    },
+    Close {
+        draft: usize,
+        highlighted: usize,
+    },
+}
+
+impl Dialog {
+    fn answers(&self) -> &'static [&'static str] {
+        match self {
+            Self::Name { .. } => &["Cancelar", "Confirmar"],
+            // A primeira opção, já marcada, não apaga nada.
+            Self::Delete { .. } => &["Cancelar", "Excluir"],
+            Self::Close { .. } => &["Salvar", "Descartar", "Cancelar"],
+        }
+    }
+}
+
+impl Workbench {
+    pub fn open_dialog(&mut self, dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = match &dialog {
+            Dialog::Name { input, .. } => input.read(cx).focus_handle(cx),
+            _ => self.dialog_focus.clone(),
+        };
+        self.tree.close_menu();
+        self.return_focus = window.focused(cx);
+        self.environment_popup = None;
+        self.dialog = Some(dialog);
+        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn ask_name(
+        &mut self,
+        target: NameTarget,
+        current: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Nome")
+                .default_value(current.to_owned())
+        });
+        input.update(cx, |input, cx| input.select_all(window, cx));
+        let subscription =
+            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.answer(1, window, cx);
+                }
+            });
+        self.open_dialog(
+            Dialog::Name {
+                target,
+                input,
+                error: None,
+                _subscription: subscription,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Fecha a caixa. A pergunta de fechar a aba não leva o foco à árvore, onde Delete
+    /// agiria sobre o item selecionado.
+    pub fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.return_focus.take();
+        if let Some(Dialog::Close { .. }) = self.dialog.take() {
+            previous
+                .unwrap_or_else(|| self.focus.clone())
+                .focus(window, cx);
+        } else {
+            self.focus_tree(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn answer(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.dialog else {
+            return;
+        };
+        match dialog {
+            Dialog::Name { target, input, .. } if choice == 1 => {
+                let name = input.read(cx).value().to_string();
+                let change = match target {
+                    NameTarget::NewCollection => Change::NewCollection { name },
+                    NameTarget::NewFolder { collection, parent } => Change::NewFolder {
+                        collection: collection.clone(),
+                        parent: parent.clone(),
+                        name,
+                    },
+                    NameTarget::Rename(node) => Change::Rename(node.clone(), name),
+                };
+                match self.change(change, window, cx) {
+                    Ok(created) => {
+                        self.tree.reveal(created);
+                        self.close_dialog(window, cx);
+                    }
+                    Err(failure) => {
+                        if let Some(Dialog::Name { error, .. }) = &mut self.dialog {
+                            *error = Some(failure);
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            Dialog::Delete { node, .. } if choice == 1 => {
+                let change = Change::Delete(node.clone());
+                self.close_dialog(window, cx);
+                if let Err(error) = self.change(change, window, cx) {
+                    self.save_error = Some(error);
+                }
+            }
+            &Dialog::Close { draft, .. } => {
+                self.close_dialog(window, cx);
+                if choice < 2 {
+                    // A aba sai da tela, e com ela o que tinha o foco.
+                    self.focus.focus(window, cx);
+                }
+                match choice {
+                    0 => self.save_and_close(draft, window, cx),
+                    1 => self.discard_and_close(draft, window, cx),
+                    _ => {}
+                }
+            }
+            _ => self.close_dialog(window, cx),
+        }
+    }
+
+    fn highlight_answer(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(dialog) = &mut self.dialog else {
+            return;
+        };
+        let length = dialog.answers().len();
+        if let Dialog::Delete { highlighted, .. } | Dialog::Close { highlighted, .. } = dialog {
+            *highlighted = (*highlighted + if forward { 1 } else { length - 1 }) % length;
+            cx.notify();
+        }
+    }
+
+    pub fn dialog_layer(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let dialog = self.dialog.as_ref()?;
+        let answers = dialog.answers();
+        let (title, highlighted) = match dialog {
+            Dialog::Name { target, .. } => (
+                match target {
+                    NameTarget::NewCollection => "Nova coleção".to_owned(),
+                    NameTarget::NewFolder { .. } => "Nova pasta".to_owned(),
+                    NameTarget::Rename(_) => "Renomear".to_owned(),
+                },
+                1,
+            ),
+            Dialog::Delete {
+                question,
+                highlighted,
+                ..
+            } => (question.clone(), *highlighted),
+            &Dialog::Close { draft, highlighted } => (
+                format!(
+                    "\"{}\" tem alterações não salvas.",
+                    self.drafts[draft].name.read(cx).value()
+                ),
+                highlighted,
+            ),
+        };
+        let buttons = answers.iter().enumerate().map(|(choice, &label)| {
+            action(("dialog-answer", choice))
+                .accessibility_label(label)
+                .h(px(32.))
+                .px_3()
+                .border_1()
+                .border_color(rgb(if choice == highlighted {
+                    ACCENT
+                } else {
+                    BORDER_STRONG
+                }))
+                .text_color(rgb(TEXT))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.answer(choice, window, cx)))
+        });
+        let card = div()
+            .id("dialog")
+            .role(Role::Dialog)
+            .aria_label(title.clone())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(px(420.))
+            .max_w_full()
+            .p_4()
+            .rounded(px(10.))
+            .bg(rgb(BG_RAISED))
+            .border_1()
+            .border_color(rgb(BORDER_STRONG))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title));
+        let card = match dialog {
+            Dialog::Name { input, error, .. } => card
+                .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                    this.close_dialog(window, cx);
+                }))
+                .child(
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER_STRONG))
+                        .bg(rgb(BG_FIELD))
+                        .px_2()
+                        .child(Input::new(input).appearance(false).aria_label("Nome")),
+                )
+                .when_some(error.clone(), |card, error| {
+                    card.child(div().text_color(rgb(DANGER)).child(error))
+                }),
+            Dialog::Delete { loss, .. } => {
+                card.child(div().text_color(rgb(TEXT_SECONDARY)).child(loss.clone()))
+            }
+            Dialog::Close { .. } => card,
+        };
+        let card = card.child(div().flex().justify_end().gap_2().children(buttons));
+        let card = if matches!(dialog, Dialog::Name { .. }) {
+            card
+        } else {
+            card.key_context(CHOICES_CONTEXT)
+                .track_focus(&self.dialog_focus)
+                .on_action(cx.listener(|this, _: &PickNext, _, cx| this.highlight_answer(true, cx)))
+                .on_action(
+                    cx.listener(|this, _: &PickPrevious, _, cx| this.highlight_answer(false, cx)),
+                )
+                .on_action(cx.listener(move |this, _: &PickConfirm, window, cx| {
+                    this.answer(highlighted, window, cx)
+                }))
+        };
+        Some(
+            div()
+                .id("dialog-scrim")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .bg(Hsla::from(rgb(POPOVER_SHADOW)).opacity(0.55))
+                .child(card),
+        )
+    }
+}
