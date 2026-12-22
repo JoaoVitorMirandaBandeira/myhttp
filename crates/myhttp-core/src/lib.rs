@@ -1,10 +1,13 @@
 mod curl;
 mod import;
+mod insomnia;
+mod insomnia_export;
 mod openapi;
 mod organize;
 mod persistence;
 mod reimport;
 mod request;
+mod template;
 mod workspace;
 
 pub use curl::{
@@ -15,6 +18,8 @@ pub use import::{
     FieldKind, ImportError, ImportIssue, ImportNote, ImportedItem, NoteScope, PostmanImport,
     import_postman, import_postman_value,
 };
+pub use insomnia::{InsomniaError, InsomniaImport, import_insomnia};
+pub use insomnia_export::{ExportLoss, InsomniaExport, export_insomnia};
 pub use openapi::{
     MAX_OPENAPI_BYTES, OpenApiError, OpenApiImport, OperationReport, OperationStatus,
     import_openapi,

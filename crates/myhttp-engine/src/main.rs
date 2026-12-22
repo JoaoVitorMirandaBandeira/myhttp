@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use myhttp_core::{
-    ImportedItem, MAX_OPENAPI_BYTES, Migration, OpenApiError, OperationStatus, PrepareError,
-    PreparedRequest, SaveError, Workspace, import_openapi, import_postman, migrate_workspace,
+    ImportNote, ImportedItem, MAX_OPENAPI_BYTES, Migration, OpenApiError, OperationStatus,
+    PrepareError, PreparedRequest, SaveError, Workspace, export_insomnia, import_insomnia,
+    import_openapi, import_postman, migrate_workspace,
 };
 use myhttp_secrets::{
-    LinuxKeyringStore, Redactor, SECRET_REF_PREFIX, SecretRef, SecretResolver, SecretStore,
-    VaultStatus, plan_workspace_migration, sanitize_workspace_for_export,
+    LinuxKeyringStore, Redactor, SECRET_REF_PREFIX, SanitizedExport, SecretRef, SecretResolver,
+    SecretStore, VaultStatus, plan_workspace_migration, sanitize_workspace_for_export,
 };
 use myhttp_transport::{
     CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, RedirectPolicy, TransportClient,
@@ -65,6 +66,19 @@ fn command() -> Command {
                         .required(true),
                 ),
         )
+        .subcommand(
+            Command::new("import-insomnia")
+                .about("Cria um workspace v2 a partir de uma exportação JSON v4 do Insomnia.")
+                .arg(
+                    Arg::new("source")
+                        .value_name("INSOMNIA_JSON")
+                        .value_parser(value_parser!(PathBuf))
+                        .required(true),
+                ),
+        )
+        .subcommand(Command::new("export-insomnia").about(
+            "Escreve no stdout o JSON v4 do Insomnia, sem credenciais, e as perdas no stderr.",
+        ))
         .subcommand(Command::new("inspect").about("Valida o formato sem gravar ou enviar tráfego."))
         .subcommand(
             Command::new("migrate").about("Migra do formato v1 para v2 e guarda um backup."),
@@ -332,11 +346,7 @@ fn run_secrets(root_args: &ArgMatches, options: &ArgMatches) -> Result<(), Strin
             Ok(())
         }
         Some(("sanitize-export", _)) => {
-            let path = require_workspace_path(root_args)?;
-            let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
-            let document: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|_| "O workspace contém JSON inválido.".to_owned())?;
-            let sanitized = sanitize_workspace_for_export(&document);
+            let sanitized = read_sanitized(require_workspace_path(root_args)?)?;
             let encoded =
                 serde_json::to_string_pretty(&sanitized.document).map_err(|err| err.to_string())?;
             println!("{encoded}");
@@ -344,6 +354,39 @@ fn run_secrets(root_args: &ArgMatches, options: &ArgMatches) -> Result<(), Strin
         }
         _ => unreachable!("subcomando obrigatório"),
     }
+}
+
+fn read_sanitized(path: &Path) -> Result<SanitizedExport, String> {
+    let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+    let document: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "O workspace contém JSON inválido.".to_owned())?;
+    Ok(sanitize_workspace_for_export(&document))
+}
+
+/// Sempre passa pela remoção de credenciais antes de converter.
+fn run_export_insomnia(path: &Path) -> Result<(), String> {
+    let sanitized = read_sanitized(path)?;
+    let bytes = serde_json::to_vec(&sanitized.document).map_err(|err| err.to_string())?;
+    let workspace = Workspace::from_json(&bytes).map_err(|err| err.to_string())?;
+    let export = export_insomnia(&workspace);
+    let encoded = serde_json::to_string_pretty(&export.document).map_err(|err| err.to_string())?;
+    println!("{encoded}");
+    if sanitized.stripped_count > 0 {
+        eprintln!(
+            "Perda: valores sensíveis removidos: {}.",
+            sanitized.stripped_count
+        );
+    }
+    if sanitized.preserved_references > 0 {
+        eprintln!(
+            "Perda: referências ao cofre mantidas como texto, sem efeito no Insomnia: {}.",
+            sanitized.preserved_references
+        );
+    }
+    for loss in export.losses {
+        eprintln!("Perda: {loss}");
+    }
+    Ok(())
 }
 
 fn run(args: ArgMatches) -> Result<(), String> {
@@ -362,6 +405,15 @@ fn run(args: ArgMatches) -> Result<(), String> {
             .get_one::<PathBuf>("source")
             .expect("origem é obrigatória");
         return run_import_openapi(source, path);
+    }
+    if let Some(("import-insomnia", options)) = args.subcommand() {
+        let source = options
+            .get_one::<PathBuf>("source")
+            .expect("origem é obrigatória");
+        return run_import_insomnia(source, path);
+    }
+    if args.subcommand_name() == Some("export-insomnia") {
+        return run_export_insomnia(path);
     }
     if args.subcommand_name() == Some("migrate") {
         match migrate_workspace(path).map_err(|err| err.to_string())? {
@@ -403,9 +455,12 @@ fn run(args: ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
+fn read_source(source: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(source).map_err(|error| format!("Não foi possível ler a origem: {error}"))
+}
+
 fn run_import(source: &Path, destination: &Path) -> Result<(), String> {
-    let data =
-        std::fs::read(source).map_err(|error| format!("Não foi possível ler a origem: {error}"))?;
+    let data = read_source(source)?;
     let import = import_postman(&data).map_err(|error| error.to_string())?;
     let mut workspace = Workspace::default();
     let summary = match import.item {
@@ -420,9 +475,46 @@ fn run_import(source: &Path, destination: &Path) -> Result<(), String> {
             "Ambiente importado e selecionado no novo workspace.".into()
         }
     };
-    save_new(&workspace, destination)?;
+    save_import(&workspace, destination, &summary, &import.notes)
+}
+
+fn run_import_insomnia(source: &Path, destination: &Path) -> Result<(), String> {
+    let data = read_source(source)?;
+    let import = import_insomnia(&data).map_err(|error| error.to_string())?;
+    let mut workspace = Workspace::default();
+    let mut requests = 0;
+    for item in import.items {
+        match item {
+            ImportedItem::Collection(collection) => {
+                requests += collection.requests.len();
+                workspace.collections.push(collection);
+            }
+            ImportedItem::Environment(environment) => workspace.environments.push(environment),
+        }
+    }
+    // Com vários ambientes, a escolha fica com quem usa. Com várias coleções,
+    // o ambiente de uma valeria nas outras e poderia enviar a credencial dela.
+    if let ([environment], [_]) = (&workspace.environments[..], &workspace.collections[..]) {
+        workspace.active_environment = environment.id.clone();
+    }
+    let summary = format!(
+        "Importação concluída: {} coleção(ões), {requests} requisição(ões), {} ambiente(s).",
+        workspace.collections.len(),
+        workspace.environments.len()
+    );
+    save_import(&workspace, destination, &summary, &import.notes)
+}
+
+/// Grava só um arquivo novo e mostra o resumo e o relatório.
+fn save_import(
+    workspace: &Workspace,
+    destination: &Path,
+    summary: &str,
+    notes: &[ImportNote],
+) -> Result<(), String> {
+    save_new(workspace, destination)?;
     println!("{summary}");
-    for note in import.notes {
+    for note in notes {
         println!("Aviso: {note}");
     }
     Ok(())

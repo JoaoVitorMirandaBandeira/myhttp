@@ -1,0 +1,193 @@
+{
+  "_type": "export",
+  "__export_format": 4,
+  "__export_date": "2026-01-15T12:00:00.000Z",
+  "__export_source": "insomnia.desktop.app:v10.0.0",
+  "resources": [
+    {
+      "_id": "req_listar",
+      "_type": "request",
+      "parentId": "fld_pedidos",
+      "name": "Listar",
+      "method": "GET",
+      "url": "{{ _.base_url }}/pedidos",
+      "metaSortKey": -20,
+      "parameters": [
+        { "name": "pagina", "value": "{{ pagina }}" },
+        { "name": "debug", "value": "SEGREDO-parametro", "disabled": true }
+      ],
+      "headers": [{ "name": "X-Cliente", "value": "{{ _['nome-cliente'] }}" }],
+      "body": {},
+      "authentication": {}
+    },
+    {
+      "_id": "wrk_loja",
+      "_type": "workspace",
+      "parentId": null,
+      "name": "Loja sintética",
+      "scope": "collection"
+    },
+    {
+      "_id": "env_base",
+      "_type": "environment",
+      "parentId": "wrk_loja",
+      "name": "Base Environment",
+      "data": {
+        "base_url": "http://localhost:8080",
+        "pagina": "1",
+        "nome-cliente": "base",
+        "limite": 10
+      }
+    },
+    {
+      "_id": "env_local",
+      "_type": "environment",
+      "parentId": "env_base",
+      "name": "Local",
+      "metaSortKey": 1,
+      "data": { "nome-cliente": "local", "usuario": "ana", "senha": "SEGREDO-senha" }
+    },
+    {
+      "_id": "env_producao",
+      "_type": "environment",
+      "parentId": "env_base",
+      "name": "Produção",
+      "metaSortKey": 2,
+      "data": { "base_url": "https://api.exemplo.invalid", "senha": "SEGREDO-producao" }
+    },
+    {
+      "_id": "fld_pedidos",
+      "_type": "request_group",
+      "parentId": "wrk_loja",
+      "name": "Pedidos",
+      "metaSortKey": -100,
+      "environment": { "versao": "v2" },
+      "authentication": {
+        "type": "basic",
+        "username": "{{ _.usuario }}",
+        "password": "{{ _.senha }}"
+      }
+    },
+    {
+      "_id": "fld_admin",
+      "_type": "request_group",
+      "parentId": "fld_pedidos",
+      "name": "Admin",
+      "metaSortKey": -10,
+      "environment": {},
+      "preRequestScript": "SCRIPT-pasta",
+      "headers": [{ "name": "X-Pasta", "value": "1" }]
+    },
+    {
+      "_id": "req_criar",
+      "_type": "request",
+      "parentId": "fld_admin",
+      "name": "Criar",
+      "method": "POST",
+      "url": "{{ _.base_url }}/{{ _.versao }}/pedidos/:id",
+      "pathParameters": [{ "name": "id", "value": "42" }],
+      "headers": [{ "name": "Content-Type", "value": "application/json" }],
+      "body": {
+        "mimeType": "application/json",
+        "text": "{\"cliente\":\"{{ _['nome-cliente'] }}\"}"
+      },
+      "afterResponseScript": "SCRIPT-depois"
+    },
+    {
+      "_id": "req_publico",
+      "_type": "request",
+      "parentId": "fld_pedidos",
+      "name": "Público",
+      "method": "GET",
+      "url": "{{ base_url }}/publico",
+      "metaSortKey": -5,
+      "authentication": { "type": "none" }
+    },
+    {
+      "_id": "req_formulario",
+      "_type": "request",
+      "parentId": "wrk_loja",
+      "name": "Formulário",
+      "method": "POST",
+      "url": "{{ _.base_url }}/formulario",
+      "body": {
+        "mimeType": "application/x-www-form-urlencoded",
+        "params": [
+          { "name": "a", "value": "1" },
+          { "name": "b", "value": "SEGREDO-campo", "disabled": true }
+        ]
+      },
+      "authentication": { "type": "bearer", "token": "SEGREDO-token", "prefix": "" }
+    },
+    {
+      "_id": "req_chave",
+      "_type": "request",
+      "parentId": "wrk_loja",
+      "name": "Chave",
+      "url": "{{ _.base_url }}/chave",
+      "authentication": {
+        "type": "apikey",
+        "key": "chave",
+        "value": "SEGREDO-chave",
+        "addTo": "queryParams"
+      }
+    },
+    {
+      "_id": "req_oauth",
+      "_type": "request",
+      "parentId": "wrk_loja",
+      "name": "OAuth",
+      "url": "{{ _.base_url }}/oauth",
+      "authentication": { "type": "oauth2", "clientSecret": "SEGREDO-oauth" }
+    },
+    {
+      "_id": "req_envio",
+      "_type": "request",
+      "parentId": "wrk_loja",
+      "name": "Envio",
+      "method": "POST",
+      "url": "{{ _.base_url }}/envio",
+      "body": {
+        "mimeType": "multipart/form-data",
+        "params": [{ "name": "f", "type": "file", "fileName": "/tmp/SEGREDO-arquivo" }]
+      }
+    },
+    {
+      "_id": "req_xml",
+      "_type": "request",
+      "parentId": "wrk_loja",
+      "name": "Nota XML",
+      "method": "POST",
+      "url": "{{ _.base_url }}/nota",
+      "body": { "mimeType": "application/xml", "text": "<nota/>" }
+    },
+    {
+      "_id": "req_modelo",
+      "_type": "request",
+      "parentId": "wrk_loja",
+      "name": "Modelo",
+      "url": "{{ _.base_url }}/{% uuid 'v4' %}",
+      "headers": [{ "name": "X-Maiusculo", "value": "{{ _.base_url | upper }}" }]
+    },
+    {
+      "_id": "greq_1",
+      "_type": "grpc_request",
+      "parentId": "wrk_loja",
+      "name": "RPC"
+    },
+    {
+      "_id": "jar_1",
+      "_type": "cookie_jar",
+      "parentId": "wrk_loja",
+      "name": "Default Jar",
+      "cookies": []
+    },
+    {
+      "_id": "spc_1",
+      "_type": "api_spec",
+      "parentId": "wrk_loja",
+      "fileName": "Loja",
+      "contents": ""
+    }
+  ]
+}

@@ -8,9 +8,9 @@ use crate::workspace::{
     AuthType, BodyType, Collection, Environment, Folder, Request, Variables, new_id,
 };
 
-const MAX_FOLDER_DEPTH: usize = 128;
-const FOLDER_SEP: &str = " / ";
-const UNKNOWN: &str = "tipo desconhecido";
+pub(crate) const MAX_FOLDER_DEPTH: usize = 128;
+pub(crate) const FOLDER_SEP: &str = " / ";
+pub(crate) const UNKNOWN: &str = "tipo desconhecido";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportedItem {
@@ -55,6 +55,17 @@ pub enum ImportIssue {
     RenamedFolder,
     InvalidItem,
     TooDeep,
+    DisabledAuth,
+    TemplateTag,
+    TemplateExpression,
+    NonTextValues(usize),
+    MissingParent,
+    CircularParent,
+    FolderHeaders(usize),
+    ShadowedVariables(usize),
+    ExtraBaseEnvironment,
+    RenamedEnvironment,
+    UnsupportedResource(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +117,43 @@ impl fmt::Display for ImportIssue {
             Self::InvalidItem => formatter.write_str("Item sem formato reconhecido foi ignorado."),
             Self::TooDeep => {
                 formatter.write_str("Pasta além do limite de profundidade: conteúdo ignorado.")
+            }
+            Self::DisabledAuth => formatter.write_str(
+                "Autenticação desativada: definida como Nenhuma, sem herdar outra credencial.",
+            ),
+            Self::TemplateTag => {
+                formatter.write_str("Tags {% %} não são executadas: ficaram como texto.")
+            }
+            Self::TemplateExpression => {
+                formatter.write_str("Expressão de modelo sem suporte mantida como texto.")
+            }
+            Self::NonTextValues(count) => write!(
+                formatter,
+                "Valores de ambiente que não são texto simples foram convertidos em texto: {count}."
+            ),
+            Self::MissingParent => {
+                formatter.write_str("Item com pai inexistente foi colocado na raiz.")
+            }
+            Self::CircularParent => {
+                formatter.write_str("Item em referência circular foi colocado na raiz.")
+            }
+            Self::FolderHeaders(count) => {
+                write!(
+                    formatter,
+                    "Cabeçalhos de pasta não são importados: {count}."
+                )
+            }
+            Self::ShadowedVariables(count) => write!(
+                formatter,
+                "Variáveis também definidas em ambiente: no myhttp o ambiente vence a pasta: {count}."
+            ),
+            Self::ExtraBaseEnvironment => formatter
+                .write_str("Outro ambiente base na mesma coleção foi importado como ambiente."),
+            Self::RenamedEnvironment => {
+                formatter.write_str("Ambiente renomeado para não se confundir com outro.")
+            }
+            Self::UnsupportedResource(kind) => {
+                write!(formatter, "Recurso sem suporte ignorado ({kind}).")
             }
         }
     }
@@ -196,7 +244,7 @@ pub fn import_postman_value(data: &Value) -> Result<PostmanImport, ImportError> 
     })
 }
 
-type Auth = (AuthType, String, String);
+pub(crate) type Auth = (AuthType, String, String);
 
 /// Regras que uma coleção ou pasta repassa aos itens que contém.
 struct GroupScope {
@@ -215,15 +263,22 @@ fn read_group_scope(group: &Map<String, Value>, issues: &mut Vec<ImportIssue>) -
 }
 
 #[derive(Default)]
-struct Walk {
-    folders: Vec<Folder>,
-    requests: Vec<Request>,
-    notes: Vec<ImportNote>,
+pub(crate) struct Walk {
+    pub(crate) folders: Vec<Folder>,
+    pub(crate) requests: Vec<Request>,
+    pub(crate) notes: Vec<ImportNote>,
     paths: BTreeSet<String>,
 }
 
+/// Lugar de uma pasta importada entre as demais.
+pub(crate) struct FolderSlot {
+    pub(crate) path: String,
+    pub(crate) label: String,
+    pub(crate) renamed: bool,
+}
+
 impl Walk {
-    fn report(&mut self, scope: NoteScope, path: &str, issues: Vec<ImportIssue>) {
+    pub(crate) fn report(&mut self, scope: NoteScope, path: &str, issues: Vec<ImportIssue>) {
         self.notes
             .extend(issues.into_iter().map(|issue| ImportNote {
                 scope,
@@ -270,6 +325,38 @@ impl Walk {
             self.report(NoteScope::Folder, shown, vec![ImportIssue::TooDeep]);
             return;
         }
+        let FolderSlot {
+            path,
+            label,
+            renamed,
+        } = self.folder_slot(name, parent, parent_label, shown);
+
+        let mut issues = Vec::new();
+        if renamed {
+            issues.push(ImportIssue::RenamedFolder);
+        }
+        let scope = read_group_scope(item, &mut issues);
+        self.report(NoteScope::Folder, &label, issues);
+        self.folders.push(Folder {
+            id: new_id(),
+            path: path.clone(),
+            variables: scope.variables,
+            auth_type: scope.auth.0,
+            auth_name: scope.auth.1,
+            auth_value: scope.auth.2,
+            extra: Default::default(),
+        });
+        self.visit_group(item, &path, &label, depth + 1);
+    }
+
+    /// Reserva o caminho de uma pasta nova, renomeando a que colidiria com outra.
+    pub(crate) fn folder_slot(
+        &mut self,
+        name: Option<&str>,
+        parent: &str,
+        parent_label: &str,
+        shown: &str,
+    ) -> FolderSlot {
         // O caminho textual identifica a pasta: nomes que colidem trocariam credenciais.
         let original = name.unwrap_or("Sem nome").trim();
         let original = if original.is_empty() {
@@ -293,28 +380,17 @@ impl Walk {
             suffix += 1;
         }
         let path = join_path(parent, &segment);
-        let label = if segment == original {
-            shown.to_owned()
-        } else {
+        let renamed = segment != original;
+        let label = if renamed {
             join_path(parent_label, &safe_label(&segment))
+        } else {
+            shown.to_owned()
         };
-
-        let mut issues = Vec::new();
-        if segment != original {
-            issues.push(ImportIssue::RenamedFolder);
+        FolderSlot {
+            path,
+            label,
+            renamed,
         }
-        let scope = read_group_scope(item, &mut issues);
-        self.report(NoteScope::Folder, &label, issues);
-        self.folders.push(Folder {
-            id: new_id(),
-            path: path.clone(),
-            variables: scope.variables,
-            auth_type: scope.auth.0,
-            auth_name: scope.auth.1,
-            auth_value: scope.auth.2,
-            extra: Default::default(),
-        });
-        self.visit_group(item, &path, &label, depth + 1);
     }
 
     fn visit_request(
@@ -347,20 +423,11 @@ impl Walk {
         let (url, params) = extract_url_and_params(request.get("url"), &mut issues);
         let mut headers = match request.get("header") {
             Some(Value::String(raw_headers)) => string_headers(raw_headers, &mut issues),
-            other => pair_lines(other, ": ", FieldKind::Headers, &mut issues),
+            other => pair_lines(other, "key", ": ", FieldKind::Headers, &mut issues),
         };
         let (body_type, body, content_type) = extract_body(request.get("body"), &mut issues);
-        if let Some(content_type) = content_type
-            && !headers.lines().any(|line| {
-                line.split_once(':')
-                    .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"))
-            })
-        {
-            if !headers.is_empty() {
-                headers.push('\n');
-            }
-            headers.push_str("Content-Type: ");
-            headers.push_str(content_type);
+        if let Some(content_type) = content_type {
+            add_content_type(&mut headers, content_type);
         }
         let (auth_type, auth_name, auth_value) = read_auth(request.get("auth"), &mut issues);
         let method = non_empty_str(request.get("method"))
@@ -392,7 +459,23 @@ impl Walk {
     }
 }
 
-fn join_path(parent: &str, segment: &str) -> String {
+/// Acrescenta o `Content-Type`, a menos que a requisição já defina um.
+pub(crate) fn add_content_type(headers: &mut String, content_type: &str) {
+    let defined = headers.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"))
+    });
+    if defined {
+        return;
+    }
+    if !headers.is_empty() {
+        headers.push('\n');
+    }
+    headers.push_str("Content-Type: ");
+    headers.push_str(content_type);
+}
+
+pub(crate) fn join_path(parent: &str, segment: &str) -> String {
     if parent.is_empty() {
         segment.to_owned()
     } else {
@@ -401,7 +484,7 @@ fn join_path(parent: &str, segment: &str) -> String {
 }
 
 /// O Postman pode usar a própria URL como nome, e o relatório vai para o terminal.
-fn safe_label(name: &str) -> String {
+pub(crate) fn safe_label(name: &str) -> String {
     let mut text: String = name.chars().filter(|c| !c.is_control()).collect();
     if let Some(scheme_end) = text.find("://") {
         // A consulta sai primeiro: um `@` nela não pode ser tomado pelo do usuário.
@@ -432,7 +515,7 @@ fn extract_url_and_params(
                 .map(str::to_string)
                 .unwrap_or_else(|| build_structured_url(url_map));
             let mut params = if let Some(query) = url_map.get("query") {
-                let parsed = pair_lines(Some(query), "=", FieldKind::Params, issues);
+                let parsed = pair_lines(Some(query), "key", "=", FieldKind::Params, issues);
                 let (address, fragment) = match raw_url.split_once('#') {
                     Some((address, fragment)) => (address, Some(fragment)),
                     None => (raw_url.as_str(), None),
@@ -522,7 +605,7 @@ fn build_structured_url(url_map: &Map<String, Value>) -> String {
     }
 }
 
-fn replace_path_variable(url: &str, key: &str, value: &str) -> String {
+pub(crate) fn replace_path_variable(url: &str, key: &str, value: &str) -> String {
     if key.is_empty() {
         return url.to_string();
     }
@@ -593,7 +676,13 @@ fn extract_body(
             return (kind, raw, content_type);
         }
         "urlencoded" => {
-            let fields = pair_lines(body.get("urlencoded"), "=", FieldKind::FormFields, issues);
+            let fields = pair_lines(
+                body.get("urlencoded"),
+                "key",
+                "=",
+                FieldKind::FormFields,
+                issues,
+            );
             return (BodyType::Form, fields, None);
         }
         "formdata" => {
@@ -692,8 +781,10 @@ fn string_headers(raw: &str, issues: &mut Vec<ImportIssue>) -> String {
     enabled.join("\n")
 }
 
-fn pair_lines(
+/// `name_key` é o campo que guarda o nome de cada linha no formato de origem.
+pub(crate) fn pair_lines(
     items: Option<&Value>,
+    name_key: &str,
     joiner: &str,
     field: FieldKind,
     issues: &mut Vec<ImportIssue>,
@@ -708,7 +799,7 @@ fn pair_lines(
         let Some(entry) = item.as_object() else {
             continue;
         };
-        let Some(key) = non_empty_str(entry.get("key")) else {
+        let Some(key) = non_empty_str(entry.get(name_key)) else {
             continue;
         };
         if is_disabled(entry) {
@@ -768,11 +859,11 @@ fn variables_from_slice(
     variables
 }
 
-fn is_disabled(entry: &Map<String, Value>) -> bool {
+pub(crate) fn is_disabled(entry: &Map<String, Value>) -> bool {
     is_truthy(entry.get("disabled"), false) || !is_truthy(entry.get("enabled"), true)
 }
 
-fn value_text(value: Option<&Value>) -> String {
+pub(crate) fn value_text(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(text)) => text.clone(),
@@ -780,13 +871,13 @@ fn value_text(value: Option<&Value>) -> String {
     }
 }
 
-fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+pub(crate) fn non_empty_str(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
 }
 
-fn is_truthy(value: Option<&Value>, default: bool) -> bool {
+pub(crate) fn is_truthy(value: Option<&Value>, default: bool) -> bool {
     match value {
         None => default,
         Some(Value::Null) => false,
