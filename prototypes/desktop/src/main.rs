@@ -1,6 +1,7 @@
 mod auth;
 mod auth_response;
 mod body;
+mod curl;
 mod demo;
 mod dialog;
 mod environments;
@@ -14,7 +15,10 @@ mod network_tab;
 mod oauth;
 mod oauth_flow;
 mod pairs;
+mod redaction;
 mod response;
+mod response_model;
+mod response_view;
 mod scope_tab;
 mod session;
 mod store;
@@ -36,7 +40,7 @@ use gpui_kit::{
     base::Button,
     component::{
         IndexPath, TITLE_BAR_HEIGHT, TitleBar,
-        input::{Escape as InputEscape, Input, InputEvent, InputState},
+        input::{Escape as InputEscape, Input, InputEvent, InputState, Paste as InputPaste},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         select::{Select, SelectEvent, SelectItem, SelectState},
         tooltip::Tooltip,
@@ -323,6 +327,8 @@ struct Draft {
     removed: bool,
     /// Por que a edição não está guardada como rascunho.
     draft_notice: Option<String>,
+    /// Avisos ou erro da última colagem ou cópia de cURL.
+    curl_notice: Vec<String>,
     _name_subscription: Subscription,
     method: HttpMethod,
     method_select: MethodSelectState,
@@ -460,6 +466,7 @@ impl Draft {
             edited: false,
             removed: false,
             draft_notice: None,
+            curl_notice: Vec::new(),
             _name_subscription: name_subscription,
             method,
             method_select,
@@ -1636,7 +1643,7 @@ impl Workbench {
         )
     }
 
-    fn request_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn request_bar(&self, window: &Window, narrow: bool, cx: &mut Context<Self>) -> Div {
         let request_id = self.current_request().expect("aba de requisição");
         let draft = &self.drafts[request_id];
         let method_width = if draft.editing_custom_method {
@@ -1676,6 +1683,31 @@ impl Workbench {
         if end < url.len() {
             segments.push(div().flex_none().child(url[end..].to_owned()));
         }
+        let copy_button = action("copy-curl")
+            .accessibility_label("Copiar como cURL")
+            .h(px(30.))
+            .px(px(14.))
+            .gap(px(6.))
+            .flex_none()
+            .border_1()
+            .border_color(rgb(BORDER_STRONG))
+            .child(Icon::new(IconName::Copy).size(px(14.)))
+            .child("Copiar como cURL")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.copy_curl(request_id, window, cx);
+            }));
+        let save_button = action("save-request")
+            .accessibility_label(save_label)
+            .h(px(30.))
+            .px(px(14.))
+            .gap(px(6.))
+            .flex_none()
+            .border_1()
+            .border_color(rgb(BORDER_STRONG))
+            .text_color(rgb(if draft.dirty { TEXT } else { TEXT_MUTED }))
+            .child(Icon::new(IconName::Save).size(px(14.)))
+            .child(save_label)
+            .on_click(cx.listener(|this, _, window, cx| this.save_current(window, cx)));
         div()
             .flex()
             .flex_col()
@@ -1685,40 +1717,48 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(48.))
                     .px_5()
+                    .when(narrow, |row| row.flex_wrap().min_h(px(40.)).py_1())
+                    .when(!narrow, |row| row.h(px(48.)))
                     .child(
                         div()
-                            .flex_none()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(self.breadcrumb(draft)),
-                    )
-                    .child(div().text_color(rgb(TEXT_SUBTLE)).child("/"))
-                    .child(
-                        div().w(px(280.)).min_w_0().child(
-                            Input::new(&draft.name)
-                                .appearance(false)
-                                .aria_label("Nome da requisição")
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD),
-                        ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        action("save-request")
-                            .accessibility_label(save_label)
-                            .h(px(30.))
-                            .px(px(14.))
-                            .gap(px(6.))
-                            .flex_none()
-                            .border_1()
-                            .border_color(rgb(BORDER_STRONG))
-                            .text_color(rgb(if draft.dirty { TEXT } else { TEXT_MUTED }))
-                            .child(Icon::new(IconName::Save).size(px(14.)))
-                            .child(save_label)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.save_current(window, cx)),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .when(narrow, |row| row.flex_1().min_w(px(320.)))
+                            .child(
+                                div()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .when(narrow, |crumb| crumb.flex_1().min_w_0().truncate())
+                                    .when(!narrow, |crumb| crumb.flex_none())
+                                    .child(self.breadcrumb(draft)),
+                            )
+                            .child(div().flex_none().text_color(rgb(TEXT_SUBTLE)).child("/"))
+                            .child(
+                                div()
+                                    .w(px(280.))
+                                    .when(narrow, |name| name.min_w(px(250.)).flex_none())
+                                    .when(!narrow, |name| name.min_w_0())
+                                    .child(
+                                        Input::new(&draft.name)
+                                            .appearance(false)
+                                            .aria_label("Nome da requisição")
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    ),
                             ),
+                    )
+                    .when(!narrow, |row| row.child(div().flex_1()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(narrow, |actions| actions.flex_none().ml_auto())
+                            .when(!narrow, |actions| actions.flex_none())
+                            .child(copy_button)
+                            .child(save_button),
                     ),
             )
             .child(
@@ -1728,13 +1768,14 @@ impl Workbench {
                     .px_5()
                     .pb_3()
                     .flex_none()
+                    .when(narrow, |row| row.flex_wrap())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .h(px(40.))
-                            .flex_1()
-                            .min_w_0()
+                            .when(narrow, |field| field.w_full().min_w(px(360.)))
+                            .when(!narrow, |field| field.flex_1().min_w_0())
                             .rounded(px(8.))
                             .bg(rgb(BG_FIELD))
                             .border_1()
@@ -1831,6 +1872,14 @@ impl Workbench {
                                     .relative()
                                     .overflow_hidden()
                                     .font_family(MONO)
+                                    // Antes do campo, que juntaria as linhas do comando.
+                                    .capture_action(cx.listener(
+                                        move |this, _: &InputPaste, window, cx| {
+                                            if this.paste_curl(request_id, window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
                                     .when(styled_url, |url| {
                                         url.child(
                                             div()
@@ -1855,39 +1904,46 @@ impl Workbench {
                                     ),
                             ),
                     )
+                    .when(!narrow, |row| {
+                        row.child(
+                            div()
+                                .id("send-environment")
+                                .flex()
+                                .items_center()
+                                .flex_none()
+                                .max_w(px(180.))
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(if self.active_environment.is_some() {
+                                    SUCCESS
+                                } else {
+                                    TEXT_MUTED
+                                }))
+                                .child(self.environment_name(cx)),
+                        )
+                    })
                     .child(
                         div()
-                            .id("send-environment")
-                            .flex()
-                            .items_center()
-                            .flex_none()
-                            .max_w(px(180.))
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(rgb(if self.active_environment.is_some() {
-                                SUCCESS
-                            } else {
-                                TEXT_MUTED
-                            }))
-                            .child(self.environment_name(cx)),
-                    )
-                    .child(
-                        action("send")
-                            .accessibility_label(send_label)
-                            .h(px(40.))
-                            .min_w(px(112.))
-                            .px(px(14.))
-                            .flex_none()
-                            .rounded(px(8.))
-                            .bg(rgb(if sending { BG_SEGMENT_ON } else { ACCENT }))
-                            .text_color(rgb(if sending { TEXT } else { ON_ACCENT }))
-                            .hover(move |style| {
-                                style.bg(rgb(if sending { BG_RAISED } else { ACCENT_TEXT }))
-                            })
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(send_label)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.send_or_cancel(window, cx)),
+                            .when(narrow, |row| row.w_full().flex().justify_end())
+                            .when(!narrow, |row| row.flex_none())
+                            .child(
+                                action("send")
+                                    .accessibility_label(send_label)
+                                    .h(px(40.))
+                                    .min_w(px(112.))
+                                    .px(px(14.))
+                                    .flex_none()
+                                    .rounded(px(8.))
+                                    .bg(rgb(if sending { BG_SEGMENT_ON } else { ACCENT }))
+                                    .text_color(rgb(if sending { TEXT } else { ON_ACCENT }))
+                                    .hover(move |style| {
+                                        style.bg(rgb(if sending { BG_RAISED } else { ACCENT_TEXT }))
+                                    })
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(send_label)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_or_cancel(window, cx)
+                                    })),
                             ),
                     ),
             )
@@ -1906,6 +1962,7 @@ impl Workbench {
                         .child(notice),
                 )
             })
+            .children(self.curl_notice(request_id, cx))
             .when_some(draft.method_error.clone(), |bar, error| {
                 bar.child(
                     div()
@@ -2099,6 +2156,9 @@ impl Render for Workbench {
         let has_draft_notice = self
             .current_request()
             .is_some_and(|id| self.drafts[id].draft_notice.is_some());
+        let curl_lines = self
+            .current_request()
+            .map_or(0, |id| self.drafts[id].curl_notice.len());
         // Como no banner: a margem do bloco e uma linha por aviso do histórico.
         let history_height = match self
             .current_request()
@@ -2110,7 +2170,8 @@ impl Render for Workbench {
         let extra = px(24.
             * (usize::from(missing_url)
                 + usize::from(has_method_error)
-                + usize::from(has_draft_notice)) as f32
+                + usize::from(has_draft_notice)
+                + curl_lines) as f32
             + banner_height
             + history_height);
         let title_height = if client_decorated {
@@ -2288,7 +2349,7 @@ impl Render for Workbench {
                                     .min_w_0()
                                     .min_h_0()
                                     .overflow_y_scroll()
-                                    .child(self.request_bar(window, cx))
+                                    .child(self.request_bar(window, narrow, cx))
                                     .child(
                                         div()
                                             .flex_1()
@@ -2383,6 +2444,7 @@ fn panel() -> Div {
 fn tabs() -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .flex_none()
         .gap_1()
@@ -2395,6 +2457,7 @@ fn tab_button(id: impl Into<ElementId>, title: &'static str, selected: bool) -> 
     Button::new(id)
         .accessibility_label(title)
         .flex()
+        .flex_none()
         .items_center()
         .h(px(39.))
         .border_b_2()

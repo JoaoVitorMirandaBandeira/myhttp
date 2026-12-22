@@ -6,12 +6,14 @@ use std::{
 
 use super::*;
 
+mod curl;
 mod disabled;
 mod history;
 mod import;
 mod organize;
 mod preview;
 mod upload;
+mod vault;
 
 impl Store {
     /// Salva um formulário direto numa posição, como uma aba sem rascunho recuperado.

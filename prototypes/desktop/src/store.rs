@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::{HttpMethod, body::BodyKind, demo::EXAMPLES};
 
+mod curl;
 mod drafts;
 mod history;
 mod import;
@@ -29,14 +30,17 @@ pub use history::{
 };
 pub use import::{Import, Summary, read_import};
 pub use oauth::{FlowKind, Profile};
-pub use preview::{EffectiveAuth, Inspected, Screen, sensitive_header, sensitive_name};
+pub use preview::{EffectiveAuth, Inspected, MASK, Screen, sensitive_header, sensitive_name};
 pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
     scope_target, uses_name,
 };
 pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef};
 pub use upload::{MultipartKind, MultipartRow, UploadPreview, UploadPreviewField, inspect_path};
-pub use vault::{FROM_VAULT, Prepared, from_vault, shared_vault, simulated_vault, system_vault};
+pub use vault::{
+    FROM_VAULT, Prepared, SaveError, can_save, from_session, from_vault, replace_saved,
+    save_literal, save_session, shared_keyring, shared_vault, simulated_vault, system_vault,
+};
 
 /// Chaves deste programa nos campos `extra` do formato v2.
 const DESCRIPTIONS: &str = "desktop_descriptions";

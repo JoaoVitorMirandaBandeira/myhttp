@@ -2,7 +2,7 @@
 
 A crate `myhttp-secrets` oferece referências a credenciais, migração seletiva e exportação sanitizada. O motor Rust usa essas referências nos comandos `check` e `send`.
 
-A janela Rust resolve as mesmas referências no envio em "HTTP real", com as regras do `send`. A prévia e o modo de simulação não leem o cofre. A janela ainda não cria nem edita segredos, por isso `session/` não tem de onde vir nela. A resposta do servidor aparece como foi recebida, mesmo que devolva a credencial; só o painel de 401 e 403 a mascara, quando tem 4 caracteres ou mais.
+A janela Rust resolve as mesmas referências no envio em "HTTP real", com as regras do `send`. A prévia e o modo de simulação não leem o cofre. A janela cria referências `keyring/` pelo botão "Guardar no cofre", na autenticação (token, senha ou chave) e nas variáveis marcadas como secretas: o valor vai ao cofre do sistema e o campo passa a mostrar a referência `keyring/`, só depois de a gravação dar certo. Quando essa gravação falha porque o cofre está bloqueado ou indisponível, o botão "Usar só nesta sessão" guarda o valor só em memória e o campo passa a mostrar a referência `session/`; ela some ao fechar o aplicativo, e o envio então pede a credencial de novo. Apagar itens do cofre ainda não existe nela, e um valor trocado fica no cofre sem uso. A resposta do servidor aparece como foi recebida, mesmo que devolva a credencial; só o painel de 401 e 403 a mascara, quando tem 4 caracteres ou mais.
 
 ## Formato das referências
 
