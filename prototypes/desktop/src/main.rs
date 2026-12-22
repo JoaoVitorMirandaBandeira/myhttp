@@ -1654,7 +1654,7 @@ impl Workbench {
         let actions_gap = if compact_actions { px(4.) } else { px(8.) };
         let crumb_min_width = px(320.).min(available);
         let name_width = if narrow {
-            px(280.).min((available - px(28.)).max(px(0.)))
+            px(280.).min((available - px(100.)).max(px(0.)))
         } else {
             px(280.)
         };
@@ -2205,14 +2205,14 @@ impl Render for Workbench {
         } else {
             px(CHROME_HEIGHT)
         };
-        let panel_floor = if narrow { px(140.) } else { px(230.) };
+        let panel_floor = if narrow { px(470.) } else { px(230.) };
         let height =
             (viewport.height - padding.top - padding.bottom - title_height - reserved - extra)
                 .max(panel_floor);
-        let request_floor = if narrow { px(84.) } else { px(110.) };
+        let request_floor = if narrow { px(190.) } else { px(110.) };
         let max_request = (height * 0.46).max(request_floor);
-        let response_floor = if narrow { px(60.) } else { px(110.) };
-        let panels_floor = if narrow { px(140.) } else { px(220.) };
+        let response_floor = if narrow { px(280.) } else { px(110.) };
+        let panels_floor = if narrow { px(470.) } else { px(220.) };
         let panels = self.current_request().map(|id| {
             if side_by_side {
                 h_resizable("horizontal")
