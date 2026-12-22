@@ -1,7 +1,4 @@
-use std::{
-    cell::Cell,
-    path::{Path, PathBuf},
-};
+use std::{cell::Cell, path::Path};
 
 use gpui_kit::{
     component::{
@@ -14,11 +11,12 @@ use gpui_kit::{
 };
 
 use crate::{
-    Choice, ChoiceState, Icon, IconName, Workbench, action, choice,
+    Choice, ChoiceState, Workbench, action, choice,
     json_format::{apply_format, diagnose_json},
     pairs::{PairEditor, PairKind},
     store::Form,
     theme::*,
+    upload::{MultipartEditor, render_file_body},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,10 +41,10 @@ impl BodyKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "Nenhum",
-            Self::FormData => "form-data",
+            Self::FormData => "Multipart",
             Self::UrlEncoded => "x-www-form-urlencoded",
             Self::Raw => "raw",
-            Self::Binary => "binary",
+            Self::Binary => "Arquivo",
             Self::GraphQl => "GraphQL",
         }
     }
@@ -73,12 +71,12 @@ const FORMATS: [(&str, &str, &str, &str); 5] = [
 pub struct BodyDraft {
     pub kind: BodyKind,
     pub raw: Entity<EditorState>,
-    pub form: PairEditor,
+    pub multipart: MultipartEditor,
     pub urlencoded: PairEditor,
     pub raw_format: usize,
     raw_select: ChoiceState,
     raw_format_error: Option<String>,
-    binary: Option<PathBuf>,
+    binary: String,
     gql_query: Entity<EditorState>,
     gql_variables: Entity<EditorState>,
     gql_format_error: Option<String>,
@@ -165,18 +163,26 @@ impl BodyDraft {
             gql_query,
             gql_variables,
             gql_format_error: None,
-            binary: None,
-            form: PairEditor::new(id, PairKind::FormData, &[], window, cx),
+            binary: loaded.file_path.clone(),
+            multipart: MultipartEditor::new(id, &loaded.multipart, window, cx),
             urlencoded: PairEditor::new(id, PairKind::UrlEncoded, &loaded.urlencoded, window, cx),
             heights: [px(150.); 3],
             _subscriptions: subscriptions,
         }
     }
 
+    pub fn binary_path(&self) -> &str {
+        &self.binary
+    }
+
+    pub fn set_binary_path(&mut self, path: String) {
+        self.binary = path;
+    }
+
     pub fn preferred_height(&self) -> f32 {
         match self.kind {
             BodyKind::None => 130.,
-            BodyKind::FormData => self.form.preferred_height(),
+            BodyKind::FormData => self.multipart.preferred_height(),
             BodyKind::UrlEncoded => self.urlencoded.preferred_height(),
             BodyKind::Raw | BodyKind::GraphQl => 250.,
             BodyKind::Binary => 184.,
@@ -187,8 +193,12 @@ impl BodyDraft {
     pub fn has_hidden_content(&self, cx: &App) -> bool {
         let has_rows =
             |editor: &PairEditor| editor.snapshot(cx).is_none_or(|rows| !rows.is_empty());
-        self.binary.is_some()
-            || has_rows(&self.form)
+        !self.binary.is_empty()
+            || self
+                .multipart
+                .snapshot(cx)
+                .iter()
+                .any(|row| !(row.name.is_empty() && row.value.is_empty() && row.path.is_empty()))
             || has_rows(&self.urlencoded)
             || !self.gql_query.read(cx).value().is_empty()
             || !matches!(self.gql_variables.read(cx).value().trim(), "" | "{}")
@@ -196,11 +206,10 @@ impl BodyDraft {
 
     fn automatic_content_type(&self) -> Option<&'static str> {
         match self.kind {
-            BodyKind::None => None,
+            BodyKind::None | BodyKind::Binary => None,
             BodyKind::FormData => Some("multipart/form-data"),
             BodyKind::UrlEncoded => Some("application/x-www-form-urlencoded"),
             BodyKind::Raw => Some(FORMATS[self.raw_format].2),
-            BodyKind::Binary => Some("application/octet-stream"),
             BodyKind::GraphQl => Some("application/json"),
         }
     }
@@ -330,7 +339,7 @@ impl Workbench {
                 .py_2()
                 .text_color(rgb(TEXT_MUTED))
                 .child("Esta requisição não envia corpo."),
-            BodyKind::FormData => body.form.render(window, cx),
+            BodyKind::FormData => body.multipart.render(&variables, window, cx),
             BodyKind::UrlEncoded => body.urlencoded.render(window, cx),
             BodyKind::Raw => div()
                 .child(code_box(
@@ -441,67 +450,7 @@ impl Workbench {
                     validation(&body.gql_variables, "JSON das variáveis"),
                     |area, err| area.child(validation_error(err)),
                 ),
-            BodyKind::Binary => {
-                let (title, subtitle) = if let Some(path) = body.binary.as_deref() {
-                    let size = path.metadata().map_or(0, |m| m.len());
-                    (
-                        file_name(path),
-                        format!("{} · enviado como corpo bruto", size_label(size)),
-                    )
-                } else {
-                    (
-                        "Selecionar arquivo".to_owned(),
-                        "O conteúdo do arquivo é enviado sem transformação.".to_owned(),
-                    )
-                };
-                div().child(
-                    action("binary-file")
-                        .w_full()
-                        .max_w(px(560.))
-                        .justify_start()
-                        .gap(px(14.))
-                        .p(px(18.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_dashed()
-                        .border_color(rgb(BORDER_STRONG))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(40.))
-                                .flex_none()
-                                .rounded(px(8.))
-                                .bg(rgb(BG_RAISED))
-                                .text_color(rgb(ACCENT_TEXT))
-                                .child(Icon::new(IconName::File).size(px(18.))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_start()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .max_w_full()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT))
-                                        .child(title),
-                                )
-                                .child(div().text_size(px(12.)).child(subtitle)),
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            pick_file(cx, move |this, path, cx| {
-                                this.drafts[request].body.binary = Some(path);
-                                this.touch(request, cx);
-                            })
-                        })),
-                )
-            }
+            BodyKind::Binary => render_file_body(request, &body.binary, &variables, cx),
         };
         div().child(controls).child(content)
     }
@@ -595,7 +544,7 @@ fn code_box(
 
 pub fn pick_file(
     cx: &mut Context<Workbench>,
-    update: impl FnOnce(&mut Workbench, PathBuf, &mut Context<Workbench>) + 'static,
+    update: impl FnOnce(&mut Workbench, std::path::PathBuf, &mut Context<Workbench>) + 'static,
 ) {
     let receiver = cx.prompt_for_paths(PathPromptOptions {
         files: true,
