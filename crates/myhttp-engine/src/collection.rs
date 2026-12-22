@@ -2,6 +2,7 @@
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -131,8 +132,13 @@ fn unknown_field<'a>(written: &'a Value, understood: &Value) -> Option<&'a str> 
                 .iter()
                 .find_map(|(name, value)| match understood.get(name) {
                     Some(understood) => unknown_field(value, understood),
-                    // As listas vazias de uma etapa não são serializadas.
-                    None => (!value.as_array().is_some_and(Vec::is_empty)).then_some(name),
+                    None => {
+                        // As listas vazias de uma etapa não são serializadas.
+                        let omitted = matches!(name.as_str(), "assertions" | "extractions")
+                            && understood.contains_key("request_id")
+                            && value.as_array().is_some_and(Vec::is_empty);
+                        (!omitted).then_some(name)
+                    }
                 })
         }
         (Value::Array(written), Value::Array(understood)) => written
@@ -158,8 +164,9 @@ fn read_data(path: &Path) -> Result<DataSet, String> {
     parse(&bytes).map_err(|error| error.to_string())
 }
 
-/// Abre os relatórios antes do primeiro envio. Só esvazia os arquivos depois de confirmar que
-/// nenhum é o workspace, o plano, os dados ou o outro relatório, mesmo por link ou outro caminho.
+/// Abre os relatórios antes do primeiro envio. Um destino existente precisa ser arquivo regular.
+/// Só esvazia os arquivos depois de confirmar que nenhum é o workspace, o plano, os dados, a saída
+/// do comando ou o outro relatório, mesmo por link ou outro caminho.
 fn open_reports(
     paths: [Option<&PathBuf>; 2],
     protected: &[&Path],
@@ -171,31 +178,35 @@ fn open_reports(
         .map(|path| std::fs::metadata(path).map(|metadata| identity(&metadata)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(failed)?;
+    // Redirecionados para um arquivo, o stdout e o stderr também não podem ser esvaziados.
+    for output in [std::io::stdout().as_fd(), std::io::stderr().as_fd()] {
+        let output = File::from(output.try_clone_to_owned().map_err(failed)?);
+        taken.push(identity(&output.metadata().map_err(failed)?));
+    }
     let mut files = [None, None];
     for (slot, path) in files.iter_mut().zip(paths) {
         let Some(path) = path else { continue };
+        // Verificado antes de abrir: abrir um pipe nomeado sem leitor bloqueia.
+        if std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()) {
+            return Err("O destino de um relatório precisa ser um arquivo regular.".into());
+        }
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)
             .map_err(failed)?;
-        let metadata = file.metadata().map_err(failed)?;
-        // Destinos como `/dev/null` podem ser repetidos e não são esvaziados.
-        if metadata.is_file() {
-            if taken.contains(&identity(&metadata)) {
-                return Err("Um relatório não pode sobrescrever o workspace, o plano, os dados ou o outro relatório.".into());
-            }
-            taken.push(identity(&metadata));
+        let opened = identity(&file.metadata().map_err(failed)?);
+        if taken.contains(&opened) {
+            return Err("Um relatório não pode sobrescrever o workspace, o plano, os dados, a saída do comando ou o outro relatório.".into());
         }
-        *slot = Some((file, metadata.is_file()));
+        taken.push(opened);
+        *slot = Some(file);
     }
-    for (file, regular) in files.iter().flatten() {
-        if *regular {
-            file.set_len(0).map_err(failed)?;
-        }
+    for file in files.iter().flatten() {
+        file.set_len(0).map_err(failed)?;
     }
-    Ok(files.map(|slot| slot.map(|(file, _)| file)))
+    Ok(files)
 }
 
 fn write_report(mut file: File, content: &str) -> std::io::Result<()> {
@@ -307,7 +318,14 @@ fn describe(review: &Review) -> String {
                         VariableOrigin::Folder => "pasta",
                         VariableOrigin::Collection => "coleção",
                     };
-                    format!("{} ({origin})", one_line(&variable.name))
+                    let rows: Vec<String> =
+                        variable.missing_rows.iter().map(usize::to_string).collect();
+                    let missing = match rows.as_slice() {
+                        [] => String::new(),
+                        [row] => format!("; ausente na iteração {row}"),
+                        rows => format!("; ausente nas iterações {}", rows.join(", ")),
+                    };
+                    format!("{} ({origin}{missing})", one_line(&variable.name))
                 })
                 .collect();
             lines.push(format!("   variáveis: {}", variables.join(", ")));

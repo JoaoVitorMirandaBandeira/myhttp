@@ -364,6 +364,106 @@ fn usage_plan_and_file_errors_exit_with_two_before_sending() {
 }
 
 #[test]
+fn report_destination_must_be_a_regular_file() {
+    let project = Project::new();
+    project.plan(json!({"environment": "a", "steps": [step("ok", 200)]}));
+
+    // Aqui o stdout e o stderr do comando são pipes.
+    for target in ["/dev/null", "/dev/stdout", "/dev/stderr"] {
+        for option in ["--report-json", "--report-junit"] {
+            assert_code(&project.run(&[option, target]), 2);
+        }
+    }
+    assert!(project.server.received().is_empty());
+}
+
+#[test]
+fn report_cannot_be_the_file_that_receives_the_command_output() {
+    let project = Project::new();
+    project.plan(json!({"environment": "a", "steps": [step("ok", 200)]}));
+    let log = || {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(project.path("saida.log"))
+            .unwrap()
+    };
+
+    // Redirecionados para um arquivo, `/dev/stdout` e `/dev/stderr` são arquivos regulares.
+    for target in ["/dev/stdout", "saida.log"] {
+        project.write("saida.log", "anterior\n");
+        let status = project
+            .command(&["run", "plano.json", "--report-junit", target])
+            .stdout(log())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2), "{target}");
+        assert_eq!(project.read("saida.log"), "anterior\n", "{target}");
+    }
+
+    project.write("saida.log", "anterior\n");
+    let status = project
+        .command(&["run", "plano.json", "--report-json", "/dev/stderr"])
+        .stderr(log())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+    assert!(project.read("saida.log").starts_with("anterior\n"));
+    assert!(project.server.received().is_empty());
+}
+
+#[test]
+fn empty_lists_are_tolerated_only_for_assertions_and_extractions_of_a_step() {
+    let project = Project::new();
+    let step = json!({"request_id": "ok"});
+    let invalid = [
+        json!({"environment": "a", "steps": [{"request_id": "ok", "assertion": []}]}),
+        json!({"environment": "a", "steps": [step], "assertions": []}),
+        json!({"environment": "a", "steps": [step], "extractions": []}),
+        json!({"environment": "a", "steps": [step], "data": []}),
+        json!({"environment": "a", "steps": [{"request_id": "ok", "extractions": [{
+            "variable": "item",
+            "source": {"type": "json", "path": "$.id", "assertions": []}
+        }]}]}),
+    ];
+    for plan in invalid {
+        project.plan(plan.clone());
+        let output = project.run(&[]);
+        assert_eq!(output.status.code(), Some(2), "{plan}");
+        assert!(text(&output.stderr).contains("Campo desconhecido no plano"));
+    }
+    assert!(project.server.received().is_empty());
+}
+
+#[test]
+fn review_shows_the_iterations_without_a_data_column() {
+    let project = Project::new();
+    project.plan(json!({"environment": "a", "steps": [step("ok", 200)]}));
+    let review = |data: &str| {
+        project.write("dados.json", data);
+        let output = project.run(&["--data", "dados.json", "--review"]);
+        assert_code(&output, 0);
+        text(&output.stdout)
+    };
+
+    let stdout = review(r#"[{"prefixo": "x"}, {"linha": "y"}, {"prefixo": "z"}]"#);
+    assert!(
+        stdout.contains("prefixo (dados; ausente na iteração 2), token (ambiente)"),
+        "{stdout}"
+    );
+
+    let stdout = review(r#"[{"prefixo": "x"}, {}, {"prefixo": "z"}, {}]"#);
+    assert!(
+        stdout.contains("prefixo (dados; ausente nas iterações 2, 4), token"),
+        "{stdout}"
+    );
+
+    let stdout = review(r#"[{"prefixo": "x"}]"#);
+    assert!(stdout.contains("prefixo (dados), token"), "{stdout}");
+    assert!(project.server.received().is_empty());
+}
+
+#[test]
 fn review_describes_the_plan_without_sending_or_showing_values() {
     let project = Project::new();
     project.plan(json!({"environment": "a", "steps": [step("ok", 200)]}));

@@ -20,7 +20,7 @@ myhttp-engine --workspace workspace.json run plano.json --data dados.csv \
 
 `run` e `send` aceitam `--timeout-ms`, `--connect-timeout-ms`, `--max-body-bytes`, `--follow-redirects` e `--max-redirects`. `--data` é um arquivo `.csv` ou `.json`, escolhido pela extensão.
 
-`--review` mostra ambiente, política de erro, iterações, método, URL como está escrita (sem parâmetros sensíveis nem usuário e senha), nomes e origens das variáveis e colunas dos dados. Não envia nada, não resolve credenciais e não mostra valores de variáveis. Não pode ser usado junto com as opções de relatório.
+`--review` mostra ambiente, política de erro, iterações, método, URL como está escrita (sem parâmetros sensíveis nem usuário e senha), nomes e origens das variáveis, colunas dos dados e as iterações cuja linha não tem a coluna de uma variável. Não envia nada, não resolve credenciais e não mostra valores de variáveis. Não pode ser usado junto com as opções de relatório.
 
 ### Códigos de saída de `run`
 
@@ -42,7 +42,7 @@ O stdout traz um resumo por iteração e etapa, com os erros e as verificações
 - `--report-json`: `cancelled` e `iterations[]`, cada uma com `number` e `steps[]` (`request_id`, `name`, `status`, `http_status`, `latency_ms`, `error`, `assertions[]` e `extractions[]`, com `passed` e `message`). `status` é `enviado`, `falhou` ou `nao_executado`.
 - `--report-junit`: uma `testsuite` por iteração e um `testcase` por etapa. Falha de preparo ou envio é `error`; asserção ou extração não atendida é `failure`; etapa não executada é `skipped`.
 
-Os relatórios existentes são substituídos. O comando recusa um destino que seja o workspace, o plano, os dados ou o outro relatório, mesmo por link. Os arquivos são abertos e esvaziados antes do primeiro envio: um destino sem permissão não gera tráfego, e um processo encerrado à força deixa os relatórios vazios.
+Os relatórios existentes são substituídos. O comando recusa, com código `2` e antes de enviar, um destino existente que não seja arquivo regular (como `/dev/null` ou um pipe) ou que seja o workspace, o plano, os dados, o arquivo para onde vai o stdout ou o stderr, ou o outro relatório, mesmo por link. Os arquivos são abertos e esvaziados antes do primeiro envio: um destino sem permissão não gera tráfego, e um processo encerrado à força deixa os relatórios vazios.
 
 ### Segredos
 
@@ -160,7 +160,7 @@ jobs:
 
 Na prévia, `missing_rows` lista as iterações sem a coluna de uma variável que vem dos dados. Nelas vale a extração ou a variável do workspace; sem nenhuma, `problem` cita as iterações.
 
-No comando, um campo desconhecido no plano é erro: um nome digitado errado deixaria de verificar algo sem avisar. Uma etapa sem `assertions` aceita qualquer status, inclusive 500.
+No comando, um campo desconhecido no plano é erro: um nome digitado errado deixaria de verificar algo sem avisar. Isso vale também para um campo desconhecido com lista vazia; só `assertions` e `extractions` de uma etapa podem vir vazias. Uma etapa sem `assertions` aceita qualquer status, inclusive 500.
 
 ## Dados de teste
 
