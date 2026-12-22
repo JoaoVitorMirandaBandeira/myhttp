@@ -572,3 +572,90 @@ fn send_command_streams_multipart_and_single_file_uploads_to_local_server() {
     assert!(export_stderr.contains("upload"));
     assert!(!export_stdout.contains("conteudo-binario-de-teste"));
 }
+
+#[test]
+fn check_rejects_missing_upload_files_and_invalid_mime_without_reading_content() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace.json");
+    let present = directory.path().join("presente.bin");
+    let missing = directory.path().join("ausente.bin");
+    std::fs::write(&present, b"conteudo-sintetico").unwrap();
+    let request = |id: &str, upload: serde_json::Value| {
+        serde_json::json!({
+            "id": id,
+            "name": id,
+            "method": "POST",
+            "url": "http://127.0.0.1:9/upload",
+            "headers": "",
+            "params": "",
+            "body_type": "Nenhum",
+            "body": "",
+            "upload": upload,
+            "auth_type": "Nenhuma",
+            "auth_name": "",
+            "auth_value": "",
+            "folder": ""
+        })
+    };
+    let doc = serde_json::json!({
+        "version": 2,
+        "environments": [],
+        "collections": [{
+            "id": "c",
+            "name": "Uploads",
+            "variables": {},
+            "requests": [
+                request("missing", serde_json::json!({
+                    "type": "file",
+                    "path": missing.to_string_lossy()
+                })),
+                request("bad-mime", serde_json::json!({
+                    "type": "multipart",
+                    "fields": [{
+                        "type": "file",
+                        "name": "anexo",
+                        "path": present.to_string_lossy(),
+                        "content_type": "nao-e-mime"
+                    }]
+                })),
+                request("valid", serde_json::json!({
+                    "type": "multipart",
+                    "fields": [{
+                        "type": "file",
+                        "name": "anexo",
+                        "path": present.to_string_lossy(),
+                        "content_type": "text/plain"
+                    }]
+                }))
+            ]
+        }]
+    });
+    std::fs::write(&workspace, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let check = |id: &str| {
+        Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(["check", id])
+            .output()
+            .unwrap()
+    };
+
+    let output = check("missing");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("não encontrado"), "{stderr}");
+    assert!(!stderr.contains("conteudo-sintetico"));
+
+    let output = check("bad-mime");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("MIME inválido"), "{stderr}");
+
+    let output = check("valid");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("pronta."));
+}

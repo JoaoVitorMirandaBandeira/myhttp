@@ -20,7 +20,7 @@ use myhttp_secrets::{
 };
 use myhttp_transport::{
     CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, MultipartField, RedirectPolicy,
-    TransportClient, TransportError, TransportOptions, UploadBody,
+    TransportClient, TransportError, TransportOptions, UploadBody, is_valid_mime,
 };
 use serde::Serialize;
 
@@ -570,6 +570,9 @@ fn run(args: ArgMatches) -> Result<(), String> {
                 .get_one::<String>("request-id")
                 .expect("ID é obrigatório");
             let (request, upload, _) = prepare_with_secrets(&workspace, id)?;
+            if let Some(upload) = &upload {
+                validate_upload(upload)?;
+            }
             match upload {
                 Some(PreparedUpload::File(_)) => {
                     println!(
@@ -615,6 +618,46 @@ fn run(args: ArgMatches) -> Result<(), String> {
                 workspace.environments.len()
             );
         }
+    }
+    Ok(())
+}
+
+fn validate_upload(upload: &PreparedUpload) -> Result<(), String> {
+    match upload {
+        PreparedUpload::File(path) => check_upload_file(path),
+        PreparedUpload::Multipart(fields) => {
+            for field in fields {
+                if let PreparedField::File {
+                    content_type: Some(mime),
+                    ..
+                } = field
+                    && !is_valid_mime(mime)
+                {
+                    return Err(
+                        "MIME inválido em um campo de upload; use o formato tipo/subtipo.".into(),
+                    );
+                }
+            }
+            for field in fields {
+                if let PreparedField::File { path, .. } = field {
+                    check_upload_file(path)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_upload_file(path: &Path) -> Result<(), String> {
+    let metadata = std::fs::metadata(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => "Arquivo de upload não encontrado.".to_owned(),
+        std::io::ErrorKind::PermissionDenied => {
+            "Sem permissão para acessar um arquivo de upload.".to_owned()
+        }
+        _ => "Não foi possível acessar um arquivo de upload.".to_owned(),
+    })?;
+    if !metadata.is_file() {
+        return Err("O caminho de um upload não é um arquivo regular.".into());
     }
     Ok(())
 }

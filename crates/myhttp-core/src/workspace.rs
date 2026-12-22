@@ -92,7 +92,7 @@ pub struct Request {
 
 /// Corpo enviado por streaming a partir de arquivo único ou formulário `multipart/form-data`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Upload {
     File {
         path: String,
@@ -105,7 +105,7 @@ pub enum Upload {
 
 /// Campo ordenado de um formulário multipart persistido no workspace.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UploadField {
     Text {
         name: String,
@@ -219,6 +219,8 @@ pub enum WorkspaceError {
     Read(#[from] std::io::Error),
     #[error("O workspace contém JSON inválido ou campos incompatíveis.")]
     Invalid,
+    #[error("Campo desconhecido em upload: {0}.")]
+    UnknownUploadField(String),
     #[error("Versão do workspace incompatível: {0}. Versões aceitas: 1 e 2.")]
     Version(u64),
 }
@@ -245,10 +247,19 @@ pub(crate) fn parse_workspace(
     if !matches!(version, LEGACY_VERSION | CURRENT_VERSION) {
         return Err(WorkspaceError::Version(version));
     }
-    let mut workspace: Workspace =
-        serde_json::from_slice(bytes).map_err(|_| WorkspaceError::Invalid)?;
+    let mut workspace: Workspace = serde_json::from_slice(bytes).map_err(parse_error)?;
     workspace.extra.remove("version");
     Ok((workspace, version, document))
+}
+
+fn parse_error(error: serde_json::Error) -> WorkspaceError {
+    let message = error.to_string();
+    if let Some(rest) = message.strip_prefix("unknown field `")
+        && let Some((field, _)) = rest.split_once('`')
+    {
+        return WorkspaceError::UnknownUploadField(field.to_owned());
+    }
+    WorkspaceError::Invalid
 }
 
 #[derive(Serialize)]
