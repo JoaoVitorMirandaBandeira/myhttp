@@ -304,6 +304,9 @@ fn comando_casos(
     } else {
         executar_casos_funcao(programa, argumentos_servidor, &arquivo, prazo, &cancelar)
     };
+    // Lido uma vez, depois da execução: cancelamento vence qualquer outro resultado.
+    let cancelado = cancelar.cancelado();
+    let nao_executados = arquivo.casos.len() - resultados.len();
     let mut falhas = 0;
     for resultado in &resultados {
         if resultado.passou {
@@ -325,10 +328,17 @@ fn comando_casos(
             None => {}
         }
     }
-    println!(
+    let mut resumo = format!(
         "resumo: {} passaram, {} falharam",
         resultados.len().saturating_sub(falhas),
         falhas
     );
+    if cancelado {
+        resumo.push_str(&format!(", {nao_executados} não executados"));
+    }
+    println!("{resumo}");
+    if cancelado {
+        return Ok(130);
+    }
     Ok(if falhas > 0 { 1 } else { 0 })
 }

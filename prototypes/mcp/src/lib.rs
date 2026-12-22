@@ -5,19 +5,26 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::process::CommandExt,
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
     time::{Duration, Instant},
 };
 
 use serde_json::{Map, Value, json};
+
+/// Intervalo de consulta a prazo e cancelamento nas esperas.
+const INTERVALO: Duration = Duration::from_millis(10);
+
+/// Número do sinal SIGKILL no Linux.
+const SIGKILL: i32 = 9;
 
 /// Sinalizado pelo tratador de SIGINT do executável de linha de comando.
 static INTERRUPCAO: AtomicBool = AtomicBool::new(false);
@@ -28,6 +35,7 @@ extern "C" fn tratar_interrupcao(_sinal: i32) {
 
 unsafe extern "C" {
     fn signal(sinal: i32, tratador: extern "C" fn(i32)) -> usize;
+    fn kill(pid: i32, sinal: i32) -> i32;
 }
 
 /// Instala SIGINT (código 2 no Linux) sem depender de outra biblioteca.
@@ -125,7 +133,8 @@ enum MensagemLida {
 /// Cliente MCP mínimo: initialize, notifications/initialized, tools/list e tools/call.
 pub struct ClienteMcp {
     child: Child,
-    stdin: Option<ChildStdin>,
+    /// Canal para a thread que escreve na entrada do servidor.
+    entrada: Option<Sender<Vec<u8>>>,
     leitura: Receiver<MensagemLida>,
     cancelar: Cancelar,
     prazo: Duration,
@@ -145,7 +154,8 @@ impl ClienteMcp {
             .args(argumentos)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::inherit())
+            .process_group(0);
         let mut child = comando.spawn().map_err(|erro| {
             Erro::Processo(format!("não foi possível iniciar '{programa}': {erro}"))
         })?;
@@ -157,6 +167,8 @@ impl ClienteMcp {
             matar_processo(&mut child);
             return Err(Erro::Processo("stdout do servidor indisponível".into()));
         };
+        let (envio_entrada, recepcao_entrada) = mpsc::channel();
+        thread::spawn(move || escrever_entrada(stdin, recepcao_entrada));
         let (envio, leitura) = mpsc::channel();
         thread::spawn(move || {
             let mut leitor = BufReader::new(stdout);
@@ -182,7 +194,7 @@ impl ClienteMcp {
         });
         let mut cliente = Self {
             child,
-            stdin: Some(stdin),
+            entrada: Some(envio_entrada),
             leitura,
             cancelar,
             prazo,
@@ -213,18 +225,20 @@ impl ClienteMcp {
         Ok(cliente)
     }
 
+    /// Enfileira a mensagem para a thread de escrita e volta sem esperar a escrita:
+    /// quem tem prazo e cancelamento é a espera da resposta. Falha de envio quer
+    /// dizer que a thread já terminou (EPIPE, por exemplo); não reprova aqui, porque
+    /// a resposta pode já ter chegado. Se não chegar, a leitura reprova.
     fn enviar(&mut self, mensagem: &Value) -> Result<(), Erro> {
-        let texto = serde_json::to_string(mensagem)
+        let mut texto = serde_json::to_string(mensagem)
             .map_err(|erro| Erro::Processo(format!("falha ao serializar mensagem: {erro}")))?;
-        let stdin = self
-            .stdin
-            .as_mut()
+        texto.push('\n');
+        let entrada = self
+            .entrada
+            .as_ref()
             .ok_or_else(|| Erro::Processo("stdin do servidor já fechado".into()))?;
-        stdin
-            .write_all(texto.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-            .and_then(|()| stdin.flush())
-            .map_err(|erro| Erro::Processo(format!("falha ao escrever no servidor: {erro}")))
+        let _ = entrada.send(texto.into_bytes());
+        Ok(())
     }
 
     fn notificar(&mut self, metodo: &str) -> Result<(), Erro> {
@@ -245,8 +259,10 @@ impl ClienteMcp {
             "method": metodo,
             "params": parametros,
         });
+        // O prazo é por requisição: cobre a escrita pendente e a espera da resposta.
+        let fim = Instant::now() + self.prazo;
         let resultado = match self.enviar(&mensagem) {
-            Ok(()) => self.esperar_resposta(id, self.prazo),
+            Ok(()) => self.esperar_resposta(id, fim),
             Err(erro) => Err(erro),
         };
         if resultado.is_err() {
@@ -255,17 +271,16 @@ impl ClienteMcp {
         resultado
     }
 
-    fn esperar_resposta(&self, id: u64, prazo: Duration) -> Result<Value, Erro> {
-        let prazo_fim = Instant::now() + prazo;
+    fn esperar_resposta(&self, id: u64, fim: Instant) -> Result<Value, Erro> {
         loop {
             if self.cancelar.cancelado() {
                 return Err(Erro::Cancelado);
             }
             let agora = Instant::now();
-            if agora >= prazo_fim {
-                return Err(Erro::Prazo(prazo.as_millis() as u64));
+            if agora >= fim {
+                return Err(Erro::Prazo(self.prazo.as_millis() as u64));
             }
-            let espera = (prazo_fim - agora).min(Duration::from_millis(10));
+            let espera = (fim - agora).min(INTERVALO);
             match self.leitura.recv_timeout(espera) {
                 Ok(MensagemLida::Linha(linha)) => {
                     let linha = linha.trim();
@@ -287,6 +302,10 @@ impl ClienteMcp {
                     if objeto.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
                         return Err(Erro::Protocolo("mensagem sem jsonrpc 2.0".into()));
                     }
+                    // Requisição ou notificação do servidor (tem 'method') não é resposta.
+                    if objeto.get("method").is_some() {
+                        continue;
+                    }
                     let Some(id_recebido) = objeto.get("id") else {
                         continue;
                     };
@@ -296,7 +315,9 @@ impl ClienteMcp {
                     if let Some(erro) = objeto.get("error") {
                         return Err(Erro::Rpc(texto_rpc(erro)));
                     }
-                    return Ok(objeto.get("result").cloned().unwrap_or(Value::Null));
+                    return objeto.get("result").cloned().ok_or_else(|| {
+                        Erro::Protocolo("resposta sem 'result' nem 'error'".into())
+                    });
                 }
                 Ok(MensagemLida::Fim) => {
                     return Err(Erro::Protocolo("o servidor encerrou a saída stdout".into()));
@@ -375,7 +396,7 @@ impl ClienteMcp {
         if self.finalizado {
             return;
         }
-        self.stdin.take();
+        self.entrada.take();
         matar_processo(&mut self.child);
         self.finalizado = true;
     }
@@ -384,7 +405,7 @@ impl ClienteMcp {
         if self.finalizado {
             return;
         }
-        self.stdin.take();
+        self.entrada.take();
         let prazo_fim = Instant::now() + Duration::from_millis(200);
         loop {
             match self.child.try_wait() {
@@ -408,9 +429,84 @@ impl Drop for ClienteMcp {
     }
 }
 
+/// Thread de escrita do MCP: escreve uma mensagem por vez. Se o filho para de
+/// ler ou sai, a thread termina; quem reprova é a espera da resposta.
+fn escrever_entrada(mut stdin: ChildStdin, recepcao: Receiver<Vec<u8>>) {
+    for mensagem in recepcao {
+        if stdin
+            .write_all(&mensagem)
+            .and_then(|()| stdin.flush())
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+/// Mata o grupo do filho (ele é líder do próprio grupo) e o colhe. O grupo leva
+/// também os netos que ainda seguram as pontas dos pipes; o pid do grupo é o do
+/// filho mesmo depois de colhido, então o kill do grupo continua valendo.
 fn matar_processo(child: &mut Child) {
+    // SAFETY: kill só envia um sinal ao grupo; se o grupo já não existe, o erro é ignorado.
+    unsafe {
+        kill(-(child.id() as i32), SIGKILL);
+    }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Lê uma saída inteira numa thread e entrega o resultado por canal, para que
+/// quem espera possa desistir no prazo sem fazer `join`.
+fn ler_em_thread<L: Read + Send + 'static>(mut leitor: L) -> Receiver<io::Result<Vec<u8>>> {
+    let (envio, recepcao) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let resultado = leitor.read_to_end(&mut buffer).map(|_| buffer);
+        let _ = envio.send(resultado);
+    });
+    recepcao
+}
+
+/// Espera um resultado de thread até `fim`, consultando o cancelamento a cada intervalo.
+fn esperar_ate<T>(
+    recepcao: &Receiver<T>,
+    fim: Instant,
+    prazo: Duration,
+    cancelar: &Cancelar,
+) -> Result<T, Erro> {
+    loop {
+        if cancelar.cancelado() {
+            return Err(Erro::Cancelado);
+        }
+        let agora = Instant::now();
+        if agora >= fim {
+            return Err(Erro::Prazo(prazo.as_millis() as u64));
+        }
+        match recepcao.recv_timeout((fim - agora).min(INTERVALO)) {
+            Ok(valor) => return Ok(valor),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Erro::Processo(
+                    "thread de leitura encerrou sem resultado".into(),
+                ));
+            }
+        }
+    }
+}
+
+/// Colhe uma saída do adaptador dentro do prazo da execução. Se ela não fecha
+/// (neto que herdou o pipe), mata o grupo e reprova em vez de esperar para sempre.
+fn colher(
+    recepcao: &Receiver<io::Result<Vec<u8>>>,
+    fim: Instant,
+    prazo: Duration,
+    cancelar: &Cancelar,
+    child: &mut Child,
+    nome: &str,
+) -> Result<Vec<u8>, Erro> {
+    let lido =
+        esperar_ate(recepcao, fim, prazo, cancelar).inspect_err(|_| matar_processo(child))?;
+    lido.map_err(|erro| Erro::Processo(format!("falha ao ler {nome} do adaptador: {erro}")))
 }
 
 /// Validação mínima de JSON Schema: type, enum, required, properties e items.
@@ -615,13 +711,15 @@ fn resultado_do_caso(
     let duracao_ms = inicio.elapsed().as_millis() as u64;
     let (obtido, erro) = match resultado {
         Ok(valor) => (Some(valor), None),
+        // isError=true é resultado da ferramenta: passa se igual ao esperado; senão, o motivo aparece.
         Err(Erro::Ferramenta(valor)) => (
             Some(valor),
             Some("a ferramenta retornou isError=true".to_string()),
         ),
         Err(erro) => (None, Some(erro.to_string())),
     };
-    let passou = erro.is_none() && obtido.as_ref() == Some(&caso.esperado);
+    let passou = obtido.as_ref() == Some(&caso.esperado);
+    let erro = if passou { None } else { erro };
     ResultadoCaso {
         nome: caso.nome.clone(),
         ferramenta: caso.ferramenta.clone(),
@@ -634,6 +732,8 @@ fn resultado_do_caso(
     }
 }
 
+/// Executa os casos contra um servidor MCP. Cancelamento é checado antes de cada
+/// caso: os casos que sobram não entram na lista de resultados.
 pub fn executar_casos_mcp(
     programa: &str,
     argumentos_comando: &[String],
@@ -643,6 +743,9 @@ pub fn executar_casos_mcp(
 ) -> Vec<ResultadoCaso> {
     let mut resultados = Vec::new();
     for caso in &arquivo.casos {
+        if cancelar.cancelado() {
+            break;
+        }
         let inicio = Instant::now();
         let resultado = (|| -> Result<Value, Erro> {
             if let Some(esquema) = arquivo.esquemas.get(&caso.ferramenta) {
@@ -670,13 +773,12 @@ pub fn executar_casos_mcp(
             Ok(resposta)
         })();
         resultados.push(resultado_do_caso(caso, resultado, inicio));
-        if cancelar.cancelado() {
-            break;
-        }
     }
     resultados
 }
 
+/// Executa os casos contra um adaptador de função. Mesma regra de cancelamento de
+/// `executar_casos_mcp`.
 pub fn executar_casos_funcao(
     programa: &str,
     argumentos_comando: &[String],
@@ -686,6 +788,9 @@ pub fn executar_casos_funcao(
 ) -> Vec<ResultadoCaso> {
     let mut resultados = Vec::new();
     for caso in &arquivo.casos {
+        if cancelar.cancelado() {
+            break;
+        }
         let inicio = Instant::now();
         let resultado = (|| -> Result<Value, Erro> {
             if let Some(esquema) = arquivo.esquemas.get(&caso.ferramenta) {
@@ -699,14 +804,15 @@ pub fn executar_casos_funcao(
             executar_funcao(programa, argumentos_comando, &entrada, prazo, cancelar)
         })();
         resultados.push(resultado_do_caso(caso, resultado, inicio));
-        if cancelar.cancelado() {
-            break;
-        }
     }
     resultados
 }
 
 /// Executa um adaptador que lê `{ferramenta, argumentos}` como JSON e escreve JSON.
+///
+/// O adaptador é líder do próprio grupo de processos. O prazo é um só para a
+/// escrita da entrada, a espera do processo e a leitura das saídas; se algo
+/// estourar ou for cancelado, o grupo inteiro é morto.
 pub fn executar_funcao(
     programa: &str,
     argumentos_comando: &[String],
@@ -721,47 +827,45 @@ pub fn executar_funcao(
         .args(argumentos_comando)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
     let mut child = comando
         .spawn()
         .map_err(|erro| Erro::Processo(format!("não foi possível iniciar '{programa}': {erro}")))?;
-    if let Some(mut stdin) = child.stdin.take()
-        && let Err(erro) = stdin.write_all(&entrada).and_then(|()| stdin.flush())
-    {
+    let fim = Instant::now() + prazo;
+    let Some(mut stdin) = child.stdin.take() else {
         matar_processo(&mut child);
-        return Err(Erro::Processo(format!(
-            "falha ao escrever na entrada do adaptador: {erro}"
-        )));
-    }
-    let Some(mut stdout) = child.stdout.take() else {
+        return Err(Erro::Processo("stdin do adaptador indisponível".into()));
+    };
+    let Some(stdout) = child.stdout.take() else {
         matar_processo(&mut child);
         return Err(Erro::Processo("stdout do adaptador indisponível".into()));
     };
-    let Some(mut stderr) = child.stderr.take() else {
+    let Some(stderr) = child.stderr.take() else {
         matar_processo(&mut child);
         return Err(Erro::Processo("stderr do adaptador indisponível".into()));
     };
-    let leitura_saida = thread::spawn(move || {
-        let mut buffer = Vec::new();
-        stdout.read_to_end(&mut buffer).map(|_| buffer)
+    // Escrita em thread própria, sem prazo próprio: se o adaptador não lê, a espera
+    // do processo abaixo estoura e mata o grupo, o que fecha o pipe e destrava a thread.
+    // Erro de escrita não reprova (adaptador que responde e sai sem ler dá EPIPE):
+    // quem decide é o status do processo e a saída.
+    thread::spawn(move || {
+        let _ = stdin.write_all(&entrada).and_then(|()| stdin.flush());
     });
-    let leitura_erro = thread::spawn(move || {
-        let mut buffer = Vec::new();
-        stderr.read_to_end(&mut buffer).map(|_| buffer)
-    });
-    let prazo_fim = Instant::now() + prazo;
+    let recepcao_saida = ler_em_thread(stdout);
+    let recepcao_erro = ler_em_thread(stderr);
     let situacao = loop {
         if cancelar.cancelado() {
             matar_processo(&mut child);
             return Err(Erro::Cancelado);
         }
-        if Instant::now() >= prazo_fim {
+        if Instant::now() >= fim {
             matar_processo(&mut child);
             return Err(Erro::Prazo(prazo.as_millis() as u64));
         }
         match child.try_wait() {
             Ok(Some(situacao)) => break situacao,
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => thread::sleep(INTERVALO),
             Err(erro) => {
                 matar_processo(&mut child);
                 return Err(Erro::Processo(format!(
@@ -770,14 +874,8 @@ pub fn executar_funcao(
             }
         }
     };
-    let saida = leitura_saida
-        .join()
-        .map_err(|_| Erro::Processo("thread de leitura da saída falhou".into()))?
-        .map_err(|erro| Erro::Processo(format!("falha ao ler saída do adaptador: {erro}")))?;
-    let erros = leitura_erro
-        .join()
-        .map_err(|_| Erro::Processo("thread de leitura do erro falhou".into()))?
-        .map_err(|erro| Erro::Processo(format!("falha ao ler erro do adaptador: {erro}")))?;
+    let saida = colher(&recepcao_saida, fim, prazo, cancelar, &mut child, "saída")?;
+    let erros = colher(&recepcao_erro, fim, prazo, cancelar, &mut child, "erro")?;
     if !situacao.success() {
         let texto_saida = String::from_utf8_lossy(&saida);
         let texto_erro = String::from_utf8_lossy(&erros);

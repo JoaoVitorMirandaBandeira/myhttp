@@ -18,14 +18,19 @@ por stdio, faz `initialize`, `notifications/initialized`, `tools/list` e
 `tools/call`, e mostra ferramenta, argumentos, resposta ou erro e duração. Também
 executa arquivos de casos (`ferramenta`, `argumentos`, `esperado`) contra o
 servidor MCP e contra um executável de função; qualquer caso falho devolve saída
-diferente de zero. A validação de esquema é mínima (`type`, `enum`, `required`,
-`properties`, `items`) e cobre o esquema `inputSchema` das ferramentas ou
+diferente de zero. Um `esperado` com `isError: true` passa quando a resposta é
+igual, e resposta sem `result` nem `error` é erro de protocolo. A validação de
+esquema é mínima (`type`, `enum`, `required`, `properties`, `items`) e cobre o esquema `inputSchema` das ferramentas ou
 `esquemas` declarado no arquivo de casos de função.
 
 Os testes determinísticos, sem rede, usam `fake-mcp` e `fake-funcao` com uma
 ferramenta que responde, uma que retorna erro, uma que demora cinco segundos e
 uma que escreve lixo não JSON. Também verificam que prazo e cancelamento
 matam e colhem o processo filho (o teste confere que o PID some de `/proc`).
+Também cobrem entrada maior que o pipe com filho que não lê (estoura o prazo),
+filho que responde e sai sem ler (não reprova por EPIPE), neto que segura a
+saída (não prende o programa e morre com o grupo) e cancelamento no meio dos
+casos (sai com 130 e conta os que não rodaram).
 O comando do servidor é sempre passado depois de `--` e executado direto, sem
 shell. Para repetir, a partir da raiz do repositório:
 
@@ -80,13 +85,25 @@ redirect, streaming, respostas grandes, paginação real, requisições do servi
 para o cliente, notificações de progresso, cancelamento no protocolo, nem
 encerramento gracioso negociado. A interface gráfica, histórico e persistência
 de casos também ficaram fora. O protótipo não limita tamanho de linha ou de
-saída e não mata o grupo de processos, só o filho direto.
+saída.
+
+Processos que podem sobrar:
+
+- **Adaptador de função:** o grupo do filho é morto quando o prazo ou o
+  cancelamento estoura. Um neto que sobrevive ao término normal do filho não é
+  morto; se ele segurar a saída, a execução reprova no prazo.
+- **MCP:** o grupo é morto no prazo, no cancelamento e quando o servidor não
+  sai em 200 ms no `fechar()`. Se o servidor sai sozinho, o que sobrou do grupo
+  continua vivo, inclusive segurando a saída; a leitura é destacada e não trava
+  o programa.
+- **Em qualquer caso:** processo que sai do grupo com `setsid` escapa do kill, e
+  a thread de leitura ou escrita pode ficar presa até o pipe fechar.
 
 ## Permissões, cancelamento, credenciais e dados sensíveis
 
 - **Permissões:** o protótipo executa o comando com os privilégios do usuário, sem shell, sandbox ou confirmação. Na primeira versão, cada ambiente deveria declarar programa e argumentos, mostrar o comando antes da primeira execução e não rodar scripts vindos de importações.
-- **Cancelamento:** `Ctrl+C` instala um tratador de SIGINT que grava um atômico; a espera consulta esse estado e o prazo, mata o filho com `kill` e o colhe com `wait`, no MCP e no adaptador de função. Cancelamento cooperativo do MCP (`notifications/cancelled`) e árvore de subprocessos não foram tratados e ficam a confirmar.
-- **Credenciais:** o protótipo não lê cofre nem ambiente; credenciais não devem entrar nos casos nem em argumentos de linha de comando. Se evoluir, convém reaproveitar as referências `myhttp-secret://` de `crates/myhttp-secrets/src/lib.rs`, resolvidas só na execução e nunca persistidas nos casos.
+- **Cancelamento e prazo:** `Ctrl+C` instala um tratador de SIGINT que grava um atômico; a espera consulta esse estado e o prazo. O prazo é por requisição no MCP (cada `initialize`, cada página de `tools/list` e cada `tools/call`, incluindo a escrita e a espera da resposta) e por execução no adaptador de função (escrita, espera e leitura das saídas juntas). Ao estourar ou cancelar, o grupo do filho é morto com `kill` e o filho é colhido com `wait`. Como o filho fica em grupo próprio, o `Ctrl+C` do terminal chega só ao protótipo, que mata o grupo. Cancelada, a linha de comando sai com 130 e o resumo diz quantos casos não rodaram. Cancelamento cooperativo do MCP (`notifications/cancelled`) não foi tratado e fica a confirmar.
+- **Credenciais:** o protótipo não lê cofre, mas o filho herda todas as variáveis de ambiente do processo, inclusive segredos exportados; credenciais não devem entrar nos casos nem em argumentos de linha de comando. Se evoluir, convém reaproveitar as referências `myhttp-secret://` de `crates/myhttp-secrets/src/lib.rs`, resolvidas só na execução e nunca persistidas nos casos.
 - **Dados sensíveis:** a linha de comando do protótipo imprime argumentos,
   respostas e erros sem máscara, e herda o stderr do servidor. Antes de qualquer
   uso no produto, a saída precisa passar pelo mascaramento existente
