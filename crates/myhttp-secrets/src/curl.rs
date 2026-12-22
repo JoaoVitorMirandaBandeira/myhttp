@@ -4,7 +4,7 @@ use std::fmt::{self, Write as _};
 
 use myhttp_core::{
     AuthType, BodyType, Request, decode_form_component, encode_form_component, is_header_name,
-    without_variables,
+    read_pair_lines, without_variables,
 };
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
@@ -98,21 +98,15 @@ pub fn copy_as_curl(request: &Request) -> Result<CurlCopy, CurlCopyError> {
     };
 
     let mut headers = Vec::new();
-    for (index, line) in request.headers.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Some((name, value)) = line
-            .split_once(':')
-            .map(|(name, value)| (name.trim(), value.trim_start()))
-            .filter(|(name, value)| is_header_name(name) && !value.contains('\r'))
-        else {
+    for line in read_pair_lines(&request.headers, ':').filter(|line| line.enabled) {
+        let (name, value) = (line.name, line.value);
+        if !is_header_name(name) || value.contains('\r') {
             notes.push(format!(
                 "A linha {} dos cabeçalhos é inválida e foi omitida.",
-                index + 1
+                line.number
             ));
             continue;
-        };
+        }
         if replaced_header.is_some_and(|replaced| name.eq_ignore_ascii_case(replaced)) {
             continue;
         }
@@ -190,25 +184,19 @@ pub fn copy_as_curl(request: &Request) -> Result<CurlCopy, CurlCopyError> {
     if let Some(user) = user {
         arguments.push(("-u", user));
     }
-    for (index, line) in request.params.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Some((name, value)) = line
-            .split_once('=')
-            .map(|(name, value)| (name.trim(), value))
-            .filter(|(name, _)| !name.is_empty())
-        else {
+    for line in read_pair_lines(&request.params, '=').filter(|line| line.enabled) {
+        let name = line.name;
+        if name.is_empty() {
             notes.push(format!(
                 "A linha {} dos parâmetros é inválida e foi omitida.",
-                index + 1
+                line.number
             ));
             continue;
-        };
+        }
         if api_query == Some(name) {
             continue;
         }
-        let value = masker.field(name, value);
+        let value = masker.field(name, line.value);
         arguments.push((
             "--url-query",
             format!("{}={value}", encode_form_component(name)),
@@ -433,22 +421,16 @@ impl Masker {
 
     fn form_lines(&mut self, body: &str, notes: &mut Vec<String>) -> String {
         let mut pairs = Vec::new();
-        for (index, line) in body.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Some((name, value)) = line
-                .split_once('=')
-                .map(|(name, value)| (name.trim(), value))
-                .filter(|(name, _)| !name.is_empty())
-            else {
+        for line in read_pair_lines(body, '=').filter(|line| line.enabled) {
+            let name = line.name;
+            if name.is_empty() {
                 notes.push(format!(
                     "A linha {} do formulário é inválida e foi omitida.",
-                    index + 1
+                    line.number
                 ));
                 continue;
-            };
-            let value = self.field(name, value);
+            }
+            let value = self.field(name, line.value);
             // A máscara também é codificada, para o corpo voltar como formulário.
             pairs.push(format!(
                 "{}={}",

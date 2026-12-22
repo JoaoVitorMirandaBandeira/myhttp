@@ -21,6 +21,9 @@ use myhttp_transport::{
 };
 use serde::Serialize;
 
+/// Vai para o stderr das duas exportações; o stdout continua sendo só o JSON.
+const UNCLEANED_WARNING: &str = "Aviso: o corpo JSON ou de texto e variáveis de nome comum não são limpos; revise antes de compartilhar.";
+
 #[derive(Serialize)]
 struct SendMetadata<'a> {
     status: u16,
@@ -379,6 +382,7 @@ fn run_secrets(root_args: &ArgMatches, options: &ArgMatches) -> Result<(), Strin
             let encoded =
                 serde_json::to_string_pretty(&sanitized.document).map_err(|err| err.to_string())?;
             println!("{encoded}");
+            eprintln!("{UNCLEANED_WARNING}");
             Ok(())
         }
         _ => unreachable!("subcomando obrigatório"),
@@ -415,6 +419,7 @@ fn run_export_insomnia(path: &Path) -> Result<(), String> {
     for loss in export.losses {
         eprintln!("Perda: {loss}");
     }
+    eprintln!("{UNCLEANED_WARNING}");
     Ok(())
 }
 

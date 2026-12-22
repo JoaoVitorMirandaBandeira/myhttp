@@ -11,6 +11,7 @@ use crate::import::{
     NoteScope, UNKNOWN, Walk, add_content_type, is_disabled, is_truthy, join_path, non_empty_str,
     pair_lines, replace_path_variable, safe_label, value_text,
 };
+use crate::secret_refs::neutralize_items;
 use crate::template::{BRACES, outside_tags};
 use crate::workspace::{
     AuthType, BodyType, Collection, Environment, Folder, Request, Variables, new_id,
@@ -124,7 +125,9 @@ pub fn import_insomnia(bytes: &[u8]) -> Result<InsomniaImport, InsomniaError> {
             }),
         }
     }
-    Ok(import_resources(&resources, notes))
+    let mut import = import_resources(&resources, notes);
+    neutralize_items(&mut import.items, &mut import.notes);
+    Ok(import)
 }
 
 fn import_resources(resources: &[Resource<'_>], mut notes: Vec<ImportNote>) -> InsomniaImport {
@@ -394,14 +397,14 @@ impl Tree<'_> {
         let mut headers = pair_lines(
             template.rows(request.get("headers")).as_ref(),
             "name",
-            ": ",
+            ':',
             FieldKind::Headers,
             &mut issues,
         );
         let params = pair_lines(
             template.rows(request.get("parameters")).as_ref(),
             "name",
-            "=",
+            '=',
             FieldKind::Params,
             &mut issues,
         );
@@ -472,16 +475,13 @@ impl Template {
         })
     }
 
-    /// Copia linhas `name`/`value` com os modelos convertidos, mantendo as marcas de desativada.
+    /// Copia linhas `name`/`value` com os modelos convertidos, inclusive as desativadas.
     fn rows(&mut self, rows: Option<&Value>) -> Option<Value> {
         let mut rows = rows?.clone();
         for row in rows.as_array_mut().into_iter().flatten() {
             let Some(row) = row.as_object_mut() else {
                 continue;
             };
-            if is_disabled(row) {
-                continue;
-            }
             for key in ["name", "value"] {
                 if let Some(Value::String(text)) = row.get_mut(key) {
                     *text = self.rewrite(text);
@@ -641,7 +641,7 @@ fn read_body(
             let fields = pair_lines(
                 template.rows(body.get("params")).as_ref(),
                 "name",
-                "=",
+                '=',
                 FieldKind::FormFields,
                 issues,
             );

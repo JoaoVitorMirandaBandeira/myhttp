@@ -93,6 +93,22 @@ fn assert_same_fields(left: &Request, right: &Request) {
 }
 
 #[test]
+fn linhas_desativadas_ficam_fora_do_comando() {
+    let mut original = request();
+    original.method = "POST".into();
+    original.headers = format!("# Authorization: {SECRET}\n# sem separador\nAccept: */*");
+    original.params = format!("# token={SECRET}\na=1\n# solta");
+    original.body_type = BodyType::Form;
+    original.body = format!("# senha={SECRET}\nb=2\n# outra");
+    let copied = copy(&original);
+    assert!(!copied.masked);
+    assert!(copied.notes.is_empty(), "{:?}", copied.notes);
+    assert!(!copied.command.contains(SECRET), "{}", copied.command);
+    assert!(!copied.command.contains('#'), "{}", copied.command);
+    round_trip(&original);
+}
+
+#[test]
 fn round_trip_preserva_os_campos() {
     let mut plain = request();
     plain.url = "{{base}}/itens?x=1#parte".into();
