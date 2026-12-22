@@ -17,6 +17,7 @@ fn req(id: &str, name: &str, folder: &str) -> Request {
         params: String::new(),
         body_type: BodyType::None,
         body: String::new(),
+        upload: None,
         auth_type: AuthType::None,
         auth_name: String::new(),
         auth_value: String::new(),
