@@ -7,6 +7,7 @@ use std::{
 use super::*;
 
 mod disabled;
+mod history;
 mod import;
 mod organize;
 mod preview;
