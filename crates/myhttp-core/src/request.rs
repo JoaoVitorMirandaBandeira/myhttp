@@ -9,6 +9,7 @@ use thiserror::Error;
 use url::{Url, form_urlencoded};
 
 use crate::organize::is_same_or_descendant;
+use crate::pairs::read_pair_lines;
 use crate::workspace::{
     AuthType, BodyType, Collection, Environment, Folder, Request, Variables, Workspace,
 };
@@ -17,6 +18,14 @@ static VARIABLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{\s*([^{}]+?)\s*\}\}").expect("expressão de variável válida"));
 const MAX_FIELD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SUBSTITUTIONS: usize = 4096;
+
+/// Diz se `{{nome}}` reconhece o nome, para o cadastro de variáveis avisar sobre os demais.
+///
+/// Aspas e quebras de linha são recusadas porque a janela não as reconhece, embora o envio
+/// ainda resolva as que já existirem no workspace. Espaços nas pontas nunca são encontrados.
+pub fn is_variable_name(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !name.contains(['{', '}', '"', '\r', '\n'])
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PreparedRequest {
@@ -277,26 +286,20 @@ fn parse_pairs(
     replaced: Option<&str>,
     resolve_field: &mut impl FnMut(&str, &str) -> Result<String, PrepareError>,
 ) -> Result<Vec<(String, String)>, PrepareError> {
-    text.lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(index, line)| {
-            let (name, value) = line.split_once(separator).unwrap_or(("", line));
-            let name = name.trim();
-            if strict && name.is_empty() {
+    read_pair_lines(text, separator)
+        // Antes de resolver: uma linha desativada pode citar variáveis que não existem.
+        .filter(|line| line.enabled)
+        .map(|line| {
+            if strict && line.name.is_empty() {
                 return Err(PrepareError::Pair {
                     field,
-                    line: index + 1,
+                    line: line.number,
                     separator,
                 });
             }
-            let value = if separator == ':' {
-                value.trim_start()
-            } else {
-                value
-            };
-            let location = format!("{field}, linha {}", index + 1);
-            let name = resolve_field(name, &location)?;
+            let value = line.value;
+            let location = format!("{field}, linha {}", line.number);
+            let name = resolve_field(line.name, &location)?;
             // O que a autenticação vai substituir é descartado depois: o valor nem é resolvido.
             let value = if replaced
                 .is_some_and(|other| !name.is_empty() && name.eq_ignore_ascii_case(other))

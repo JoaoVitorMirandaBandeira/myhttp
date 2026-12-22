@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    Workbench, action,
+    TabKey, Workbench, action,
     store::{Change, NodeRef},
     theme::*,
 };
@@ -51,7 +51,7 @@ pub enum Dialog {
         highlighted: usize,
     },
     Close {
-        draft: usize,
+        tab: TabKey,
         highlighted: usize,
     },
 }
@@ -162,15 +162,15 @@ impl Workbench {
                     self.save_error = Some(error);
                 }
             }
-            &Dialog::Close { draft, .. } => {
+            &Dialog::Close { tab, .. } => {
                 self.close_dialog(window, cx);
                 if choice < 2 {
                     // A aba sai da tela, e com ela o que tinha o foco.
                     self.focus.focus(window, cx);
                 }
                 match choice {
-                    0 => self.save_and_close(draft, window, cx),
-                    1 => self.discard_and_close(draft, window, cx),
+                    0 => self.save_and_close(tab, window, cx),
+                    1 => self.discard_and_close(tab, window, cx),
                     _ => {}
                 }
             }
@@ -206,13 +206,17 @@ impl Workbench {
                 highlighted,
                 ..
             } => (question.clone(), *highlighted),
-            &Dialog::Close { draft, highlighted } => (
-                format!(
-                    "\"{}\" tem alterações não salvas.",
-                    self.drafts[draft].name.read(cx).value()
-                ),
-                highlighted,
-            ),
+            &Dialog::Close { tab, highlighted } => {
+                let name = match tab {
+                    TabKey::Request(id) => self.drafts[id].name.read(cx).value().to_string(),
+                    TabKey::Scope(id) => self.scope_name(id),
+                    TabKey::Environment(id) => self.environments[id].label(cx).to_string(),
+                };
+                (
+                    format!("\"{name}\" tem alterações não salvas."),
+                    highlighted,
+                )
+            }
         };
         let buttons = answers.iter().enumerate().map(|(choice, &label)| {
             action(("dialog-answer", choice))

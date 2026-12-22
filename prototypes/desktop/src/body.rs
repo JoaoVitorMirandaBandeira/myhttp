@@ -1,6 +1,5 @@
 use std::{
     cell::Cell,
-    collections::HashMap,
     path::{Path, PathBuf},
 };
 
@@ -13,11 +12,9 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use serde_json::{Value, json};
 
 use crate::{
     Choice, ChoiceState, Icon, IconName, Workbench, action, choice,
-    environments::resolve,
     json_format::{apply_format, diagnose_json},
     pairs::{PairEditor, PairKind},
     store::Form,
@@ -196,70 +193,6 @@ impl BodyDraft {
             BodyKind::GraphQl => Some("application/json"),
         }
     }
-
-    pub fn content_type(&self, headers: &[(String, String)]) -> Option<&'static str> {
-        if headers
-            .iter()
-            .any(|(key, _)| key.eq_ignore_ascii_case("Content-Type"))
-        {
-            None
-        } else {
-            self.automatic_content_type()
-        }
-    }
-
-    pub fn payload(
-        &self,
-        variables: &HashMap<SharedString, SharedString>,
-        environment_name: &str,
-        cx: &App,
-    ) -> Result<Value, String> {
-        let parse_resolved = |state: &Entity<EditorState>, label: &str| -> Result<Value, String> {
-            let raw = state.read(cx).value();
-            if let Some(error) = diagnose_json(label, &raw, variables, environment_name) {
-                return Err(error);
-            }
-            let resolved = resolve(&raw, variables).text;
-            parse_json(&resolved).map_err(|_| format!("{label} inválido"))
-        };
-        match self.kind {
-            BodyKind::None => Ok(json!({})),
-            BodyKind::Raw if self.raw_format == 0 => parse_resolved(&self.raw, "JSON"),
-            BodyKind::Raw => Err(format!(
-                "A API demo espera JSON, recebeu {}",
-                FORMATS[self.raw_format].1
-            )),
-            BodyKind::FormData | BodyKind::UrlEncoded => {
-                let editor = if self.kind == BodyKind::FormData {
-                    &self.form
-                } else {
-                    &self.urlencoded
-                };
-                Ok(Value::Object(
-                    editor
-                        .values(cx)
-                        .into_iter()
-                        .map(|(k, v)| {
-                            (
-                                resolve(&k, variables).text,
-                                Value::String(resolve(&v, variables).text),
-                            )
-                        })
-                        .collect(),
-                ))
-            }
-            BodyKind::GraphQl => {
-                let vars = parse_resolved(&self.gql_variables, "JSON das variáveis")?;
-                let query = resolve(&self.gql_query.read(cx).value(), variables).text;
-                Ok(json!({ "query": query, "variables": vars }))
-            }
-            BodyKind::Binary => Ok(Value::Null),
-        }
-    }
-}
-
-fn parse_json(value: &str) -> Result<Value, serde_json::Error> {
-    serde_json::from_str(if value.trim().is_empty() { "{}" } else { value })
 }
 
 impl Workbench {
@@ -314,7 +247,7 @@ impl Workbench {
         let request = self.current_request().expect("aba de requisição");
         let draft = &self.drafts[request];
         let body = &draft.body;
-        let variables = self.variables(cx);
+        let variables = self.effective_values(request, cx);
         let environment_name = self.environment_name(cx);
         let content_type = body.automatic_content_type();
         let controls = div()
