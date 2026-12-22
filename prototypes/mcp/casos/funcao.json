@@ -1,0 +1,23 @@
+{
+  "esquemas": {
+    "responder": {
+      "type": "object",
+      "properties": { "texto": { "type": "string" } },
+      "required": ["texto"]
+    }
+  },
+  "casos": [
+    {
+      "nome": "responder-eco",
+      "ferramenta": "responder",
+      "argumentos": { "texto": "oi" },
+      "esperado": { "ok": true, "echo": { "texto": "oi" } }
+    },
+    {
+      "nome": "responder-segundo",
+      "ferramenta": "responder",
+      "argumentos": { "texto": "segundo caso" },
+      "esperado": { "ok": true, "echo": { "texto": "segundo caso" } }
+    }
+  ]
+}
