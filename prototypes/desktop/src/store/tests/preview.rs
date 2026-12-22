@@ -9,7 +9,7 @@ use crate::auth_response::masker;
 use super::{
     super::{
         keep_origins,
-        preview::{MASK, UsedVariable},
+        preview::{FAKE_ORIGIN, MASK, UsedVariable},
         sensitive_header,
     },
     *,
@@ -1225,4 +1225,158 @@ fn available_keeps_a_variable_with_a_missing_or_cyclic_value() {
     }
     assert_eq!(find("token_quebrado").value, MASK);
     assert!(!format!("{available:?}").contains("ausente"));
+}
+
+#[test]
+fn faker_suggestions_come_after_user_variables_and_need_a_query() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(Variable {
+            name: "faker.nome".into(),
+            value: "fixo".into(),
+            enabled: true,
+            secret: false,
+        });
+    let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+
+    // Sem texto digitado, nenhum dado falso é sugerido.
+    assert!(
+        scopes
+            .available_matching(None, "")
+            .iter()
+            .all(|variable| variable.origin != FAKE_ORIGIN)
+    );
+    // Letras que só aparecem em `faker` não puxam a lista inteira.
+    for query in ["ke", "ker", "zzz"] {
+        assert!(
+            scopes
+                .available_matching(None, query)
+                .iter()
+                .all(|variable| variable.origin != FAKE_ORIGIN),
+            "{query}"
+        );
+    }
+
+    // Um trecho do nome acha a chave, e a variável do usuário com o mesmo nome vence sem repetição.
+    let named = scopes.available_matching(None, "nome");
+    let user: Vec<_> = named
+        .iter()
+        .filter(|variable| variable.name == "faker.nome")
+        .collect();
+    assert_eq!(user.len(), 1, "{named:?}");
+    assert_eq!(user[0].origin, "Ambiente Local");
+    let primeiro = named
+        .iter()
+        .find(|variable| variable.name == "faker.primeiro_nome")
+        .unwrap_or_else(|| panic!("{named:?}"));
+    assert_eq!(primeiro.origin, FAKE_ORIGIN);
+    let example = myhttp_core::FAKE_KEYS
+        .iter()
+        .find(|key| key.name == "primeiro_nome")
+        .unwrap()
+        .example;
+    assert_eq!(primeiro.value, example);
+
+    // `faker` lista todas as chaves, depois das variáveis do usuário.
+    let all = scopes.available_matching(None, "faker");
+    assert_eq!(all.len(), myhttp_core::FAKE_KEYS.len(), "{all:?}");
+    let first_fake = all
+        .iter()
+        .position(|variable| variable.origin == FAKE_ORIGIN)
+        .unwrap();
+    assert_eq!(first_fake, 1, "{all:?}");
+    assert_eq!(all[0].name, "faker.nome");
+
+    // Sem requisição montada, os exemplos aparecem e as variáveis do usuário continuam ocultas.
+    let screen_list = scopes.available_for_screen(None, "faker");
+    let uuid = screen_list
+        .iter()
+        .find(|variable| variable.name == "faker.uuid")
+        .unwrap();
+    assert_eq!(uuid.origin, FAKE_ORIGIN);
+    assert!(!uuid.sensitive);
+    assert_ne!(uuid.value, MASK);
+    let user_screen = screen_list
+        .iter()
+        .find(|variable| variable.name == "faker.nome")
+        .unwrap();
+    assert_eq!(user_screen.value, MASK);
+}
+
+#[test]
+fn faker_references_are_not_reported_missing_and_change_on_send() {
+    let (_dir, store) = scoped();
+    let screen = screen(&store);
+    let mut edit = tab(&store, 0);
+    edit.form.headers = vec![Row::new("X-Id", "{{faker.uuid}}")];
+
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert!(inspected.errors.is_empty(), "{:?}", inspected.errors);
+    let variable = used(&inspected, "faker.uuid");
+    assert_eq!(variable.value, "muda a cada envio");
+    assert_eq!(variable.origin, FAKE_ORIGIN);
+
+    let first = store.prepare(&edit, &screen).ok().unwrap().request;
+    let second = store.prepare(&edit, &screen).ok().unwrap().request;
+    assert_ne!(header(&first, "x-id"), header(&second, "x-id"));
+}
+
+#[test]
+fn user_variable_named_like_fake_data_is_not_labeled_as_fake() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    // Definida pelo usuário com um valor que não resolve: é a variável dele, não um dado falso.
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(Variable {
+            name: "faker.nome".into(),
+            value: "{{nao_existe}}".into(),
+            enabled: true,
+            secret: false,
+        });
+    let mut edit = tab(&store, 0);
+    edit.form.headers = vec![Row::new("X-Nome", "{{faker.nome}}")];
+
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert!(
+        inspected
+            .variables
+            .iter()
+            .all(|variable| variable.origin != FAKE_ORIGIN),
+        "{:?}",
+        inspected.variables
+    );
+    assert!(
+        inspected
+            .errors
+            .iter()
+            .any(|error| error.contains("nao_existe")),
+        "{:?}",
+        inspected.errors
+    );
+}
+
+#[test]
+fn fake_data_stays_fake_when_only_a_sibling_folder_defines_its_name() {
+    let (_dir, mut store) = scoped();
+    let mut next = store.workspace().clone();
+    // A pasta "Contas" não é ancestral da requisição da raiz (índice 1): o núcleo não a usa.
+    next.collections[0].folders[0]
+        .variables
+        .insert("faker.nome".into(), "da-pasta".into());
+    store.write(next).unwrap();
+    let screen = screen(&store);
+    let mut edit = tab(&store, 1);
+    edit.form.headers = vec![Row::new("X-Nome", "{{faker.nome}}")];
+
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert_eq!(used(&inspected, "faker.nome").origin, FAKE_ORIGIN);
 }
