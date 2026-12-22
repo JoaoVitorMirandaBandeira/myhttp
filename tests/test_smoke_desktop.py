@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,89 @@ class FakeDriver:
             screenshot_path.write_bytes(payload)
             shot_bytes = len(payload)
         return sd.WindowMeasurement("0x200003", sd.EXPECTED_TITLE, 1200.0 + idx * 25.0, 230_000, 235_000, shot_bytes)
+
+
+def _fake_xwd(byte):
+    fields = [0] * 25
+    fields[0], fields[1], fields[11] = 100, 7, 32
+    return struct.pack(">25I", *fields) + bytes([byte]) * (2048 * 4)
+
+
+class FakeKeyboardSession:
+    def __init__(self, workspace_path, scale, events, mutate_on_type=False, save_workspace=True):
+        self.workspace_path = workspace_path
+        self.scale = scale
+        self.events = events
+        self.mutate_on_type = mutate_on_type
+        self.save_workspace = save_workspace
+        self.window_id = "0x300001"
+        self.title = sd.EXPECTED_TITLE
+        self.sent = self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.closed = True
+        return False
+
+    def check_alive(self, _phase):
+        pass
+
+    def focus_window(self):
+        self.events.append((self.scale, "focus"))
+
+    def press(self, keystroke, pause_s=0.0):
+        self.events.append((self.scale, "press", keystroke))
+        if keystroke == "ctrl+s" and self.save_workspace:
+            document = json.loads(self.workspace_path.read_text(encoding="utf-8"))
+            document["collections"][0]["requests"][0]["url"] = sd.KEYBOARD_NEW_URL
+            sd.write_private_json(self.workspace_path, document)
+        elif keystroke == "ctrl+Return":
+            self.sent = True
+
+    def type_text(self, text, delay_ms=sd.KEYBOARD_TYPE_DELAY_MS, pause_s=0.0):
+        self.events.append((self.scale, "type", text))
+        if self.mutate_on_type and text == sd.KEYBOARD_NEW_URL:
+            document = json.loads(self.workspace_path.read_text(encoding="utf-8"))
+            document["collections"][0]["requests"][0]["url"] = text
+            sd.write_private_json(self.workspace_path, document)
+
+    def pause(self, _seconds):
+        pass
+
+    def capture_xwd(self):
+        return _fake_xwd(0x22 if self.sent else 0x11), ""
+
+    def screenshot(self, destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        payload = sd.PNG_SIGNATURE + b"fake-png"
+        destination.write_bytes(payload)
+        return len(payload)
+
+
+class FakeKeyboardDriver(FakeDriver):
+    def __init__(self, mutate_on_type=False, save_workspace=True, missing_xdotool=False):
+        super().__init__()
+        self.events = []
+        self.sessions = []
+        self.required = 0
+        self.mutate_on_type = mutate_on_type
+        self.save_workspace = save_workspace
+        self.missing_xdotool = missing_xdotool
+
+    def require_keyboard(self):
+        self.required += 1
+        if self.missing_xdotool:
+            raise RuntimeError("Ferramentas gráficas ausentes para o modo teclado: xdotool.")
+
+    def open_keyboard_session(self, binary, workspace_path, sandbox_dir, scale=1, timeout_s=sd.DEFAULT_TIMEOUT_S):
+        session = FakeKeyboardSession(
+            Path(workspace_path), scale, self.events,
+            mutate_on_type=self.mutate_on_type, save_workspace=self.save_workspace,
+        )
+        self.sessions.append(session)
+        return session
 
 
 def _write_script(path, body):
@@ -130,6 +214,108 @@ class SuiteTests(unittest.TestCase):
             self.assertNotIn(sd.SYNTHETIC_TOKEN, err.getvalue() + raw)
             self.assertEqual([s["result"] for s in json.loads(raw)["stages"]], ["failed", "skipped", "skipped"])
 
+    def test_keyboard_runs_both_scales_with_screenshots_and_checks_effects(self):
+        original_min = sd.KEYBOARD_RESPONSE_MIN_S
+        sd.KEYBOARD_RESPONSE_MIN_S = 0.0
+        self.addCleanup(setattr, sd, "KEYBOARD_RESPONSE_MIN_S", original_min)
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(["keyboard", str(self._dummy_binary(root)), str(evidence)], lambda: FakeKeyboardDriver())
+            self.assertEqual(code, 0, msg=err.getvalue())
+            driver = FakeDriver.instances[0]
+            self.assertTrue(driver.entered and driver.closed)
+            self.assertEqual(driver.required, 1)
+            self.assertEqual([s.scale for s in driver.sessions], list(sd.KEYBOARD_SCALES))
+            self.assertTrue(all(s.closed for s in driver.sessions))
+            report = json.loads((evidence / "teclado-desktop.json").read_text(encoding="utf-8"))
+            self.assertTrue(report["success"])
+            self.assertEqual(report["new_url"], sd.KEYBOARD_NEW_URL)
+            self.assertEqual(report["shortcut_letters"], sd.KEYBOARD_SHORTCUT_LETTERS)
+            self.assertEqual([s["scale"] for s in report["scales"]], list(sd.KEYBOARD_SCALES))
+            for scale in sd.KEYBOARD_SCALES:
+                scale_report = next(s for s in report["scales"] if s["scale"] == scale)
+                self.assertEqual(scale_report["result"], "passed")
+                self.assertEqual([s["stage"] for s in scale_report["stages"]], list(sd.KEYBOARD_STAGES))
+                for stage in sd.KEYBOARD_STAGES:
+                    shot = evidence / sd.keyboard_screenshot_name(scale, stage)
+                    self.assertEqual(shot.read_bytes()[:8], sd.PNG_SIGNATURE)
+                events = [event[1:] for event in driver.events if event[0] == scale]
+                self.assertIn(("press", "ctrl+k"), events)
+                self.assertIn(("type", sd.KEYBOARD_FILTER), events)
+                self.assertIn(("press", "Return"), events)
+                self.assertEqual(events.count(("press", "Tab")), sd.KEYBOARD_URL_TABS)
+                self.assertIn(("press", "ctrl+a"), events)
+                self.assertIn(("type", sd.KEYBOARD_NEW_URL), events)
+                self.assertIn(("press", "ctrl+s"), events)
+                self.assertIn(("press", "ctrl+Return"), events)
+                stages = {s["stage"]: s for s in scale_report["stages"]}
+                self.assertTrue(stages["url-digitada"]["details"]["workspace_unchanged_before_save"])
+                self.assertTrue(stages["salvo"]["details"]["workspace_contains_new_url"])
+                self.assertEqual(stages["salvo"]["details"]["saved_url"], sd.KEYBOARD_NEW_URL)
+                self.assertTrue(stages["resposta"]["details"]["response_observed"])
+
+    def test_keyboard_fails_if_typing_shortcut_letters_changes_workspace_before_save(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(
+                    ["keyboard", str(self._dummy_binary(root)), str(evidence)],
+                    lambda: FakeKeyboardDriver(mutate_on_type=True),
+                )
+            self.assertEqual(code, 1)
+            report = json.loads((evidence / "teclado-desktop.json").read_text(encoding="utf-8"))
+            self.assertFalse(report["success"])
+            self.assertEqual([s["result"] for s in report["scales"]], ["failed", "skipped"])
+            stages = {s["stage"]: s for s in report["scales"][0]["stages"]}
+            self.assertEqual(stages["url-digitada"]["result"], "failed")
+            self.assertIn("atalho", stages["url-digitada"]["details"]["error"])
+            self.assertEqual(stages["salvo"]["result"], "skipped")
+            self.assertEqual([s["result"] for s in report["scales"][1]["stages"]], ["skipped"] * len(sd.KEYBOARD_STAGES))
+
+    def test_keyboard_fails_when_save_does_not_write_new_url(self):
+        original_save = sd.KEYBOARD_SAVE_TIMEOUT_S
+        sd.KEYBOARD_SAVE_TIMEOUT_S = 0.05
+        self.addCleanup(setattr, sd, "KEYBOARD_SAVE_TIMEOUT_S", original_save)
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(
+                    ["keyboard", str(self._dummy_binary(root)), str(evidence)],
+                    lambda: FakeKeyboardDriver(save_workspace=False),
+                )
+            self.assertEqual(code, 1)
+            report = json.loads((evidence / "teclado-desktop.json").read_text(encoding="utf-8"))
+            self.assertFalse(report["success"])
+            stages = {s["stage"]: s for s in report["scales"][0]["stages"]}
+            self.assertEqual(stages["salvo"]["result"], "failed")
+            self.assertIn("URL nova", stages["salvo"]["details"]["error"])
+            self.assertEqual(stages["enviando"]["result"], "skipped")
+
+    def test_keyboard_reports_missing_xdotool_in_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(
+                    ["keyboard", str(self._dummy_binary(root)), str(evidence)],
+                    lambda: FakeKeyboardDriver(missing_xdotool=True),
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("xdotool", err.getvalue())
+            report = json.loads((evidence / "teclado-desktop.json").read_text(encoding="utf-8"))
+            self.assertFalse(report["success"])
+            self.assertIn("xdotool", report["error"])
+            self.assertEqual([s["result"] for s in report["scales"]], ["skipped", "skipped"])
+            self.assertTrue(FakeDriver.instances[0].closed)
+
+    def test_resolve_keyboard_tools_only_requires_xdotool_in_keyboard_mode(self):
+        def which(command):
+            return None if command == "xdotool" else f"/usr/bin/{command}"
+
+        with self.assertRaisesRegex(RuntimeError, "xdotool"):
+            sd.resolve_keyboard_tools(which)
+        self.assertNotIn("xdotool", sd.resolve_display_tools(which))
+
     def test_benchmark_writes_json_and_markdown_for_default_sizes(self):
         with tempfile.TemporaryDirectory() as directory:
             root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
@@ -187,6 +373,58 @@ class XvfbDriverTests(unittest.TestCase):
                         os.kill(int(pid_file.read_text(encoding="utf-8")), 0)
             with self.assertRaises(ProcessLookupError):
                 os.kill(xvfb_pid, 0)
+
+    def test_open_window_uses_scale_and_keyboard_xdotool_isolated_display(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            info = root / "app-info.txt"
+            xdo_log = root / "xdotool.log"
+            xwd_body = (
+                "import struct, sys\n"
+                "fields = [0] * 25; fields[0], fields[1], fields[11] = 100, 7, 32\n"
+                "words = [0x12141CFF, 0x9B98F8FF] * 16\n"
+                "sys.stdout.buffer.write(struct.pack('>25I', *fields) + b''.join(struct.pack('>I', w) for w in words))\n"
+            )
+            tools = _make_fake_toolchain(root, xwd_body)
+            tools["xdotool"] = _write_script(
+                root / "fake-bin" / "xdotool",
+                "import os, sys\n"
+                "assert os.environ.get('DISPLAY') == ':77'\n"
+                f"open({str(xdo_log)!r}, 'a', encoding='utf-8').write(' '.join(sys.argv[1:]) + '\\n')\n",
+            )
+            app = Path(_write_script(
+                root / "fake-scale-app",
+                "from pathlib import Path\nimport os, time\n"
+                f"Path({str(info)!r}).write_text('\\n'.join([\n"
+                "    os.environ.get('GPUI_X11_SCALE_FACTOR', ''),\n"
+                "    os.environ.get('HOME', ''),\n"
+                "    os.environ.get('XDG_DATA_HOME', ''),\n"
+                "    os.environ.get('DISPLAY', ''),\n"
+                "    str('WAYLAND_DISPLAY' in os.environ),\n"
+                "]), encoding='utf-8')\n"
+                f"Path({str(root / 'window-mapped')!r}).write_text('ok', encoding='utf-8')\n"
+                "time.sleep(30)\n",
+            ))
+            ws = root / "desktop.json"
+            sd.write_private_json(ws, sd.make_smoke_workspace())
+            with sd.XvfbDriver(tools=tools) as driver:
+                self.assertEqual(driver.require_keyboard(), tools["xdotool"])
+                driver._run_xdotool(["key", "Return"])
+                driver.open_window(app, ws, root / "sb", timeout_s=5.0, scale=2)
+            self.assertEqual(xdo_log.read_text(encoding="utf-8").strip(), "key Return")
+            lines = info.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines, ["2", str(root / "sb" / "home"), str(root / "sb" / "xdg-data"), ":77", "False"])
+
+            missing_tools = dict(tools)
+            missing_tools.pop("xdotool")
+            driver = sd.XvfbDriver(tools=missing_tools)
+            original_which = sd.shutil.which
+            try:
+                sd.shutil.which = lambda command: None if command == "xdotool" else f"/usr/bin/{command}"
+                with self.assertRaisesRegex(RuntimeError, "modo teclado: xdotool"):
+                    driver.require_keyboard()
+            finally:
+                sd.shutil.which = original_which
 
     def test_open_window_fails_when_window_stays_blank_until_timeout(self):
         with tempfile.TemporaryDirectory() as directory:
