@@ -1375,7 +1375,9 @@ impl Workbench {
             Some(TabKey::Request(id)) => {
                 self.save_request(id, window, cx);
             }
-            Some(TabKey::Environment(id)) => self.save_environment(id, cx),
+            Some(TabKey::Environment(id)) => {
+                self.save_environment(id, cx);
+            }
             Some(TabKey::Scope(id)) => {
                 self.save_scope(id, cx);
             }
@@ -1416,7 +1418,8 @@ impl Workbench {
         saved
     }
 
-    fn save_environment(&mut self, id: usize, cx: &mut Context<Self>) {
+    /// Salva o ambiente e devolve se deu certo.
+    fn save_environment(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
         let active = if self.active_environment_touched && self.active_environment == Some(id) {
             Active::Saved
         } else {
@@ -1435,7 +1438,9 @@ impl Workbench {
                 }
             })
             .map_err(|error| format!("Ambiente \"{}\" não foi salvo. {error}", form.name));
+        let saved = result.is_ok();
         self.report_save(result, cx);
+        saved
     }
 
     fn save_active_environment(&mut self, cx: &mut Context<Self>) {
@@ -1461,6 +1466,7 @@ impl Workbench {
     fn choose_environment(&mut self, id: Option<usize>) {
         self.active_environment = id;
         self.active_environment_touched = true;
+        self.close_warning.edited();
     }
 
     /// O ambiente ativo a gravar junto. Um ambiente que ainda não está no arquivo não é
@@ -1486,10 +1492,12 @@ impl Workbench {
 
     fn environment_dirty(&self, id: usize, cx: &App) -> bool {
         let environment = &self.environments[id];
-        environment.slot.is_none_or(|slot| {
-            let saved = &self.store.workspace().environments[slot];
-            store::apply_env_form(saved, &environment.form(cx)).map_or(true, |next| next != *saved)
-        })
+        !environment.removed
+            && environment.slot.is_none_or(|slot| {
+                let saved = &self.store.workspace().environments[slot];
+                store::apply_env_form(saved, &environment.form(cx))
+                    .map_or(true, |next| next != *saved)
+            })
     }
 
     fn breadcrumb(&self, draft: &Draft) -> String {
