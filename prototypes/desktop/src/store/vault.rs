@@ -7,7 +7,8 @@ use std::{
 
 use myhttp_core::{PrepareError, PreparedField, PreparedRequest, PreparedUpload, Workspace};
 use myhttp_secrets::{
-    Redactor, SECRET_REF_PREFIX, SecretError, SecretRef, SecretResolver, SecretValue,
+    LinuxKeyringStore, Redactor, SECRET_REF_PREFIX, SecretError, SecretRef, SecretResolver,
+    SecretStore, SecretValue,
 };
 
 use super::{
@@ -22,9 +23,72 @@ pub const FROM_VAULT: &str = "•••• (do cofre)";
 /// Valor usado pela simulação, que não lê o cofre. Cabe numa URL e num cabeçalho.
 const SIMULATED: &str = "valor-do-cofre";
 
+/// Aviso quando o campo muda enquanto o valor vai para o cofre. Não cita o valor.
+pub const CHANGED_DURING_SAVE: &str = "O campo mudou durante a gravação. O valor foi guardado no cofre, mas não está em uso; o campo foi mantido.";
+
 /// O texto cita uma referência, inteira ou no meio de outro texto.
 pub fn from_vault(value: &str) -> bool {
     value.contains(SECRET_REF_PREFIX)
+}
+
+/// Pode ir ao cofre: texto não vazio, que ainda não é referência e não tem `{{variável}}`.
+/// Mesmo critério da migração, para o valor inteiro ir ou ficar no arquivo.
+pub fn can_save(value: &str) -> bool {
+    !value.is_empty() && !from_vault(value) && !has_variable(value)
+}
+
+/// Um `{{nome}}` com nome não vazio, sem chaves no meio. Testa cada posição, inclusive as
+/// que se sobrepõem, como a migração: em `{{{x}}}` a variável começa na segunda chave.
+fn has_variable(text: &str) -> bool {
+    (0..text.len())
+        .filter(|&start| text.as_bytes()[start..].starts_with(b"{{"))
+        .any(|start| {
+            let rest = &text[start + 2..];
+            rest.find(['{', '}'])
+                .is_some_and(|end| end > 0 && rest[end..].starts_with("}}"))
+        })
+}
+
+/// O cofre do sistema só para gravar segredos novos. Separado do resolvedor, que não expõe o
+/// armazenamento persistente e pode guardar na sessão quando o cofre falha.
+pub fn shared_keyring() -> Result<Arc<LinuxKeyringStore>, SecretError> {
+    static KEYRING: Mutex<Option<Arc<LinuxKeyringStore>>> = Mutex::new(None);
+    let mut keyring = KEYRING.lock().unwrap_or_else(PoisonError::into_inner);
+    let store = match &mut *keyring {
+        Some(store) => store,
+        empty => empty.insert(Arc::new(LinuxKeyringStore::new()?)),
+    };
+    Ok(Arc::clone(store))
+}
+
+/// Grava um valor literal no cofre dado e devolve a referência que o campo passa a mostrar.
+/// Não usa a sessão: sem o cofre, o erro sai e nada fica guardado fora dele. O erro não cita o valor.
+pub fn save_literal(store: &dyn SecretStore, value: &str, label: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Err("Não há valor para guardar.".to_owned());
+    }
+    let id = format!("secret-{}", super::new_id());
+    let reference = SecretRef::keyring(&id).map_err(|error| error.to_string())?;
+    store
+        .set(&id, label, &SecretValue::new(value))
+        .map_err(|error| Redactor::new([value.to_owned()]).redact_text(&error.to_string()))?;
+    Ok(reference.to_string())
+}
+
+/// Decide o que o campo recebe depois da gravação. A referência entra só se o campo ainda tem o
+/// valor que foi mandado ao cofre; se mudou, o que o usuário digitou fica e a mensagem diz isso.
+/// Uma falha do cofre segue como mensagem, sem tocar no campo.
+pub fn replace_saved(
+    current: &str,
+    sent: &str,
+    saved: Result<String, String>,
+) -> Result<String, String> {
+    let reference = saved?;
+    if current == sent {
+        Ok(reference)
+    } else {
+        Err(CHANGED_DURING_SAVE.to_owned())
+    }
 }
 
 /// Um só para o envio e o OAuth: o que fica em memória com o cofre fechado vale para os
