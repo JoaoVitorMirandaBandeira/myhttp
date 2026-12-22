@@ -33,6 +33,7 @@ use gpui_kit::{
         input::{Escape as InputEscape, Input, InputEvent, InputState},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         select::{Select, SelectEvent, SelectItem, SelectState},
+        tooltip::Tooltip,
         window_paddings,
     },
     prelude::*,
@@ -52,6 +53,23 @@ actions!(
 );
 
 const NARROW_WIDTH: f32 = 1180.;
+
+fn workspace_bindings() -> [KeyBinding; 3] {
+    // O contexto do editor tem prioridade para indentar, recuar e fechar painéis internos.
+    [
+        KeyBinding::new("escape", DismissPopup, Some("MyhttpWorkspace")),
+        KeyBinding::new("tab", FocusNextControl, Some("MyhttpWorkspace")),
+        KeyBinding::new("shift-tab", FocusPreviousControl, Some("MyhttpWorkspace")),
+    ]
+}
+
+pub fn save_label(dirty: bool) -> &'static str {
+    if dirty {
+        "Salvar (Ctrl+S)"
+    } else {
+        "Salvo (Ctrl+S)"
+    }
+}
 
 struct Assets;
 
@@ -506,6 +524,51 @@ enum TabKey {
     Scope(usize),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Shortcut {
+    FocusSearch,
+    SearchMove(bool),
+    SearchOpen,
+    Send,
+    Save,
+    New,
+    Close,
+    SwitchTab(bool),
+}
+
+fn workspace_shortcut(
+    key: &Keystroke,
+    dialog_open: bool,
+    search_focused: bool,
+) -> Option<Shortcut> {
+    if dialog_open || key.modifiers.alt || key.modifiers.platform || key.modifiers.function {
+        return None;
+    }
+    match (key.modifiers.control, key.modifiers.shift, key.key.as_str()) {
+        (false, false, "down") if search_focused => Some(Shortcut::SearchMove(true)),
+        (false, false, "up") if search_focused => Some(Shortcut::SearchMove(false)),
+        (false, false, "enter") if search_focused => Some(Shortcut::SearchOpen),
+        (true, true, "tab") => Some(Shortcut::SwitchTab(false)),
+        (true, false, "tab") => Some(Shortcut::SwitchTab(true)),
+        (true, false, "k") => Some(Shortcut::FocusSearch),
+        (true, false, "enter") if !search_focused => Some(Shortcut::Send),
+        (true, false, "s") => Some(Shortcut::Save),
+        (true, false, "n") => Some(Shortcut::New),
+        (true, false, "w") => Some(Shortcut::Close),
+        _ => None,
+    }
+}
+
+fn adjacent_index(current: Option<usize>, len: usize, forward: bool) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    Some(match (current, forward) {
+        (Some(i), true) if i < last => i + 1,
+        (Some(i), false) if i > 0 => i - 1,
+        (_, true) => 0,
+        (_, false) => last,
+    })
+}
+
 struct StackedPanel {
     state: Entity<ResizableState>,
     preferred: Option<Pixels>,
@@ -522,6 +585,7 @@ struct Workbench {
     /// Abas de coleção e pasta; a lista apenas cresce.
     scopes: Vec<ScopeTab>,
     open_tabs: Vec<TabKey>,
+    tab_scroll: ScrollHandle,
     active: Option<TabKey>,
     environments: Vec<Environment>,
     active_environment: Option<usize>,
@@ -554,12 +618,17 @@ struct Workbench {
 
 impl Workbench {
     fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar requisições"));
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Buscar por nome, método, pasta ou URL")
+        });
         let filter_subscription = cx.subscribe_in(
             &filter,
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.tree.reset_search();
+                }
+                if matches!(event, InputEvent::Change | InputEvent::Focus) {
                     this.section = Section::Collections;
                     this.narrow_sidebar = window.viewport_size().width < px(NARROW_WIDTH);
                     cx.notify();
@@ -567,30 +636,23 @@ impl Workbench {
             },
         );
 
-        // Keep workspace shortcuts ahead of the editor's and buttons' local bindings.
         let window_id = window.window_handle().window_id();
         let workbench = cx.weak_entity();
         let shortcuts = cx.intercept_keystrokes(move |event, window, cx| {
-            let key = &event.keystroke;
-            if window.window_handle().window_id() != window_id
-                || key.modifiers
-                    != (Modifiers {
-                        control: true,
-                        ..Modifiers::default()
-                    })
-            {
+            if window.window_handle().window_id() != window_id {
                 return;
             }
-            if matches!(key.key.as_str(), "k" | "enter" | "s" | "n" | "w") {
-                let _ = workbench.update(cx, |this, cx| {
-                    // Com uma caixa aberta, a resposta vem antes dos atalhos.
-                    if this.dialog.is_none() {
-                        this.tree.close_menu();
-                        this.shortcut(&key.key, window, cx);
-                    }
-                });
-                cx.stop_propagation();
-            }
+            let _ = workbench.update(cx, |this, cx| {
+                let search_focused = this.filter.read(cx).focus_handle(cx).is_focused(window);
+                if let Some(shortcut) =
+                    workspace_shortcut(&event.keystroke, this.dialog.is_some(), search_focused)
+                {
+                    this.tree.close_menu();
+                    this.environment_popup = None;
+                    this.shortcut(shortcut, window, cx);
+                    cx.stop_propagation();
+                }
+            });
         });
         let workspace = store.workspace();
         let environments = workspace
@@ -617,6 +679,7 @@ impl Workbench {
             drafts: Vec::new(),
             scopes: Vec::new(),
             open_tabs: Vec::new(),
+            tab_scroll: ScrollHandle::new(),
             active: None,
             environments,
             active_environment,
@@ -679,27 +742,50 @@ impl Workbench {
         self.select(index, cx);
     }
 
-    fn shortcut(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match key {
-            "k" => self.filter.read(cx).focus_handle(cx).focus(window, cx),
-            "enter" => {
-                if self
-                    .current_request()
-                    .is_some_and(|id| matches!(self.drafts[id].response, ResponseState::Sending(_)))
-                {
-                    self.cancel(cx);
-                } else {
-                    self.send(window, cx);
-                }
+    fn shortcut(&mut self, shortcut: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
+        match shortcut {
+            Shortcut::FocusSearch => {
+                self.section = Section::Collections;
+                self.narrow_sidebar = window.viewport_size().width < px(NARROW_WIDTH);
+                self.filter.update(cx, |input, cx| {
+                    input.focus_handle(cx).focus(window, cx);
+                    input.select_all(window, cx);
+                });
+                cx.notify();
             }
-            "s" => self.save_current(window, cx),
-            "n" => self.new_request(window, cx),
-            "w" => {
+            Shortcut::SearchMove(forward) => self.navigate_search(Some(forward), window, cx),
+            Shortcut::SearchOpen => self.navigate_search(None, window, cx),
+            Shortcut::Send => self.send_or_cancel(window, cx),
+            Shortcut::Save => self.save_current(window, cx),
+            Shortcut::New => self.new_request(window, cx),
+            Shortcut::Close => {
                 if let Some(key) = self.active {
                     self.request_close(key, window, cx);
                 }
             }
-            _ => {}
+            Shortcut::SwitchTab(forward) => {
+                let current = self
+                    .open_tabs
+                    .iter()
+                    .position(|&key| Some(key) == self.active);
+                if let Some(next) = adjacent_index(current, self.open_tabs.len(), forward)
+                    && Some(next) != current
+                {
+                    self.open_tab(self.open_tabs[next], cx);
+                    self.focus.focus(window, cx);
+                }
+            }
+        }
+    }
+
+    fn send_or_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .current_request()
+            .is_some_and(|id| matches!(self.drafts[id].response, ResponseState::Sending(_)))
+        {
+            self.cancel(cx);
+        } else {
+            self.send(window, cx);
         }
     }
 
@@ -724,15 +810,20 @@ impl Workbench {
     }
 
     fn open_tab(&mut self, key: TabKey, cx: &mut Context<Self>) {
-        if !self.open_tabs.contains(&key) {
-            self.open_tabs.push(key);
-        }
+        let position = match self.open_tabs.iter().position(|&tab| tab == key) {
+            Some(position) => position,
+            None => {
+                self.open_tabs.push(key);
+                self.open_tabs.len() - 1
+            }
+        };
         if self.active != Some(key)
             && let Some(id) = self.current_request()
         {
             self.discard_custom_method(id);
         }
         self.active = Some(key);
+        self.tab_scroll.scroll_to_item(position);
         self.narrow_sidebar = false;
         self.environment_popup = None;
         cx.notify();
@@ -809,6 +900,11 @@ impl Workbench {
             )
             .child(
                 div()
+                    .id("request-search")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Ctrl+K para buscar, ↑ e ↓ para escolher, Enter para abrir")
+                            .build(window, cx)
+                    })
                     .flex()
                     .items_center()
                     .gap_2()
@@ -829,7 +925,7 @@ impl Workbench {
                         div().flex_1().min_w_0().child(
                             Input::new(&self.filter)
                                 .appearance(false)
-                                .aria_label("Filtrar requisições"),
+                                .aria_label("Buscar requisições por nome, método, pasta ou URL"),
                         ),
                     )
                     .child(
@@ -840,7 +936,7 @@ impl Workbench {
                             .font_family(MONO)
                             .text_size(px(11.))
                             .text_color(rgb(TEXT_MUTED))
-                            .child("Ctrl K"),
+                            .child("Ctrl+K"),
                     ),
             )
             .child(
@@ -976,11 +1072,6 @@ impl Workbench {
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> Div {
-        let content = match self.section {
-            Section::Collections => self.collection_tree(cx).into_any_element(),
-            Section::Environments => self.environment_list(cx).into_any_element(),
-            Section::History => self.history_list(cx).into_any_element(),
-        };
         div()
             .flex()
             .flex_col()
@@ -1057,7 +1148,9 @@ impl Workbench {
                         )
                     }),
             )
-            .child(
+            .child(if self.section == Section::Collections {
+                self.collection_tree(cx).into_any_element()
+            } else {
                 div()
                     .id("sidebar-scroll")
                     .flex_1()
@@ -1065,8 +1158,13 @@ impl Workbench {
                     .overflow_y_scroll()
                     .px(px(6.))
                     .pb_3()
-                    .child(content),
-            )
+                    .child(if self.section == Section::Environments {
+                        self.environment_list(cx).into_any_element()
+                    } else {
+                        self.history_list(cx).into_any_element()
+                    })
+                    .into_any_element()
+            })
     }
 
     fn open_requests(&self, cx: &Context<Self>) -> Div {
@@ -1084,6 +1182,7 @@ impl Workbench {
                     .flex()
                     .min_w_0()
                     .overflow_x_scroll()
+                    .track_scroll(&self.tab_scroll)
                     .tab_group()
                     .children(self.open_tabs.iter().enumerate().map(|(position, &key)| {
                         let (name, method, dirty) = match key {
@@ -1119,6 +1218,13 @@ impl Workbench {
                         };
                         let active = self.active == Some(key);
                         div()
+                            .id(("tab", position))
+                            .tooltip(|window, cx| {
+                                Tooltip::new(
+                                    "Próxima aba (Ctrl+Tab) · Aba anterior (Ctrl+Shift+Tab)",
+                                )
+                                .build(window, cx)
+                            })
                             .flex()
                             .items_center()
                             .gap(px(6.))
@@ -1141,7 +1247,7 @@ impl Workbench {
                             )
                             .child(
                                 action(("open-tab", position))
-                                    .accessibility_label(format!("Abrir aba {name}"))
+                                    .accessibility_label(format!("Abrir aba {name}. Próxima aba (Ctrl+Tab). Aba anterior (Ctrl+Shift+Tab)."))
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
@@ -1168,11 +1274,14 @@ impl Workbench {
                     }))
                     .child(
                         action("add-draft")
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Nova requisição (Ctrl+N)").build(window, cx)
+                            })
                             .w(px(40.))
                             .flex_none()
                             .text_size(px(18.))
                             .child("+")
-                            .accessibility_label("Nova requisição")
+                            .accessibility_label("Nova requisição (Ctrl+N)")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.new_request(window, cx)),
                             ),
@@ -1439,6 +1548,12 @@ impl Workbench {
             (104. + extra_chars * 8.).min(176.)
         };
         let sending = matches!(draft.response, ResponseState::Sending(_));
+        let save_label = save_label(draft.dirty);
+        let send_label = if sending {
+            "Cancelar (Ctrl+Enter)"
+        } else {
+            "Enviar (Ctrl+Enter)"
+        };
         let url = draft.url.read(cx).value();
         let resolved = resolve(&url, &self.effective_values(request_id, cx));
         let missing = resolved.missing;
@@ -1493,7 +1608,7 @@ impl Workbench {
                     .child(div().flex_1())
                     .child(
                         action("save-request")
-                            .accessibility_label(if draft.dirty { "Salvar" } else { "Salvo" })
+                            .accessibility_label(save_label)
                             .h(px(30.))
                             .px(px(14.))
                             .gap(px(6.))
@@ -1502,7 +1617,7 @@ impl Workbench {
                             .border_color(rgb(BORDER_STRONG))
                             .text_color(rgb(if draft.dirty { TEXT } else { TEXT_MUTED }))
                             .child(Icon::new(IconName::Save).size(px(14.)))
-                            .child(if draft.dirty { "Salvar" } else { "Salvo" })
+                            .child(save_label)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.save_current(window, cx)),
                             ),
@@ -1660,9 +1775,10 @@ impl Workbench {
                     )
                     .child(
                         action("send")
-                            .accessibility_label(if sending { "Cancelar" } else { "Enviar" })
+                            .accessibility_label(send_label)
                             .h(px(40.))
                             .min_w(px(112.))
+                            .px(px(14.))
                             .flex_none()
                             .rounded(px(8.))
                             .bg(rgb(if sending { BG_SEGMENT_ON } else { ACCENT }))
@@ -1671,14 +1787,10 @@ impl Workbench {
                                 style.bg(rgb(if sending { BG_RAISED } else { ACCENT_TEXT }))
                             })
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(if sending { "Cancelar" } else { "Enviar" })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if matches!(this.draft().response, ResponseState::Sending(_)) {
-                                    this.cancel(cx);
-                                } else {
-                                    this.send(window, cx);
-                                }
-                            })),
+                            .child(send_label)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.send_or_cancel(window, cx)),
+                            ),
                     ),
             )
             .when_some(draft.draft_notice.clone(), |bar, reason| {
@@ -2041,11 +2153,12 @@ impl Render for Workbench {
                                     .child(div().text_color(rgb(TEXT_MUTED)).child(
                                         "Escolha uma requisição na barra lateral ou crie uma nova.",
                                     ))
-                                    .child(control("empty-add", "Nova requisição", true).on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.new_request(window, cx)
-                                        }),
-                                    ))
+                                    .child(
+                                        control("empty-add", "Nova requisição (Ctrl+N)", true)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.new_request(window, cx)
+                                            })),
+                                    )
                                     .into_any_element(),
                                 Some(TabKey::Environment(id)) => {
                                     self.environment_editor(id, window, cx).into_any_element()
@@ -2192,15 +2305,7 @@ fn main() {
     application().with_assets(Assets).run(|cx| {
         gpui_kit::init(cx);
         theme::apply(cx);
-        cx.bind_keys([
-            KeyBinding::new("escape", DismissPopup, Some("MyhttpWorkspace")),
-            KeyBinding::new("tab", FocusNextControl, Some("MyhttpWorkspace > Input")),
-            KeyBinding::new(
-                "shift-tab",
-                FocusPreviousControl,
-                Some("MyhttpWorkspace > Input"),
-            ),
-        ]);
+        cx.bind_keys(workspace_bindings());
         tree::bind_keys(cx);
         dialog::bind_keys(cx);
         let reference = size(px(1440.), px(900.));
@@ -2246,7 +2351,120 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpMethod, commit_method, try_update_method};
+    use super::{
+        DismissPopup, FocusNextControl, FocusPreviousControl, HttpMethod, InputEscape, Shortcut,
+        adjacent_index, commit_method, try_update_method, workspace_bindings, workspace_shortcut,
+    };
+    use crate::tree;
+    use gpui_kit::{
+        KeyBinding, KeyContext, Keymap, Keystroke,
+        component::input::{IndentInline, OutdentInline},
+    };
+
+    #[test]
+    fn atalhos_do_editor_vencem_no_keymap() {
+        let mut keymap = Keymap::new(vec![
+            KeyBinding::new("tab", IndentInline, Some("Input")),
+            KeyBinding::new("shift-tab", OutdentInline, Some("Input")),
+            KeyBinding::new("escape", InputEscape, Some("Input")),
+        ]);
+        keymap.add_bindings(workspace_bindings());
+        keymap.add_bindings(tree::bindings());
+
+        for editor in ["Input", "Input mode=editor"] {
+            let ctx = [
+                KeyContext::parse("MyhttpWorkspace").unwrap(),
+                KeyContext::parse(editor).unwrap(),
+            ];
+            let lookup = |k| {
+                keymap
+                    .bindings_for_input(&[Keystroke::parse(k).unwrap()], &ctx)
+                    .0
+            };
+            let (tab, shift_tab, esc) = (lookup("tab"), lookup("shift-tab"), lookup("escape"));
+            assert!(tab[0].action().as_any().is::<IndentInline>());
+            assert!(tab[1].action().as_any().is::<FocusNextControl>());
+            assert!(shift_tab[0].action().as_any().is::<OutdentInline>());
+            assert!(shift_tab[1].action().as_any().is::<FocusPreviousControl>());
+            assert!(esc[0].action().as_any().is::<InputEscape>());
+            assert!(esc[1].action().as_any().is::<DismissPopup>());
+            assert!(lookup("delete").is_empty());
+        }
+    }
+
+    #[test]
+    fn preserva_atalhos_do_editor_e_limita_as_setas_a_busca() {
+        let route =
+            |k, dialog, search| workspace_shortcut(&Keystroke::parse(k).unwrap(), dialog, search);
+        let editor_keys = [
+            "enter",
+            "shift-enter",
+            "up",
+            "down",
+            "left",
+            "right",
+            "tab",
+            "shift-tab",
+            "escape",
+            "delete",
+            "ctrl-a",
+            "ctrl-c",
+            "ctrl-v",
+            "ctrl-x",
+            "ctrl-f",
+            "ctrl-h",
+            "ctrl-z",
+            "ctrl-y",
+            "ctrl-[",
+            "ctrl-]",
+            "ctrl-shift-s",
+        ];
+        for key in editor_keys {
+            assert_eq!(route(key, false, false), None, "{key}");
+        }
+        for (key, expected) in [
+            ("ctrl-enter", Shortcut::Send),
+            ("ctrl-k", Shortcut::FocusSearch),
+            ("ctrl-s", Shortcut::Save),
+            ("ctrl-n", Shortcut::New),
+            ("ctrl-w", Shortcut::Close),
+            ("ctrl-tab", Shortcut::SwitchTab(true)),
+            ("ctrl-shift-tab", Shortcut::SwitchTab(false)),
+        ] {
+            assert_eq!(route(key, false, false), Some(expected), "{key}");
+        }
+        for (key, expected) in [
+            ("down", Shortcut::SearchMove(true)),
+            ("up", Shortcut::SearchMove(false)),
+            ("enter", Shortcut::SearchOpen),
+        ] {
+            assert_eq!(route(key, false, true), Some(expected), "{key}");
+        }
+        for key in ["shift-down", "left", "backspace", "ctrl-a", "ctrl-enter"] {
+            assert_eq!(route(key, false, true), None, "{key}");
+        }
+        for key in [
+            "enter",
+            "ctrl-enter",
+            "ctrl-k",
+            "ctrl-s",
+            "ctrl-tab",
+            "down",
+        ] {
+            assert_eq!(route(key, true, true), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn navega_em_ambos_os_sentidos_inclusive_nas_extremidades() {
+        assert_eq!(adjacent_index(None, 0, true), None);
+        assert_eq!(adjacent_index(None, 3, true), Some(0));
+        assert_eq!(adjacent_index(None, 3, false), Some(2));
+        assert_eq!(adjacent_index(Some(1), 3, true), Some(2));
+        assert_eq!(adjacent_index(Some(1), 3, false), Some(0));
+        assert_eq!(adjacent_index(Some(2), 3, true), Some(0));
+        assert_eq!(adjacent_index(Some(0), 3, false), Some(2));
+    }
 
     #[test]
     fn a_typed_verb_is_committed_before_it_is_used() {
