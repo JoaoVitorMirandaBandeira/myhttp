@@ -47,6 +47,7 @@ pub enum ExportLoss {
     UrlCredentials,
     IncompatibleLines,
     InactiveBody,
+    Upload,
     DuplicateFolders,
     VariableNames,
     VariablePrecedence,
@@ -73,6 +74,9 @@ impl fmt::Display for ExportLoss {
                 "Linhas sem nome ou separador em cabeçalhos, parâmetros ou formulários foram omitidas."
             }
             Self::InactiveBody => "O texto guardado em corpos do tipo Nenhum não é exportado.",
+            Self::Upload => {
+                "O campo upload (arquivo ou multipart) não é suportado e não foi exportado."
+            }
             Self::DuplicateFolders => "Pastas com o mesmo caminho foram unidas na primeira delas.",
             Self::VariableNames => "Há nomes de variáveis que o Insomnia não aceita.",
             Self::VariablePrecedence => {
@@ -340,6 +344,9 @@ impl Export {
         self.check_extra(&request.extra);
         if !request.variables.is_empty() {
             self.lose(ExportLoss::RequestVariables);
+        }
+        if request.upload.is_some() {
+            self.lose(ExportLoss::Upload);
         }
         let url = self.without_user_info(&request.url);
         let url = self.text(&url);

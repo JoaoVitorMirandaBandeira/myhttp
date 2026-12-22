@@ -1097,6 +1097,56 @@ fn export_redacts_inherited_api_headers_in_requests_and_drafts() {
 }
 
 #[test]
+fn export_keeps_upload_paths_without_disk_content_like_common_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("arquivo.bin");
+    std::fs::write(&file_path, b"CONTEUDO-DISCO-NAO-EXPORTAR").unwrap();
+
+    let doc = json!({
+        "version": 2,
+        "collections": [{
+            "id": "c1",
+            "name": "API",
+            "requests": [{
+                "id": "r1",
+                "name": "Upload",
+                "method": "POST",
+                "url": "https://example.invalid/upload",
+                "headers": "Authorization: Bearer segredo-header",
+                "params": "token=segredo-param",
+                "body_type": "Nenhum",
+                "body": "",
+                "upload": {
+                    "type": "multipart",
+                    "fields": [
+                        {"type": "text", "name": "password", "value": "valor-do-campo"},
+                        {"type": "file", "name": "anexo", "path": file_path.to_string_lossy()}
+                    ]
+                },
+                "auth_type": "Bearer",
+                "auth_name": "",
+                "auth_value": "segredo-auth",
+                "folder": ""
+            }]
+        }]
+    });
+
+    let sanitized = sanitize_workspace_for_export(&doc);
+    let req = &sanitized.document["collections"][0]["requests"][0];
+    assert_eq!(req["auth_value"], "");
+    assert_eq!(req["headers"], "");
+    assert_eq!(req["params"], "token=");
+    // Como em `Formulário`, os campos do upload mantêm texto e caminho sem ler o disco.
+    assert_eq!(
+        req["upload"],
+        doc["collections"][0]["requests"][0]["upload"]
+    );
+    let serialized = sanitized.document.to_string();
+    assert!(!serialized.contains("CONTEUDO-DISCO-NAO-EXPORTAR"));
+    assert!(serialized.contains(&*file_path.to_string_lossy()));
+}
+
+#[test]
 fn export_uses_the_rules_of_the_collection_that_now_holds_a_moved_draft_request() {
     let request = json!({
         "id": "r",

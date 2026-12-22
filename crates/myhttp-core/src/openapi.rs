@@ -989,6 +989,7 @@ impl<'a> Importer<'a> {
             params,
             body_type: BodyType::None,
             body: String::new(),
+            upload: None,
             auth_type: AuthType::Inherit,
             auth_name: String::new(),
             auth_value: String::new(),

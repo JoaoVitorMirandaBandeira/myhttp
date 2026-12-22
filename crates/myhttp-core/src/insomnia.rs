@@ -428,6 +428,7 @@ impl Tree<'_> {
             params,
             body_type,
             body,
+            upload: None,
             auth_type,
             auth_name,
             auth_value,

@@ -64,6 +64,14 @@ O aplicativo Python não conhece a marcação. Um cabeçalho `# Nome: valor` faz
 
 A migração para o cofre não altera o corpo da requisição. A exportação sanitizada esvazia só os campos de formulário com nome sensível; no corpo JSON e no de texto não há como distinguir credencial de dado. Uma credencial escrita no corpo continua no workspace e, fora desses campos, no arquivo exportado. Os demais limites estão em [Separação de credenciais](cofre-credenciais.md#limites).
 
+## Upload de arquivo e multipart no formato v2
+
+Sem alterar a versão do arquivo (`version` continua 1 ou 2), `Request` aceita o campo opcional `upload`, omitido quando não há arquivo nem formulário. Com ele, `body_type` permanece `"Nenhum"` para preservar a compatibilidade estrutural com leitores legados (embora `myhttp/core.py` aceite apenas a versão 1 e rejeite campos extras em `Request(**r)`).
+
+- `upload` tem duas variantes identificadas por `"type"`: `"file"` (`path`) e `"multipart"` (`fields`, lista ordenada de campos). Cada campo multipart tem `"type"` igual a `"text"` (`name`, `value`) ou `"file"` (`name`, `path`, além de `file_name` e `content_type` opcionais). Campos repetidos são permitidos e preservam a ordem.
+- As variáveis `{{nome}}` são resolvidas em `path`, `name`, `value`, `file_name` e `content_type` com as mesmas regras e limites de expansão do corpo comum; o núcleo (`myhttp-core`) apenas entrega os dados resolvidos em `PreparedUpload` via `Workspace::prepare_upload` / `prepare_upload_with_secrets`, sem ler arquivos do disco.
+- A persistência e a exportação gravam somente os caminhos, nunca o conteúdo dos arquivos; a limpeza de credenciais (`sanitize_workspace_for_export`) trata os campos de texto do upload como já trata o corpo de formulário comum (sem removê-los). A exportação para Insomnia registra `ExportLoss::Upload` e a cópia como cURL emite um aviso de campo não suportado, omitindo-o.
+
 ## Importação e reimportação do Postman
 
 Como o caminho textual identifica a pasta, o importador renomeia irmãs homônimas com um sufixo `(2)` e junta com `/` os nomes que conteriam `" / "`. Sem isso, uma pasta herdaria a autenticação e as variáveis de outra. `PostmanImport.notes` é o relatório por item.

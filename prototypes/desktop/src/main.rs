@@ -4,6 +4,7 @@ mod body;
 mod demo;
 mod dialog;
 mod environments;
+mod import;
 mod inspection;
 mod json_format;
 mod live_http;
@@ -601,6 +602,8 @@ struct Workbench {
     return_focus: Option<FocusHandle>,
     /// Espera do rascunho automático.
     autosave: Option<Task<()>>,
+    /// Escolha e leitura do arquivo a importar.
+    importing: Option<Task<()>>,
     /// Falha ao guardar os rascunhos; fica até uma gravação dar certo.
     draft_error: Option<String>,
     /// O fechamento da janela já foi segurado uma vez.
@@ -690,6 +693,7 @@ impl Workbench {
             dialog_focus: cx.focus_handle(),
             return_focus: None,
             autosave: None,
+            importing: None,
             draft_error: None,
             close_warned: false,
             side_by_side: false,
@@ -1093,22 +1097,34 @@ impl Workbench {
                             .child(self.section.title()),
                     )
                     .when(self.section == Section::Collections, |heading| {
-                        heading.child(
-                            action("add-collection")
-                                .h(px(28.))
-                                .px_2()
-                                .text_size(px(12.))
-                                .child("+ Coleção")
-                                .accessibility_label("Nova coleção")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.ask_name(
-                                        NameTarget::NewCollection,
-                                        "Nova coleção",
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
+                        heading
+                            .child(
+                                action("import")
+                                    .h(px(28.))
+                                    .px_2()
+                                    .text_size(px(12.))
+                                    .child("Importar…")
+                                    .accessibility_label("Importar coleções e ambientes")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_import(window, cx);
+                                    })),
+                            )
+                            .child(
+                                action("add-collection")
+                                    .h(px(28.))
+                                    .px_2()
+                                    .text_size(px(12.))
+                                    .child("+ Coleção")
+                                    .accessibility_label("Nova coleção")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.ask_name(
+                                            NameTarget::NewCollection,
+                                            "Nova coleção",
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
                     })
                     .when(self.section != Section::History, |heading| {
                         let collections = self.section == Section::Collections;

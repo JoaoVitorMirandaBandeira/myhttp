@@ -3,6 +3,7 @@ mod client;
 mod config;
 mod cookies;
 mod error;
+pub mod inspect;
 mod proxy;
 mod response;
 mod runtime;

@@ -4,8 +4,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::thread;
 
 use myhttp_core::{
-    AuthType, BodyType, Collection, Environment, PrepareError, Request, SaveError, Workspace,
-    WorkspaceError,
+    AuthType, BodyType, Collection, Environment, PrepareError, PreparedField, PreparedUpload,
+    Request, SaveError, Upload, UploadField, Workspace, WorkspaceError,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -165,6 +165,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         params: String::new(),
                         body_type: BodyType::None,
                         body: String::new(),
+                        upload: None,
                         auth_type: AuthType::None,
                         auth_name: String::new(),
                         auth_value: String::new(),
@@ -181,6 +182,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         params: "b=2".into(),
                         body_type: BodyType::Json,
                         body: "{\"shared\":\"{{shared}}\"}".into(),
+                        upload: None,
                         auth_type: AuthType::Bearer,
                         auth_name: String::new(),
                         auth_value: "{{token}}".into(),
@@ -197,6 +199,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         params: String::new(),
                         body_type: BodyType::Form,
                         body: "name=um dois\nempty=".into(),
+                        upload: None,
                         auth_type: AuthType::Basic,
                         auth_name: "user".into(),
                         auth_value: "pass".into(),
@@ -213,6 +216,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         params: String::new(),
                         body_type: BodyType::Text,
                         body: "olá {{shared}}".into(),
+                        upload: None,
                         auth_type: AuthType::ApiHeader,
                         auth_name: "X-API-Key".into(),
                         auth_value: "{{apiKey}}".into(),
@@ -229,6 +233,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         params: "force=true".into(),
                         body_type: BodyType::None,
                         body: String::new(),
+                        upload: None,
                         auth_type: AuthType::ApiQuery,
                         auth_name: "api_key".into(),
                         auth_value: "{{apiKey}}".into(),
@@ -335,6 +340,7 @@ fn matches_python_core_preparation_equivalence() {
                     params: String::new(),
                     body_type: BodyType::Form,
                     body: "name=um dois\nempty=".into(),
+                    upload: None,
                     auth_type: AuthType::Basic,
                     auth_name: "user".into(),
                     auth_value: "pass".into(),
@@ -351,6 +357,7 @@ fn matches_python_core_preparation_equivalence() {
                     params: String::new(),
                     body_type: BodyType::None,
                     body: String::new(),
+                    upload: None,
                     auth_type: AuthType::ApiQuery,
                     auth_name: String::new(),
                     auth_value: "secret".into(),
@@ -383,5 +390,239 @@ fn matches_python_core_preparation_equivalence() {
     assert!(matches!(
         form_workspace.prepare("api-key-empty"),
         Err(PrepareError::ApiKey)
+    ));
+}
+
+#[test]
+fn upload_round_trips_without_reading_disk_and_resolves_variables() {
+    let directory = tempdir().unwrap();
+    let workspace_path = directory.path().join("workspace.json");
+    let disk_file = directory.path().join("segredo-disco.bin");
+    fs::write(&disk_file, b"CONTEUDO-DISCO-NAO-EXPORTAR").unwrap();
+
+    let workspace = Workspace {
+        collections: vec![Collection {
+            id: "col-1".into(),
+            name: "Uploads".into(),
+            folders: Vec::new(),
+            variables: BTreeMap::from([
+                ("campo".into(), "anexo".into()),
+                ("mime".into(), "text/csv; charset=utf-8".into()),
+            ]),
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
+            extra: BTreeMap::new(),
+            requests: vec![
+                Request {
+                    id: "req-file".into(),
+                    name: "Arquivo único".into(),
+                    method: "PUT".into(),
+                    url: "https://example.invalid/upload".into(),
+                    headers: "Content-Type: application/octet-stream".into(),
+                    params: String::new(),
+                    body_type: BodyType::None,
+                    body: String::new(),
+                    upload: Some(Upload::File {
+                        path: "{{pasta}}/{{arquivo}}".into(),
+                    }),
+                    auth_type: AuthType::None,
+                    auth_name: String::new(),
+                    auth_value: String::new(),
+                    folder: String::new(),
+                    variables: BTreeMap::from([("arquivo".into(), "inexistente.bin".into())]),
+                    extra: BTreeMap::new(),
+                },
+                Request {
+                    id: "req-multipart".into(),
+                    name: "Multipart".into(),
+                    method: "POST".into(),
+                    url: "https://example.invalid/form".into(),
+                    headers: String::new(),
+                    params: String::new(),
+                    body_type: BodyType::None,
+                    body: String::new(),
+                    upload: Some(Upload::Multipart {
+                        fields: vec![
+                            UploadField::Text {
+                                name: "tag".into(),
+                                value: "um".into(),
+                            },
+                            UploadField::Text {
+                                name: "tag".into(),
+                                value: "segredo-texto-{{sufixo}}".into(),
+                            },
+                            UploadField::File {
+                                name: "{{campo}}".into(),
+                                path: disk_file.to_string_lossy().into_owned(),
+                                file_name: None,
+                                content_type: None,
+                            },
+                            UploadField::File {
+                                name: "{{campo}}".into(),
+                                path: "{{pasta}}/vazio.csv".into(),
+                                file_name: Some("relatorio-{{sufixo}}.csv".into()),
+                                content_type: Some("{{mime}}".into()),
+                            },
+                        ],
+                    }),
+                    auth_type: AuthType::None,
+                    auth_name: String::new(),
+                    auth_value: String::new(),
+                    folder: String::new(),
+                    variables: BTreeMap::from([("sufixo".into(), "final".into())]),
+                    extra: BTreeMap::new(),
+                },
+            ],
+        }],
+        environments: vec![Environment {
+            id: "env-1".into(),
+            name: "Local".into(),
+            variables: BTreeMap::from([(
+                "pasta".into(),
+                directory.path().to_string_lossy().into(),
+            )]),
+            extra: BTreeMap::new(),
+        }],
+        active_environment: "env-1".into(),
+        extra: BTreeMap::new(),
+    };
+
+    // Exportação/gravação só guarda o caminho, sem ler o conteúdo do arquivo no disco.
+    workspace.save(&workspace_path).unwrap();
+    let saved_text = fs::read_to_string(&workspace_path).unwrap();
+    assert!(saved_text.contains("segredo-disco.bin"));
+    assert!(!saved_text.contains("CONTEUDO-DISCO-NAO-EXPORTAR"));
+
+    let saved_json: serde_json::Value = serde_json::from_str(&saved_text).unwrap();
+    assert_eq!(
+        saved_json["collections"][0]["requests"][0]["body_type"],
+        "Nenhum"
+    );
+    assert!(
+        saved_json["collections"][0]["requests"][1]["upload"]["fields"][2]
+            .get("file_name")
+            .is_none()
+    );
+
+    let reloaded = Workspace::load(&workspace_path).unwrap();
+    assert_eq!(reloaded, workspace);
+
+    // `prepare` comum recusa upload; `prepare_upload` resolve variáveis sem abrir arquivos.
+    assert!(matches!(
+        reloaded.prepare("req-file"),
+        Err(PrepareError::UploadRequiresStreaming)
+    ));
+    let (prepared_file, upload_file) = reloaded.prepare_upload("req-file").unwrap();
+    assert!(prepared_file.body.is_none());
+    assert_eq!(
+        upload_file,
+        Some(PreparedUpload::File(
+            directory.path().join("inexistente.bin")
+        ))
+    );
+
+    let (prepared_mp, upload_mp) = reloaded.prepare_upload("req-multipart").unwrap();
+    assert!(prepared_mp.body.is_none());
+    let expected = PreparedUpload::Multipart(vec![
+        PreparedField::Text {
+            name: "tag".into(),
+            value: "um".into(),
+        },
+        PreparedField::Text {
+            name: "tag".into(),
+            value: "segredo-texto-final".into(),
+        },
+        PreparedField::File {
+            name: "anexo".into(),
+            path: disk_file,
+            file_name: None,
+            content_type: None,
+        },
+        PreparedField::File {
+            name: "anexo".into(),
+            path: directory.path().join("vazio.csv"),
+            file_name: Some("relatorio-final.csv".into()),
+            content_type: Some("text/csv; charset=utf-8".into()),
+        },
+    ]);
+    assert_eq!(upload_mp, Some(expected.clone()));
+    assert!(!format!("{reloaded:?}{expected:?}").contains("segredo-texto-final"));
+
+    let inspection = reloaded.inspect("req-multipart").unwrap();
+    assert!(inspection.variables.contains_key("campo"));
+    assert!(inspection.variables.contains_key("mime"));
+    assert!(inspection.variables.contains_key("pasta"));
+    assert!(inspection.variables.contains_key("sufixo"));
+}
+
+#[test]
+fn upload_validation_rejects_head_conflicts_and_missing_variables() {
+    let mut workspace = Workspace {
+        collections: vec![Collection {
+            id: "c1".into(),
+            name: "Uploads".into(),
+            folders: Vec::new(),
+            variables: BTreeMap::new(),
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
+            extra: BTreeMap::new(),
+            requests: vec![Request {
+                id: "r1".into(),
+                name: "Teste".into(),
+                method: "HEAD".into(),
+                url: "https://example.invalid/upload".into(),
+                headers: String::new(),
+                params: String::new(),
+                body_type: BodyType::None,
+                body: String::new(),
+                upload: Some(Upload::Multipart {
+                    fields: vec![UploadField::File {
+                        name: "f".into(),
+                        path: "/tmp/a".into(),
+                        file_name: Some("{{ausente}}".into()),
+                        content_type: None,
+                    }],
+                }),
+                auth_type: AuthType::None,
+                auth_name: String::new(),
+                auth_value: String::new(),
+                folder: String::new(),
+                variables: BTreeMap::new(),
+                extra: BTreeMap::new(),
+            }],
+        }],
+        environments: Vec::new(),
+        active_environment: String::new(),
+        extra: BTreeMap::new(),
+    };
+
+    assert!(matches!(
+        workspace.prepare_upload("r1"),
+        Err(PrepareError::Undefined { field, name }) if field == "upload, campo 1" && name == "ausente"
+    ));
+
+    workspace.collections[0].requests[0]
+        .variables
+        .insert("ausente".into(), "x.txt".into());
+    assert!(matches!(
+        workspace.prepare_upload("r1"),
+        Err(PrepareError::HeadBody)
+    ));
+    assert!(
+        workspace
+            .inspect("r1")
+            .unwrap()
+            .variables
+            .contains_key("ausente")
+    );
+
+    workspace.collections[0].requests[0].method = "POST".into();
+    workspace.collections[0].requests[0].body_type = BodyType::Text;
+    workspace.collections[0].requests[0].body = "texto".into();
+    assert!(matches!(
+        workspace.prepare_upload("r1"),
+        Err(PrepareError::BodyAndUpload)
     ));
 }
