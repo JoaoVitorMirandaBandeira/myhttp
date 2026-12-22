@@ -255,24 +255,27 @@ impl Workbench {
 
     pub fn response_panel(&self, cx: &Context<Self>) -> Div {
         let draft = self.draft();
-        let mut heading = div()
+        let header = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .h(px(41.))
+            .min_h(px(41.))
             .flex_none()
-            .gap(px(20.))
+            .gap_x(px(20.))
+            .gap_y(px(4.))
             .px_5()
             .border_t_1()
             .border_b_1()
-            .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .id("response-title")
-                    .role(Role::Heading)
-                    .aria_label("Resposta")
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Resposta"),
-            );
+            .border_color(rgb(BORDER));
+        let mut heading = header.child(
+            div()
+                .id("response-title")
+                .role(Role::Heading)
+                .aria_label("Resposta")
+                .flex_none()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Resposta"),
+        );
         let mut panel = div().size_full().min_h_0().min_w_0().flex().flex_col();
         if let ResponseState::Complete(exchange, auth) = &draft.response {
             heading = heading
@@ -308,9 +311,11 @@ impl Workbench {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .flex_none()
-                        .gap(px(14.))
+                        .min_w_0()
+                        .gap_x(px(14.))
+                        .gap_y(px(4.))
                         .text_size(px(12.))
                         .text_color(rgb(TEXT_MUTED))
                         .child(
