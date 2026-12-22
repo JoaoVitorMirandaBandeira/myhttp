@@ -43,6 +43,7 @@ use gpui_kit::{
 use pairs::{PairEditor, PairKind};
 use response::{HistoryEntry, ResponseState, ResponseTab, ResponseView};
 use scope_tab::ScopeTab;
+use session::CloseWarning;
 use store::{Active, Form, Store, auth_label};
 use tree::TreeState;
 
@@ -431,7 +432,7 @@ impl Draft {
                     }
                     InputEvent::Change => {
                         // Depois de um novo texto, o fechamento volta a avisar.
-                        this.close_warned = false;
+                        this.close_warning.edited();
                         if this.drafts[index].method_error.take().is_some() {
                             cx.notify();
                         }
@@ -617,8 +618,8 @@ struct Workbench {
     importing: Option<Task<()>>,
     /// Falha ao guardar os rascunhos; fica até uma gravação dar certo.
     draft_error: Option<String>,
-    /// O fechamento da janela já foi segurado uma vez.
-    close_warned: bool,
+    /// O fechamento da janela já foi segurado uma vez; salvar no meio faz avisar de novo.
+    close_warning: CloseWarning,
     side_by_side: bool,
     live_http: bool,
     stacked_panels: [StackedPanel; RequestTab::ALL.len()],
@@ -706,7 +707,7 @@ impl Workbench {
             autosave: None,
             importing: None,
             draft_error: None,
-            close_warned: false,
+            close_warning: CloseWarning::default(),
             side_by_side: false,
             live_http: false,
             stacked_panels: std::array::from_fn(|_| StackedPanel {
@@ -1461,6 +1462,9 @@ impl Workbench {
     }
 
     fn report_save(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        if result.is_ok() {
+            self.close_warning.saved();
+        }
         self.save_error = result.err();
         cx.notify();
     }
