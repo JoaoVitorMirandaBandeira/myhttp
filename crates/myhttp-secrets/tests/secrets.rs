@@ -396,6 +396,73 @@ fn export_removes_sensitive_query_values_from_params_and_url() {
 }
 
 #[test]
+fn export_removes_presigned_url_signature_parameters() {
+    let names = [
+        "X-Amz-Signature",
+        "X-Amz-Security-Token",
+        "X-Amz-Credential",
+        "X-Goog-Signature",
+        "X-Goog-Credential",
+        "sig",
+        "Signature",
+    ];
+    let pairs = |names: &[&str]| {
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| format!("{name}=sintetico-{index}"))
+            .chain(["design=visivel".to_owned(), "page=2".to_owned()])
+            .collect::<Vec<_>>()
+    };
+    let cleared = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| format!("{name}="))
+            .chain(["design=visivel".to_owned(), "page=2".to_owned()])
+            .collect::<Vec<_>>()
+    };
+    let doc = json!({
+        "collections": [{
+            "id": "c",
+            "requests": [{
+                "id": "r1",
+                "url": format!("https://example.invalid/p?{}", pairs(&names).join("&")),
+                "params": pairs(&names).join("\n")
+            }],
+            "variables": {
+                "baseUrl": format!("https://example.invalid/p?{}", pairs(&names).join("&"))
+            }
+        }]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let expected_url = format!("https://example.invalid/p?{}", cleared(&names).join("&"));
+    let request = &export.document["collections"][0]["requests"][0];
+    assert_eq!(request["url"], expected_url);
+    assert_eq!(request["params"], cleared(&names).join("\n"));
+    assert_eq!(
+        export.document["collections"][0]["variables"]["baseUrl"],
+        expected_url
+    );
+    assert_eq!(export.stripped_count, names.len() * 3);
+
+    // A comparação não diferencia maiúsculas, mas exige o nome inteiro: `design` fica.
+    let lowercase = ["x-amz-signature", "x-goog-credential", "signature"];
+    let doc = json!({
+        "url": format!("https://example.invalid/p?{}", pairs(&lowercase).join("&"))
+    });
+    let export = sanitize_workspace_for_export(&doc);
+    assert_eq!(
+        export.document["url"],
+        format!(
+            "https://example.invalid/p?{}",
+            cleared(&lowercase).join("&")
+        )
+    );
+    assert_eq!(export.stripped_count, lowercase.len());
+}
+
+#[test]
 fn export_keeps_query_text_that_is_not_a_credential() {
     let urls = [
         "https://example.invalid/#/authors?page=2",
@@ -733,6 +800,72 @@ fn migration_skips_values_built_from_variables_or_embedding_references() {
 }
 
 #[test]
+fn export_preserves_auth_values_made_only_of_variables() {
+    let doc = json!({
+        "version": 2,
+        "collections": [{
+            "id": "c",
+            "auth_type": "Bearer",
+            "auth_value": "{{token}}",
+            "folders": [
+                {"path": "A", "auth_value": "{{token}}"},
+                {"path": "B", "auth_value": "Bearer {{remoto}}"},
+                {"path": "C", "auth_value": "basic {{ publico }}"},
+                {"path": "D", "auth_value": "{{ a }} {{ b }}"},
+                {"path": "E", "auth_value": "Bearer sintetico-literal"},
+                {"path": "F", "auth_value": "sintetico-{{token}}"},
+                {"path": "G", "auth_value": "{{token}}-sintetico"},
+                {"path": "H", "auth_value": "Bearer sintetico-{{token}}"},
+                {"path": "I", "auth_value": "{{token}}:{{remoto}}"}
+            ],
+            "requests": [
+                {"id": "r1", "auth_value": "{{token}}"},
+                {"id": "r2", "auth_value": "sintetico-literal"},
+                {"id": "r3", "auth_value": "myhttp-secret://env/CI_TOKEN"}
+            ]
+        }],
+        "drafts": [{"id": "d", "request": {"auth_value": "Basic {{publico}}"}}],
+        "environments": [{
+            "id": "e",
+            "variables": {
+                "token": "sintetico-token",
+                "publico": "valor-publico",
+                "remoto": "myhttp-secret://env/CI_TOKEN"
+            }
+        }]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let collection = &export.document["collections"][0];
+    assert_eq!(collection["auth_value"], "{{token}}");
+    let folders = collection["folders"].as_array().unwrap();
+    assert_eq!(folders[0]["auth_value"], "{{token}}");
+    assert_eq!(folders[1]["auth_value"], "Bearer {{remoto}}");
+    assert_eq!(folders[2]["auth_value"], "basic {{ publico }}");
+    assert_eq!(folders[3]["auth_value"], "{{ a }} {{ b }}");
+    for folder in &folders[4..] {
+        assert_eq!(folder["auth_value"], "");
+    }
+    let requests = collection["requests"].as_array().unwrap();
+    assert_eq!(requests[0]["auth_value"], "{{token}}");
+    assert_eq!(requests[1]["auth_value"], "");
+    assert_eq!(requests[2]["auth_value"], "myhttp-secret://env/CI_TOKEN");
+    assert_eq!(
+        export.document["drafts"][0]["request"]["auth_value"],
+        "Basic {{publico}}"
+    );
+    let variables = &export.document["environments"][0]["variables"];
+    assert_eq!(variables["token"], "");
+    assert_eq!(variables["publico"], "valor-publico");
+    assert_eq!(variables["remoto"], "myhttp-secret://env/CI_TOKEN");
+
+    let exported = serde_json::to_string(&export.document).unwrap();
+    assert!(!exported.contains("sintetico-"));
+    assert_eq!(export.stripped_count, 7);
+    assert_eq!(export.preserved_references, 2);
+}
+
+#[test]
 fn export_applies_inherited_query_api_key_rules() {
     let request = json!({
         "id": "r",
@@ -831,6 +964,41 @@ fn export_removes_credentials_embedded_in_urls() {
 }
 
 #[test]
+fn export_cleans_sensitive_form_fields_only_in_form_bodies() {
+    let body = "nome=visivel\nsenha=sintetico-um\n# api_key=sintetico-dois\ntoken={{token}}\nsecret=myhttp-secret://env/X";
+    let request = |body_type: &str| json!({"body_type": body_type, "body": body});
+    let doc = json!({
+        "collections": [{"requests": [request("Formulário"), request("JSON"), request("Texto")]}],
+        "drafts": [{"request": request("Formulário")}]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    for pointer in ["/collections/0/requests/0", "/drafts/0/request"] {
+        assert_eq!(
+            export.document.pointer(pointer).unwrap()["body"],
+            "nome=visivel\nsenha=\n# api_key=\ntoken={{token}}\nsecret=myhttp-secret://env/X"
+        );
+    }
+    let requests = &export.document["collections"][0]["requests"];
+    assert_eq!(requests[1]["body"], body);
+    assert_eq!(requests[2]["body"], body);
+    assert_eq!(export.stripped_count, 4);
+    assert_eq!(export.preserved_references, 2);
+}
+
+#[test]
+fn export_removes_headers_with_sensitive_names_outside_the_fixed_list() {
+    let common = "Content-Type: application/json\n# Accept: text/plain\nUser-Agent: myhttp";
+    let doc = json!({"headers": format!(
+        "{common}\nX-Api-Token: sintetico-um\n# X-Goog-Api-Key: sintetico-dois\nX-Access-Key: sintetico-tres"
+    )});
+
+    let export = sanitize_workspace_for_export(&doc);
+    assert_eq!(export.document["headers"], common);
+    assert_eq!(export.stripped_count, 3);
+}
+
+#[test]
 fn folder_api_key_rules_reach_only_descendant_requests() {
     let url = "https://example.invalid/?id=123&outro=456";
     let headers = "X-Custom: um\nX-Outro: dois";
@@ -926,4 +1094,246 @@ fn export_redacts_inherited_api_headers_in_requests_and_drafts() {
         export.document["collections"][1]["requests"][0]["headers"],
         "X-Custom: publico"
     );
+}
+
+#[test]
+fn export_uses_the_rules_of_the_collection_that_now_holds_a_moved_draft_request() {
+    let request = json!({
+        "id": "r",
+        "url": "https://example.invalid/?original=sintetico-um&atual=sintetico-dois&livre=visivel"
+    });
+    let doc = json!({
+        "collections": [
+            {"id": "orig", "auth_type": "API key na URL", "auth_name": "original", "requests": []},
+            {"id": "atual", "auth_type": "API key na URL", "auth_name": "atual",
+             "requests": [{"id": "r"}]}
+        ],
+        "drafts": [{"id": "d", "collection_id": "orig", "request": request}]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    assert_eq!(
+        export.document["drafts"][0]["request"]["url"],
+        "https://example.invalid/?original=&atual=&livre=visivel"
+    );
+    assert_eq!(export.stripped_count, 2);
+}
+
+#[test]
+fn export_removes_sensitive_query_values_from_urls_stored_in_variables() {
+    let doc = json!({
+        "collections": [{
+            "id": "c",
+            "auth_type": "API key na URL",
+            "auth_name": "chave",
+            "variables": {
+                "baseUrl": "https://example.invalid/?chave=sintetico-um&token=sintetico-dois&q=visivel",
+                "outra": "https://example.invalid/?token=sintetico-tres&q=visivel",
+                "texto": "prefixo https://example.invalid/?token=sintetico-quatro"
+            }
+        }],
+        "environments": [{
+            "id": "e",
+            "variables": {
+                "baseUrl": "https://example.invalid/?chave=sintetico-cinco&api_key=sintetico-seis&q=visivel",
+                "valor": "sintetico-nao-url"
+            }
+        }]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let variables = &export.document["collections"][0]["variables"];
+    assert_eq!(
+        variables["baseUrl"],
+        "https://example.invalid/?chave=&token=&q=visivel"
+    );
+    assert_eq!(
+        variables["outra"],
+        "https://example.invalid/?token=&q=visivel"
+    );
+    assert_eq!(
+        variables["texto"],
+        "prefixo https://example.invalid/?token=sintetico-quatro"
+    );
+    // Fora de uma coleção, valem só os nomes sensíveis padrão.
+    let environment = &export.document["environments"][0]["variables"];
+    assert_eq!(
+        environment["baseUrl"],
+        "https://example.invalid/?chave=sintetico-cinco&api_key=&q=visivel"
+    );
+    assert_eq!(environment["valor"], "sintetico-nao-url");
+    assert_eq!(export.stripped_count, 4);
+}
+
+#[test]
+fn export_clears_disabled_and_secret_desktop_variables() {
+    let doc = json!({
+        "version": 2,
+        "desktop_disabled_variables": [
+            {"name": "token", "value": "sintetico-um", "secret": false},
+            {"name": "publico", "value": "sintetico-dois", "secret": true},
+            {"name": "publico", "value": "sintetico-tres", "secret": false},
+            {"name": "referencia", "value": "myhttp-secret://env/CI_TOKEN", "secret": true}
+        ],
+        "desktop_secret_variables": ["baseUrl"],
+        "environments": [{
+            "id": "e",
+            "variables": {
+                "baseUrl": "https://example.invalid",
+                "token": "sintetico-quatro",
+                "publico": "sintetico-cinco"
+            }
+        }]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let disabled = &export.document["desktop_disabled_variables"];
+    assert_eq!(disabled[0]["value"], "");
+    assert_eq!(disabled[1]["value"], "");
+    assert_eq!(disabled[2]["value"], "sintetico-tres");
+    assert_eq!(disabled[3]["value"], "myhttp-secret://env/CI_TOKEN");
+    let variables = &export.document["environments"][0]["variables"];
+    assert_eq!(variables["baseUrl"], "");
+    assert_eq!(variables["token"], "");
+    assert_eq!(variables["publico"], "sintetico-cinco");
+    assert_eq!(export.stripped_count, 4);
+    assert_eq!(export.preserved_references, 1);
+}
+
+#[test]
+fn migration_accepts_draft_without_request() {
+    let bytes = serde_json::to_vec(&json!({
+        "version": 2,
+        "drafts": [{"id": "d"}]
+    }))
+    .unwrap();
+    let plan = plan_workspace_migration(&bytes, None).unwrap();
+    assert!(plan.candidates.is_empty());
+}
+
+#[test]
+fn export_clears_disabled_variable_listed_in_desktop_secret_variables() {
+    let doc = json!({
+        "version": 2,
+        "desktop_secret_variables": ["credencialCustom"],
+        "desktop_disabled_variables": [
+            {"name": "credencialCustom", "value": "sintetico-oculto", "secret": false},
+            {"name": "credencialOutra", "value": "sintetico-visivel", "secret": false}
+        ]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let disabled = &export.document["desktop_disabled_variables"];
+    assert_eq!(disabled[0]["value"], "");
+    assert_eq!(disabled[1]["value"], "sintetico-visivel");
+    assert_eq!(export.stripped_count, 1);
+}
+
+#[test]
+fn export_sanitizes_urls_in_disabled_variables() {
+    let doc = json!({
+        "version": 2,
+        "desktop_disabled_variables": [
+            {"name": "baseUrl", "secret": false,
+             "value": "https://u:sintetico-senha@example.invalid/?token=sintetico-token&q=visivel"}
+        ],
+        "collections": [{
+            "id": "c",
+            "auth_type": "API key na URL",
+            "auth_name": "chave",
+            "desktop_disabled_variables": [
+                {"name": "outraUrl", "secret": false,
+                 "value": "https://example.invalid/?chave=sintetico-chave&q=visivel"}
+            ]
+        }]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    assert_eq!(
+        export.document["desktop_disabled_variables"][0]["value"],
+        "https://example.invalid/?token=&q=visivel"
+    );
+    assert_eq!(
+        export.document["collections"][0]["desktop_disabled_variables"][0]["value"],
+        "https://example.invalid/?chave=&q=visivel"
+    );
+    assert_eq!(export.stripped_count, 3);
+}
+
+#[test]
+fn export_handles_template_scheme_and_ignores_url_text() {
+    let doc = json!({
+        "environments": [{"variables": {
+            "baseUrl": "{{ esquema }}://u:sintetico-senha@host/p",
+            "destino": "destino=https://example.invalid/p?token=sintetico-token"
+        }}]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let variables = &export.document["environments"][0]["variables"];
+    assert_eq!(variables["baseUrl"], "{{ esquema }}://host/p");
+    assert_eq!(
+        variables["destino"],
+        "destino=https://example.invalid/p?token=sintetico-token"
+    );
+    assert_eq!(export.stripped_count, 1);
+}
+
+#[test]
+fn export_sanitizes_url_copied_to_request_name() {
+    let url = "https://u:sintetico-senha@example.invalid/?chave=sintetico-chave&sig=sintetico-sig&q=visivel";
+    let clean = "https://example.invalid/?chave=&sig=&q=visivel";
+    let doc = json!({
+        "collections": [{
+            "id": "c",
+            "name": "https://example.invalid/?token=sintetico-colecao",
+            "auth_type": "API key na URL",
+            "auth_name": "chave",
+            "requests": [
+                {"name": url, "url": url},
+                {"name": "Renovar ?token=abc", "url": ""}
+            ]
+        }],
+        "drafts": [{"collection_id": "c", "request": {"name": url, "url": url}}]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let collection = &export.document["collections"][0];
+    assert_eq!(collection["requests"][0]["name"], clean);
+    assert_eq!(export.document["drafts"][0]["request"]["name"], clean);
+    assert_eq!(collection["requests"][1]["name"], "Renovar ?token=abc");
+    assert_eq!(collection["name"], doc["collections"][0]["name"]);
+    for location in [
+        "workspace.collections[0].requests[0].name",
+        "workspace.drafts[0].request.name",
+    ] {
+        assert!(export.stripped_locations.iter().any(|l| l == location));
+    }
+}
+
+#[test]
+fn hyphenated_sensitive_variable_names_are_recognized() {
+    let doc = json!({
+        "version": 2,
+        "environments": [{
+            "id": "e",
+            "variables": {
+                "api-key": "sintetico-api",
+                "private-key": "sintetico-private",
+                "publico": "sintetico-publico"
+            }
+        }]
+    });
+
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let plan = plan_workspace_migration(&bytes, None).unwrap();
+    let ids: Vec<_> = plan.candidates.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["env:e:api-key", "env:e:private-key"]);
+
+    let export = sanitize_workspace_for_export(&doc);
+    let variables = &export.document["environments"][0]["variables"];
+    assert_eq!(variables["api-key"], "");
+    assert_eq!(variables["private-key"], "");
+    assert_eq!(variables["publico"], "sintetico-publico");
+    assert_eq!(export.stripped_count, 2);
 }

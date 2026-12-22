@@ -3,10 +3,10 @@
 
 use std::time::Duration;
 
-use gpui_kit::{component::IndexPath, prelude::*, *};
+use gpui_kit::{prelude::*, *};
 
 use crate::{
-    AUTH_TYPES, Draft, TabKey, Workbench,
+    Draft, TabKey, Workbench,
     dialog::Dialog,
     response::ResponseState,
     store::{self, Change, DraftState, Edit, NodeRef},
@@ -39,21 +39,6 @@ impl Draft {
     /// Há algo que se perderia sem salvar.
     pub fn unsaved(&self) -> bool {
         !self.removed && self.dirty && self.edited
-    }
-
-    /// Mantém no seletor a autenticação do arquivo, que o rascunho tinha trocado.
-    fn offer_auth(&mut self, kind: &'static str, window: &mut Window, cx: &mut App) {
-        if self.preserved_auth.is_some() {
-            return;
-        }
-        self.preserved_auth = Some(kind);
-        let selected = usize::from(self.auth == store::AuthChoice::Bearer);
-        let mut options = AUTH_TYPES.to_vec();
-        options.push(kind);
-        self.auth_select.update(cx, |select, cx| {
-            select.set_items(options, window, cx);
-            select.set_selected_index(Some(IndexPath::default().row(selected)), window, cx);
-        });
     }
 }
 
@@ -142,13 +127,22 @@ impl Workbench {
         {
             lost.push(id);
         }
-        if lost.is_empty() || self.close_warned {
+        // Pasta e coleção não têm rascunho.
+        let scopes: Vec<_> = (0..self.scopes.len())
+            .filter(|&id| self.scope_dirty(id, cx))
+            .collect();
+        if (lost.is_empty() && scopes.is_empty()) || self.close_warned {
             return true;
         }
         self.close_warned = true;
         let names: Vec<_> = lost
             .into_iter()
             .map(|id| format!("\"{}\"", self.drafts[id].name.read(cx).value()))
+            .chain(
+                scopes
+                    .into_iter()
+                    .map(|id| format!("\"{}\"", self.scope_name(id))),
+            )
             .collect();
         self.save_error = Some(format!(
             "Há alterações sem rascunho em {}. Salve, ou feche de novo para sair e perdê-las.",
@@ -167,9 +161,9 @@ impl Workbench {
             let mut draft = Draft::new(id, item.slot, &item.request, window, cx);
             if let Some((collection, request)) = item.slot {
                 let saved = &self.store.workspace().collections[collection].requests[request];
-                if let Some(kind) = store::preserved_auth(saved.auth_type) {
-                    draft.offer_auth(kind, window, cx);
-                }
+                let mut form = store::form_from_request(&item.request);
+                store::recall_auth(&mut form, saved);
+                draft.auth.set(&form.auth_fields(), window, cx);
             }
             draft.draft_id = item.draft_id;
             draft.request_id = item.request.id.clone();
@@ -189,25 +183,32 @@ impl Workbench {
 
     /// Fecha a aba, perguntando antes se ela tem alterações.
     pub fn request_close(&mut self, key: TabKey, window: &mut Window, cx: &mut Context<Self>) {
-        if let TabKey::Request(id) = key {
-            let editing = self.drafts[id].editing_custom_method;
-            let invalid = self.settle_custom_method(id, window, cx);
-            if invalid || self.drafts[id].unsaved() {
+        let unsaved = match key {
+            TabKey::Request(id) => {
+                let editing = self.drafts[id].editing_custom_method;
+                let invalid = self.settle_custom_method(id, window, cx);
+                let unsaved = invalid || self.drafts[id].unsaved();
                 // O campo confirmado sai da tela; cancelar a pergunta volta ao seletor.
-                if editing && !invalid {
+                if unsaved && editing && !invalid {
                     let select = self.drafts[id].method_select.clone();
                     select.update(cx, |select, cx| select.focus(window, cx));
                 }
-                self.open_dialog(
-                    Dialog::Close {
-                        draft: id,
-                        highlighted: 0,
-                    },
-                    window,
-                    cx,
-                );
-                return;
+                unsaved
             }
+            TabKey::Scope(id) => self.scope_dirty(id, cx),
+            // O ambiente continua na barra lateral com o que foi digitado.
+            TabKey::Environment(_) => false,
+        };
+        if unsaved {
+            self.open_dialog(
+                Dialog::Close {
+                    tab: key,
+                    highlighted: 0,
+                },
+                window,
+                cx,
+            );
+            return;
         }
         self.close_tab(key, cx);
     }
@@ -233,15 +234,25 @@ impl Workbench {
         self.drafts[id].editing_custom_method
     }
 
-    pub fn save_and_close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.select(id, cx);
-        if self.save_request(id, window, cx) {
-            self.close_tab(TabKey::Request(id), cx);
+    pub fn save_and_close(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab(tab, cx);
+        let saved = match tab {
+            TabKey::Request(id) => self.save_request(id, window, cx),
+            TabKey::Scope(id) => self.save_scope(id, cx),
+            TabKey::Environment(_) => false,
+        };
+        if saved {
+            self.close_tab(tab, cx);
         }
     }
 
     /// Descarta o rascunho e a edição; a aba de uma requisição salva volta ao arquivo.
-    pub fn discard_and_close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn discard_and_close(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
+        // Fechada, a aba de pasta ou coleção é recriada do arquivo na próxima abertura.
+        let TabKey::Request(id) = tab else {
+            self.close_tab(tab, cx);
+            return;
+        };
         if let Err(error) = self.store.discard_draft(&self.drafts[id].draft_id) {
             self.save_error = Some(format!("O rascunho não foi descartado. {error}"));
             cx.notify();
@@ -308,6 +319,23 @@ impl Workbench {
         }
         if let Some(moved) = &outcome.moved {
             self.tree.folder_moved(moved);
+        }
+        for id in 0..self.scopes.len() {
+            let tab = &mut self.scopes[id];
+            if tab.removed {
+                continue;
+            }
+            if let Some(moved) = &outcome.moved
+                && let NodeRef::Folder { collection, path } = &mut tab.node
+                && let Some((to_collection, to_path)) = moved.relocate(collection, path)
+            {
+                *collection = to_collection;
+                *path = to_path;
+            }
+            if self.store.node_name(&tab.node).is_none() {
+                tab.removed = true;
+                self.close_tab(TabKey::Scope(id), cx);
+            }
         }
         // Os rascunhos das abas abertas podem precisar de nova gravação.
         self.schedule_autosave(cx);

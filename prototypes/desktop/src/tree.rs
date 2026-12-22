@@ -38,6 +38,7 @@ enum Entry {
     NewRequest,
     NewFolder,
     Rename,
+    Configure,
     Duplicate,
     Up,
     Down,
@@ -53,6 +54,7 @@ impl Entry {
             Self::NewRequest => "Nova requisição",
             Self::NewFolder => "Nova pasta",
             Self::Rename => "Renomear (F2)",
+            Self::Configure => "Variáveis e autenticação",
             Self::Duplicate => "Duplicar",
             Self::Up => "Mover para cima",
             Self::Down => "Mover para baixo",
@@ -205,11 +207,11 @@ impl Workbench {
                 .collect();
         }
         match menu.node {
-            NodeRef::Collection(_) => {
-                vec![NewRequest, NewFolder, Rename, Duplicate, Up, Down, Delete]
-            }
+            NodeRef::Collection(_) => vec![
+                NewRequest, NewFolder, Configure, Rename, Duplicate, Up, Down, Delete,
+            ],
             NodeRef::Folder { .. } => vec![
-                NewRequest, NewFolder, Rename, Duplicate, Up, Down, MoveTo, Delete,
+                NewRequest, NewFolder, Configure, Rename, Duplicate, Up, Down, MoveTo, Delete,
             ],
             NodeRef::Request(_) => vec![Rename, Duplicate, Up, Down, MoveTo, Delete],
         }
@@ -263,6 +265,7 @@ impl Workbench {
                 return self.ask_name(target, "Nova pasta", window, cx);
             }
             Entry::Rename => return self.rename_node(node, window, cx),
+            Entry::Configure => return self.open_scope(node, window, cx),
             Entry::Delete => return self.delete_node(node, window, cx),
             Entry::Duplicate => Change::Duplicate(node),
             Entry::Up => Change::Shift(node, Direction::Up),

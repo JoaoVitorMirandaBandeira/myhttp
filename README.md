@@ -41,7 +41,7 @@ A janela Rust tem um pacote `.deb` para Ubuntu 24.04. Veja [como instalar, atual
 
 O [estudo de mercado](docs/pesquisa-de-mercado.md) reúne as referências de Postman, Insomnia, Bruno e OpenAPI. O [backlog](docs/backlog.md) detalha prioridades, dependências e critérios de aceite. A [arquitetura](docs/arquitetura-rust.md) descreve a migração. A [referência de desempenho](docs/desempenho.md) registra os comandos de smoke e benchmark do motor. A [especificação de design](docs/design/workspace.md) define a nova área de trabalho.
 
-### Protótipo de layout em Rust
+### Janela em Rust
 
 Para instalar o **myhttp** com ícone no menu de aplicativos do Linux, execute na raiz do repositório com Python 3 e Cargo disponíveis:
 
@@ -51,17 +51,15 @@ python3 tools/install_desktop.py
 
 O comando instala para a sua conta e pode ser repetido para atualizar o executável. Depois, procure **myhttp** no menu de aplicativos. Na janela, arraste a barra de título para mover e as bordas ou os cantos para redimensionar.
 
-Também é possível abrir o protótipo Rust pelo terminal em uma sessão gráfica Linux:
+Também é possível abrir a janela pelo terminal em uma sessão gráfica Linux:
 
 ```sh
 CARGO_TARGET_DIR=target/desktop-prototype cargo run --locked --manifest-path prototypes/desktop/Cargo.toml
 ```
 
-Abra requisições pela árvore de coleções e alterne entre elas pelas abas. Edite parâmetros e cabeçalhos diretamente na tabela ou use **Edição em lote**. Clique em **Enviar** para simular uma resposta e revisite a requisição no **Histórico**. Em uma janela larga, use **Lado a lado** no rodapé. Em janelas estreitas, os painéis ficam empilhados e o trilho abre as coleções.
+Na árvore lateral, crie coleções, pastas e requisições e use o menu de contexto para renomear, duplicar, mover, reordenar ou excluir. Abra requisições, ambientes e configurações de coleção ou pasta em abas. Edite parâmetros e cabeçalhos na tabela ou use **Edição em lote**. Em **Ambientes**, edite as variáveis de cada ambiente e escolha o ativo; em **Autorização** da requisição e em **Variáveis e autenticação** de coleções e pastas, escolha Herdar, Bearer, Basic ou API key no cabeçalho ou na URL. Clique em **Enviar** e reabra a requisição pelo **Histórico**. Em uma janela larga, use **Lado a lado** no rodapé. Em janelas estreitas, os painéis ficam empilhados e o trilho abre as seções.
 
-Em **Consultar conta**, envie com **Local** para ver um 200, com **Produção** para ver um 401 e sem ambiente para ver um erro de variável. Use **Ctrl+Enter** para enviar ou cancelar e **Ctrl+N** para criar um rascunho. O protótipo usa dados de demonstração em memória.
-
-Para testar uma requisição real, abra **Nova requisição** e alterne **Modo: simulação** para **Modo: HTTP real** na barra superior. Use o método **GET**, deixe o corpo como **Nenhum** e informe a URL do seu servidor, por exemplo `http://127.0.0.1:8080/`. Clique em **Enviar**. A janela mostra status, versão HTTP, cabeçalhos e corpo. **Cancelar** interrompe o envio, e **Salvar corpo** grava a resposta completa quando ela cabe no limite do transporte.
+Por padrão, o workspace fica em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/desktop.json`. Sem esse arquivo, a janela abre com a coleção de exemplos **Demo API** e os ambientes **Local** e **Produção**, e grava no primeiro salvamento. O modo de simulação continua disponível e vem selecionado. No modo de simulação, **Consultar conta** retorna 200 com **Local**; **Produção** não define `token` e mostra erro de variável, como acontece sem ambiente. Alterne para **Modo: HTTP real** na barra superior para enviar a uma URL de verdade, como `http://127.0.0.1:8080/`, com o método e os campos que precisar. A janela mostra status, versão HTTP, cabeçalhos e corpo. Use **Ctrl+Enter** para enviar ou cancelar e **Ctrl+N** para criar um rascunho. **Cancelar** interrompe o envio, e **Salvar corpo** grava a resposta completa quando ela cabe no limite do transporte.
 
 ### Núcleo e ferramentas Rust
 
@@ -96,6 +94,10 @@ O comando grava o backup `copia.json.v1.bak` com os bytes originais e substitui 
 
 O protótipo aberto por `./run` exige um arquivo v1. O workspace e seus backups podem conter credenciais e ficam com permissão `0600` quando gravados pelo migrador.
 
+### Referências ao cofre em arquivos importados
+
+Os importadores de Postman, Insomnia, OpenAPI e cURL do motor em Rust removem as referências `myhttp-secret://` que vierem no arquivo, porque o envio mandaria o valor local ao endereço definido por quem o escreveu. O relatório diz onde estavam, sem repetir o nome. Só a referência sai do texto; uma linha de cabeçalho, parâmetro ou formulário que fique sem nome é removida. Isso vale também ao reimportar um arquivo exportado por você: refaça as referências depois. Nomes de requisições, pastas, coleções e ambientes não são alterados, pois não são resolvidos no envio. Abrir um workspace existente não muda nada. O **Importar Postman** do protótipo em Python não faz essa limpeza: revise o arquivo antes de importar por ele.
+
 ### Importar um arquivo do Postman
 
 A opção `import-postman` cria um workspace v2 novo a partir de uma coleção Postman v2.1 ou de um ambiente exportado. Indique um caminho de destino que ainda não exista.
@@ -106,7 +108,7 @@ cargo run --locked -p myhttp-engine -- --workspace /caminho/workspace-novo.json 
 
 Coleções mantêm a hierarquia de pastas, variáveis, cabeçalhos e os modos de autenticação (Bearer, Basic e API key) e de corpo (JSON, texto e urlencoded) suportados pelo núcleo. Corpos XML, HTML e JavaScript ganham o `Content-Type` correspondente quando a requisição não define um. A autenticação e as variáveis da coleção e das pastas continuam nelas: requisições sem `auth` herdam e `noauth` fica como Nenhuma. Ao importar um ambiente em um workspace novo, ele se torna o ambiente ativo.
 
-O comando lista, por item, o que não foi importado ou foi ajustado: scripts (nunca executados), autenticações sem suporte (definidas como Nenhuma), corpos form-data, binários e GraphQL, exemplos de resposta, itens desativados e pastas renomeadas. O relatório não mostra valores de campos. Os valores importados ficam no arquivo com permissão `0600`.
+O comando lista, por item, o que não foi importado ou foi ajustado: scripts (nunca executados), autenticações sem suporte (definidas como Nenhuma), corpos form-data, binários e GraphQL, exemplos de resposta, variáveis e corpos desativados e pastas renomeadas. Cabeçalhos, parâmetros e campos de formulário desativados são mantidos como linhas começadas por `# `, que não são enviadas. O relatório não mostra valores de campos. Os valores importados ficam no arquivo com permissão `0600`.
 
 ### Importar e exportar no Insomnia
 
@@ -119,7 +121,7 @@ cargo run --locked -p myhttp-engine -- --workspace /caminho/workspace.json expor
 
 Cada workspace vira uma coleção, com pastas, variáveis e autenticação Bearer, Basic e API key. O ambiente base vira as variáveis da coleção, e cada subambiente vira um ambiente; ele só fica ativo se for o único. `{{ _.nome }}` vira `{{nome}}`. Tags `{% %}` ficam como texto e nunca são executadas. O relatório lista o que foi ignorado ou ajustado. No myhttp o ambiente vence a pasta; nomes definidos nos dois são informados, e vale conferir o valor usado em cada ferramenta.
 
-A exportação escreve o JSON no stdout e as perdas no stderr. Credenciais de autenticação e variáveis, cabeçalhos e parâmetros reconhecidos como sensíveis são sempre removidos. Em autenticação e em variáveis de nome sensível, referências como `{{senha}}` também saem vazias. O corpo das requisições, o caminho das URLs e variáveis com outros nomes **não** são verificados: revise o arquivo antes de compartilhar.
+A exportação escreve o JSON no stdout e as perdas no stderr. Credenciais de autenticação e variáveis, cabeçalhos e parâmetros reconhecidos como sensíveis são sempre removidos. Em autenticação, um `auth_value` formado só por `{{variáveis}}`, com ou sem `Bearer`/`Basic`, é preservado; valores literais ou mistos saem vazios e a variável citada continua sujeita às regras de limpeza. Em variáveis de nome sensível, referências como `{{senha}}` também saem vazias. O corpo JSON e o de texto, o caminho das URLs e variáveis com outros nomes **não** são verificados: revise o arquivo antes de compartilhar. `export-insomnia` e `secrets sanitize-export` repetem esse aviso no stderr.
 
 ### Referência do protótipo
 

@@ -3,7 +3,7 @@
 
 use myhttp_core::{Draft, OrganizeError, Request, Workspace};
 
-use super::{Active, AuthChoice, Form, Store, apply_form, fresh_id, new_request, preserved_auth};
+use super::{Active, Form, Store, apply_form, fresh_id, new_request};
 
 /// O que uma aba de requisição tem na tela.
 #[derive(Clone, Debug)]
@@ -57,25 +57,16 @@ fn id_count(workspace: &Workspace, id: &str) -> usize {
 }
 
 /// A requisição que a aba gravaria.
-fn edited(workspace: &Workspace, edit: &Edit) -> Result<Request, String> {
+pub(super) fn edited(workspace: &Workspace, edit: &Edit) -> Result<Request, String> {
     let saved = edit
         .slot
         .map(|slot| saved_request(workspace, slot))
         .transpose()?;
-    let mut base = edit
+    let base = edit
         .base
         .clone()
         .or_else(|| saved.cloned())
         .unwrap_or_else(new_request);
-    // O rascunho trocou a autenticação e a janela voltou para a do arquivo.
-    if let Some(saved) = saved
-        && edit.form.auth == AuthChoice::Keep
-        && preserved_auth(base.auth_type).is_none()
-    {
-        base.auth_type = saved.auth_type;
-        base.auth_name = saved.auth_name.clone();
-        base.auth_value = saved.auth_value.clone();
-    }
     let mut request = apply_form(&base, &edit.form)?;
     match saved {
         Some(saved) => {
