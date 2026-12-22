@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::{HttpMethod, body::BodyKind, demo::EXAMPLES};
 
+mod curl;
 mod drafts;
 mod history;
 mod import;
