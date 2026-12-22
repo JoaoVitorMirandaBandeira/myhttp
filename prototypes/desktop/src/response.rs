@@ -1,20 +1,22 @@
 use std::{
-    sync::LazyLock,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use gpui_kit::component::Sizable;
-use gpui_kit::{base::ToggleGroup, component::spinner::Spinner, prelude::*, *};
+use gpui_kit::{component::spinner::Spinner, prelude::*, *};
 use myhttp_transport::CancelHandle;
-use regex::Regex;
 
 use crate::{
-    Icon, IconName, RequestTab, TabKey, Workbench, action,
+    RequestTab, TabKey, Workbench, action,
     auth_response::{AuthContext, contextualize, describe_auth},
     body::size_label,
     demo::{Exchange, SendError, simulate_prepared},
     environments::EnvironmentPopup,
     live_http,
+    redaction::{Redactor, SentRequest},
+    response_model,
+    response_view::Inspection,
     store::{Dispatch, Prepared, simulated_vault, system_vault},
     tab_button,
     theme::*,
@@ -24,19 +26,25 @@ use crate::{
 pub enum ResponseTab {
     Body,
     Headers,
+    Details,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ResponseView {
     Pretty,
     Original,
+    Tree,
 }
 
 pub enum ResponseState {
     Idle,
     Sending(PendingSend),
     /// Em 401 e 403, o contexto e o ambiente usado no envio.
-    Complete(Exchange, Option<(Box<AuthContext>, Option<usize>)>),
+    Complete(
+        Arc<Exchange>,
+        Option<(Box<AuthContext>, Option<usize>)>,
+        Box<Inspection>,
+    ),
     Error(SendError),
     Cancelled,
 }
@@ -98,6 +106,7 @@ impl Workbench {
                     upload,
                     auth,
                     credentials,
+                    secrets,
                     redactor,
                 } = cx
                     .background_executor()
@@ -117,6 +126,19 @@ impl Workbench {
                         error
                     })?;
                 let authorization = describe_auth(&request, &auth, &redactor);
+                // O retrato mascarado sai antes de a requisição ser movida para o envio.
+                let with_upload = upload.is_some();
+                let (request, sent, masker, credentials) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let masker = Redactor::new(&secrets, &credentials);
+                        let mut sent = SentRequest::new(&request, &masker);
+                        if with_upload {
+                            sent.body = Some("Arquivo ou multipart: veja a aba Prévia.".to_owned());
+                        }
+                        (request, sent, masker, credentials)
+                    })
+                    .await;
                 let exchange = if live_http {
                     let recording = snapshot.map(|snapshot| {
                         let dispatch = Dispatch {
@@ -157,7 +179,8 @@ impl Workbench {
                     .spawn(async move {
                         let context =
                             contextualize(&exchange, &authorization, &environment, &credentials);
-                        (exchange, context.map(Box::new))
+                        let prepared = response_model::Prepared::new(&exchange, sent, &masker);
+                        (Arc::new(exchange), context.map(Box::new), prepared)
                     })
                     .await;
                 Ok::<_, SendError>(response)
@@ -168,9 +191,10 @@ impl Workbench {
                 draft.response_tab = ResponseTab::Body;
                 draft.response_view = ResponseView::Pretty;
                 draft.response = match outcome {
-                    Ok((exchange, context)) => ResponseState::Complete(
+                    Ok((exchange, context, prepared)) => ResponseState::Complete(
                         exchange,
                         context.map(|context| (context, environment_id)),
+                        Box::new(Inspection::new(prepared)),
                     ),
                     Err(error) => ResponseState::Error(error),
                 };
@@ -219,7 +243,7 @@ impl Workbench {
                     .child("Resposta"),
             );
         let mut panel = div().size_full().min_h_0().min_w_0().flex().flex_col();
-        if let ResponseState::Complete(exchange, auth) = &draft.response {
+        if let ResponseState::Complete(exchange, auth, inspection) = &draft.response {
             heading = heading
                 .child(
                     tab_button(
@@ -249,12 +273,26 @@ impl Workbench {
                         cx.notify();
                     })),
                 )
+                .child(
+                    tab_button(
+                        "response-details-tab",
+                        "Detalhes",
+                        draft.response_tab == ResponseTab::Details,
+                    )
+                    .accessibility_label("Detalhes da troca")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.draft_mut().response_tab = ResponseTab::Details;
+                        cx.notify();
+                    })),
+                )
                 .child(div().flex_1())
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .flex_none()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .gap(px(14.))
                         .text_size(px(12.))
                         .text_color(rgb(TEXT_MUTED))
@@ -289,7 +327,10 @@ impl Workbench {
             }
             return panel.child(match draft.response_tab {
                 ResponseTab::Body => self
-                    .response_body(exchange, draft.response_view, cx)
+                    .response_body(exchange, inspection, cx)
+                    .into_any_element(),
+                ResponseTab::Details => self
+                    .response_details(exchange, inspection)
                     .into_any_element(),
                 ResponseTab::Headers => {
                     div()
@@ -358,186 +399,6 @@ impl Workbench {
             }
             ResponseState::Complete(..) => unreachable!(),
         })
-    }
-
-    fn response_body(&self, exchange: &Exchange, view: ResponseView, cx: &Context<Self>) -> Div {
-        let text = if view == ResponseView::Pretty {
-            &exchange.formatted
-        } else {
-            &exchange.original
-        };
-        let body_empty = exchange.body_len() == 0;
-        let modes = [
-            (ResponseView::Pretty, "Formatado"),
-            (ResponseView::Original, "Original"),
-        ];
-        let controls = div()
-            .flex()
-            .items_center()
-            .flex_none()
-            .gap_2()
-            .py_2()
-            .px_5()
-            .child(
-                ToggleGroup::new("body-view")
-                    .flex()
-                    .bg(rgb(BG_INPUT))
-                    .rounded(px(6.))
-                    .p(px(2.))
-                    .children(modes.into_iter().enumerate().map(|(i, (mode, label))| {
-                        action(("body-view-mode", i))
-                            .rounded(px(4.))
-                            .px(px(10.))
-                            .py_1()
-                            .text_size(px(12.))
-                            .when(view == mode, |btn| {
-                                btn.bg(rgb(BG_SEGMENT_ON)).text_color(rgb(TEXT))
-                            })
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.draft_mut().response_view = mode;
-                                cx.notify();
-                            }))
-                    })),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .text_size(px(11.))
-                    .font_family(MONO)
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(if body_empty {
-                        "—"
-                    } else if exchange.is_binary {
-                        "Binário"
-                    } else if exchange.is_json {
-                        "JSON"
-                    } else {
-                        "Texto"
-                    }),
-            )
-            .when(exchange.clipped, |controls| {
-                controls.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("Prévia parcial. Salve o corpo para ver todos os bytes."),
-                )
-            })
-            .child(div().flex_1())
-            .child(
-                icon_button("copy-body", "Copiar corpo", IconName::Copy)
-                    .disabled(exchange.is_binary)
-                    .on_click({
-                        let text = text.clone();
-                        move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-                        }
-                    }),
-            )
-            .child(
-                icon_button("save-body", "Salvar corpo", IconName::Download)
-                    .on_click(cx.listener(|this, _, _, cx| this.save_response(cx))),
-            );
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(controls)
-            .child(
-                div()
-                    .id("received-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_5()
-                    .pb_4()
-                    .font_family(MONO)
-                    .text_size(px(CODE_SIZE))
-                    .line_height(px(CODE_LINE))
-                    .when(body_empty, |scroller| {
-                        scroller.child(
-                            div()
-                                .mt_2()
-                                .font_family("sans-serif")
-                                .text_color(rgb(TEXT_MUTED))
-                                .child("Resposta sem corpo."),
-                        )
-                    })
-                    .when(exchange.is_binary, |scroller| {
-                        scroller.child(
-                            div()
-                                .mt_2()
-                                .text_color(rgb(TEXT_MUTED))
-                                .child("Corpo binário. Use Salvar corpo para exportar o arquivo."),
-                        )
-                    })
-                    .when(
-                        !body_empty
-                            && !exchange.is_binary
-                            && (view == ResponseView::Original || !exchange.is_json),
-                        |scroller| {
-                            scroller
-                                .whitespace_normal()
-                                .text_color(rgb(TEXT_SECONDARY))
-                                .child(text.clone())
-                        },
-                    )
-                    .when(
-                        !body_empty && exchange.is_json && view == ResponseView::Pretty,
-                        |scroller| {
-                            scroller.children(text.lines().enumerate().map(|(i, line)| {
-                                div()
-                                    .flex()
-                                    .child(
-                                        div()
-                                            .w(px(32.))
-                                            .flex_none()
-                                            .text_color(rgb(TEXT_SUBTLE))
-                                            .child((i + 1).to_string()),
-                                    )
-                                    .child(div().flex_1().min_w_0().child(json_line(line)))
-                            }))
-                        },
-                    ),
-            )
-    }
-
-    fn save_response(&mut self, cx: &mut Context<Self>) {
-        let draft = self.draft();
-        let ResponseState::Complete(exchange, _) = &draft.response else {
-            return;
-        };
-        let body = exchange.bytes.clone().unwrap_or_else(|| {
-            if draft.response_view == ResponseView::Pretty {
-                exchange.formatted.as_bytes().to_vec()
-            } else {
-                exchange.original.as_bytes().to_vec()
-            }
-        });
-        let name = if exchange.is_json {
-            "resposta.json"
-        } else if exchange.is_binary {
-            "resposta.bin"
-        } else {
-            "resposta.txt"
-        };
-        let directory = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let receiver = cx.prompt_for_new_path(&directory, Some(name));
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |_, _| {
-            if let Ok(Ok(Some(path))) = receiver.await {
-                executor
-                    .spawn(async move {
-                        if let Err(error) = std::fs::write(path, body) {
-                            eprintln!("Não foi possível salvar o corpo: {error}");
-                        }
-                    })
-                    .await;
-            }
-        })
-        .detach();
     }
 }
 
@@ -615,13 +476,6 @@ fn auth_banner(
         )
 }
 
-fn icon_button(id: &'static str, label: &'static str, icon: IconName) -> gpui_kit::base::Button {
-    action(id)
-        .size(px(28.))
-        .accessibility_label(label)
-        .child(Icon::new(icon).size(px(14.)))
-}
-
 fn response_message(
     title: Option<(&'static str, u32)>,
     detail: impl Into<SharedString>,
@@ -652,34 +506,4 @@ fn response_message(
             )
         })
         .child(div().text_color(rgb(TEXT_MUTED)).child(detail))
-}
-
-fn json_line(line: &str) -> StyledText {
-    static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"("(?:[^"\\]|\\.)*")(\s*:)?|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|\b(true|false|null)\b"#).unwrap()
-    });
-    let highlights = TOKENS.captures_iter(line).map(|capture| {
-        let (range, color) = if let Some(string) = capture.get(1) {
-            (
-                string.range(),
-                if capture.get(2).is_some() {
-                    ACCENT_TEXT
-                } else {
-                    SUCCESS
-                },
-            )
-        } else if let Some(number) = capture.get(3) {
-            (number.range(), WARNING)
-        } else {
-            (capture.get(4).unwrap().range(), DANGER)
-        };
-        (
-            range,
-            HighlightStyle {
-                color: Some(rgb(color).into()),
-                ..Default::default()
-            },
-        )
-    });
-    StyledText::new(line.to_owned()).with_highlights(highlights)
 }

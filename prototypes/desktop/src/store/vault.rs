@@ -57,6 +57,8 @@ pub struct Outgoing {
     pub(super) auth_value: String,
     /// Linhas do multipart na tela, para o erro citar a linha certa.
     pub(super) rows: Vec<MultipartRow>,
+    /// Valor das variáveis sensíveis, sem os do cofre. Só para mascarar o que se mostra.
+    pub(super) secrets: Vec<String>,
 }
 
 pub struct Prepared {
@@ -65,6 +67,8 @@ pub struct Prepared {
     pub auth: EffectiveAuth,
     /// O que o painel de 401 e 403 mascara, inclusive tudo o que veio do cofre.
     pub credentials: Vec<String>,
+    /// Valor das variáveis sensíveis, onde quer que apareçam. Só para mascarar o que se mostra.
+    pub secrets: Vec<String>,
     /// Apaga de um texto os valores lidos do cofre.
     pub redactor: Redactor,
 }
@@ -147,6 +151,7 @@ impl Outgoing {
             upload,
             auth: self.auth.clone(),
             credentials,
+            secrets: self.secrets.clone(),
             redactor,
         })
     }

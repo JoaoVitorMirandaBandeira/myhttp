@@ -113,6 +113,26 @@ fn sending_uses_the_precedence_and_authentication_of_the_core() {
 }
 
 #[test]
+fn sensitive_variables_are_listed_wherever_they_are_sent() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    // Marcada como secreta, com nome comum e usada num corpo.
+    let variables = &mut screen.environment.as_mut().unwrap().variables;
+    let host = variables
+        .iter_mut()
+        .find(|variable| variable.name == "host");
+    host.unwrap().secret = true;
+    let mut post = tab(&store, 0);
+    post.form.method = "POST".into();
+    post.form.body_kind = BodyKind::Raw;
+    post.form.raw = "{\"nota\": \"{{host}}\"}".into();
+    let prepared = store.prepare(&post, &screen).ok().unwrap();
+    assert!(prepared.secrets.contains(&"ambiente.test".to_owned()));
+    // `cracha` vem da autenticação herdada da coleção.
+    assert!(prepared.secrets.contains(&"abc".to_owned()));
+}
+
+#[test]
 fn variables_of_the_request_win_over_the_environment() {
     let (_dir, mut store) = scoped();
     let mut next = store.workspace().clone();
