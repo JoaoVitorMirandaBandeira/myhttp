@@ -53,8 +53,10 @@ KEYBOARD_NEW_QUERY = "atalho=sknw"
 KEYBOARD_NEW_PATH_QUERY = f"{KEYBOARD_NEW_PATH}?{KEYBOARD_NEW_QUERY}"
 KEYBOARD_NEW_URL = "http://127.0.0.1:9/usuarios?atalho=sknw"
 KEYBOARD_SHORTCUT_LETTERS = "sknw"
-KEYBOARD_URL_TABS = 17
+KEYBOARD_URL_TABS = 19
 KEYBOARD_HTTP_TOGGLE_TABS = 2
+# Fundo do selo de sucesso com o status 200 (SUCCESS_BG em theme.rs).
+KEYBOARD_SUCCESS_BG = 0x163A33
 KEYBOARD_TYPE_DELAY_MS = 20
 KEYBOARD_RESPONSE_TIMEOUT_S = 15.0
 KEYBOARD_RESPONSE_MIN_S = 0.9
@@ -282,6 +284,57 @@ def xwd_has_visible_content(xwd_bytes):
         if len(distinct) >= 2:
             return True
     return False
+
+
+def _xwd_component(value, mask):
+    if not mask:
+        return 0
+    shift = (mask & -mask).bit_length() - 1
+    maximum = mask >> shift
+    return ((value * maximum + 127) // 255) << shift
+
+
+def xwd_color_count(xwd_bytes, rgb):
+    """Conta pixels de uma cor RGB (0xRRGGBB) em um quadro XWD TrueColor."""
+    if len(xwd_bytes) < 100:
+        raise RuntimeError("Quadro XWD truncado: não foi possível ler as cores.")
+    fields = struct.unpack(">25I", xwd_bytes[:100])
+    header_size, version, pixmap_format, _depth, width, height = fields[:6]
+    byte_order, bpp, stride = fields[7], fields[11], fields[12]
+    visual_class, red_mask, green_mask, blue_mask = fields[13:17]
+    ncolors = fields[19]
+    if version != 7 or header_size < 100:
+        raise RuntimeError("Cabeçalho XWD inválido ao procurar o selo de sucesso.")
+    if pixmap_format != 2 or visual_class not in (4, 5) or bpp not in (24, 32):
+        raise RuntimeError(
+            "Formato XWD sem suporte para conferir a cor do selo de sucesso "
+            f"(formato {pixmap_format}, classe {visual_class}, {bpp} bits)."
+        )
+    bytes_per_pixel = bpp // 8
+    if stride == 0:
+        stride = width * bytes_per_pixel
+    if width == 0 or height == 0 or stride < width * bytes_per_pixel:
+        raise RuntimeError("Quadro XWD sem dimensões válidas para conferir o selo de sucesso.")
+    data_offset = header_size + ncolors * 12
+    if data_offset >= len(xwd_bytes):
+        raise RuntimeError("Quadro XWD sem pixels para conferir o selo de sucesso.")
+    target = (
+        _xwd_component((rgb >> 16) & 0xFF, red_mask)
+        | _xwd_component((rgb >> 8) & 0xFF, green_mask)
+        | _xwd_component(rgb & 0xFF, blue_mask)
+    )
+    combined_mask = red_mask | green_mask | blue_mask
+    endian = "little" if byte_order == 0 else "big"
+    pixels = memoryview(xwd_bytes)[data_offset:]
+    row_bytes = width * bytes_per_pixel
+    count = 0
+    for y in range(height):
+        row = pixels[y * stride : y * stride + row_bytes]
+        for offset in range(0, row_bytes, bytes_per_pixel):
+            value = int.from_bytes(row[offset : offset + bytes_per_pixel], endian)
+            if value & combined_mask == target:
+                count += 1
+    return count
 
 
 def terminate_process(process, label="processo", timeout_s=5.0):
@@ -860,7 +913,15 @@ def run_keyboard(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
                             url_before, _ = wait_for_screen_stable(session)
                             session.press("ctrl+a")
                             session.type_text(new_url)
-                            _, url_diff = wait_for_screen_change(session, url_before, label="URL digitada")
+                            try:
+                                _, url_diff = wait_for_screen_change(
+                                    session, url_before, label="URL digitada"
+                                )
+                            except RuntimeError as error:
+                                raise RuntimeError(
+                                    f"{error} Causa provável: a contagem de {KEYBOARD_URL_TABS} "
+                                    "Tabs deixou o foco fora da URL."
+                                ) from error
                             # No layout estreito de 200%, o Tab passa pela busca e abre a barra
                             # lateral; Esc a fecha para a captura mostrar o texto digitado na URL.
                             session.press("Escape")
@@ -936,8 +997,29 @@ def run_keyboard(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
                         stage("enviando", send_stage)
 
                         def response_stage():
-                            _, diff = wait_for_response(session, response_baseline, KEYBOARD_RESPONSE_TIMEOUT_S)
-                            return {"response_observed": True, "response_frame_diff_bytes": diff}
+                            frame, diff = wait_for_response(
+                                session, response_baseline, KEYBOARD_RESPONSE_TIMEOUT_S
+                            )
+                            before = xwd_color_count(response_baseline, KEYBOARD_SUCCESS_BG)
+                            if before != 0:
+                                raise RuntimeError(
+                                    "O sinal de sucesso no fundo do selo 200 "
+                                    f"(0x{KEYBOARD_SUCCESS_BG:06x}) já estava presente antes do envio "
+                                    f"({before} pixels); ele precisa faltar no quadro anterior."
+                                )
+                            after = xwd_color_count(frame, KEYBOARD_SUCCESS_BG)
+                            if after == 0:
+                                raise RuntimeError(
+                                    "A tela mudou, mas a resposta final não exibe o fundo de sucesso "
+                                    f"do selo 200 (0x{KEYBOARD_SUCCESS_BG:06x}); um painel de erro "
+                                    "também muda a tela e não é aceito."
+                                )
+                            return {
+                                "response_observed": True,
+                                "response_frame_diff_bytes": diff,
+                                "success_bg_pixels": after,
+                                "success_bg_absent_before_send": True,
+                            }
 
                         stage("resposta", response_stage)
                     entry["result"] = "passed"

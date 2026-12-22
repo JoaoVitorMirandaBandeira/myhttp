@@ -44,16 +44,24 @@ class FakeDriver:
         return sd.WindowMeasurement("0x200003", sd.EXPECTED_TITLE, 1200.0 + idx * 25.0, 230_000, 235_000, shot_bytes)
 
 
-def _fake_xwd(byte):
+def _fake_xwd(byte, signal_rgb=None):
     fields = [0] * 25
-    fields[0], fields[1], fields[11] = 100, 7, 32
-    return struct.pack(">25I", *fields) + bytes([byte]) * (2048 * 4)
+    fields[0], fields[1], fields[2], fields[3], fields[4], fields[5] = 100, 7, 2, 32, 2048, 1
+    fields[11], fields[12] = 32, 2048 * 4
+    fields[13], fields[14], fields[15], fields[16] = 4, 0xFF0000, 0xFF00, 0xFF
+    pixels = bytearray([byte]) * (2048 * 4)
+    if signal_rgb is not None:
+        red, green, blue = (signal_rgb >> 16) & 0xFF, (signal_rgb >> 8) & 0xFF, signal_rgb & 0xFF
+        raw = bytes([blue, green, red, 0xFF])
+        for offset in range(0, 64 * 4, 4):
+            pixels[offset : offset + 4] = raw
+    return struct.pack(">25I", *fields) + bytes(pixels)
 
 
 class FakeKeyboardSession:
     def __init__(
         self, workspace_path, scale, events, mutate_on_type=False, save_workspace=True,
-        mutate_first_on_save=False, send_http=True,
+        mutate_first_on_save=False, send_http=True, response_error=False,
     ):
         self.workspace_path = workspace_path
         self.scale = scale
@@ -62,6 +70,7 @@ class FakeKeyboardSession:
         self.save_workspace = save_workspace
         self.mutate_first_on_save = mutate_first_on_save
         self.send_http = send_http
+        self.response_error = response_error
         self.typed_url = None
         self.frame_byte = 0x11
         self.window_id = "0x300001"
@@ -115,7 +124,10 @@ class FakeKeyboardSession:
         pass
 
     def capture_xwd(self):
-        return _fake_xwd(self.frame_byte), ""
+        signal_rgb = None
+        if self.sent:
+            signal_rgb = 0x3D1D26 if self.response_error else sd.KEYBOARD_SUCCESS_BG
+        return _fake_xwd(self.frame_byte, signal_rgb), ""
 
     def screenshot(self, destination):
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -127,7 +139,7 @@ class FakeKeyboardSession:
 class FakeKeyboardDriver(FakeDriver):
     def __init__(
         self, mutate_on_type=False, save_workspace=True, missing_xdotool=False,
-        mutate_first_on_save=False, send_http=True,
+        mutate_first_on_save=False, send_http=True, response_error=False,
     ):
         super().__init__()
         self.events = []
@@ -138,6 +150,7 @@ class FakeKeyboardDriver(FakeDriver):
         self.missing_xdotool = missing_xdotool
         self.mutate_first_on_save = mutate_first_on_save
         self.send_http = send_http
+        self.response_error = response_error
 
     def require_keyboard(self):
         self.required += 1
@@ -149,6 +162,7 @@ class FakeKeyboardDriver(FakeDriver):
             Path(workspace_path), scale, self.events,
             mutate_on_type=self.mutate_on_type, save_workspace=self.save_workspace,
             mutate_first_on_save=self.mutate_first_on_save, send_http=self.send_http,
+            response_error=self.response_error,
         )
         self.sessions.append(session)
         return session
@@ -290,6 +304,28 @@ class SuiteTests(unittest.TestCase):
                 self.assertEqual(stages["enviando"]["details"]["server_received_path"], sd.KEYBOARD_NEW_PATH_QUERY)
                 self.assertEqual(stages["enviando"]["details"]["server_method"], "GET")
                 self.assertTrue(stages["resposta"]["details"]["response_observed"])
+                self.assertTrue(stages["resposta"]["details"]["success_bg_absent_before_send"])
+                self.assertGreater(stages["resposta"]["details"]["success_bg_pixels"], 0)
+
+    def test_keyboard_fails_when_response_screen_changes_to_error_instead_of_success(self):
+        original_min = sd.KEYBOARD_RESPONSE_MIN_S
+        sd.KEYBOARD_RESPONSE_MIN_S = 0.0
+        self.addCleanup(setattr, sd, "KEYBOARD_RESPONSE_MIN_S", original_min)
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(
+                    ["keyboard", str(self._dummy_binary(root)), str(evidence)],
+                    lambda: FakeKeyboardDriver(response_error=True),
+                )
+            self.assertEqual(code, 1)
+            report = json.loads((evidence / "teclado-desktop.json").read_text(encoding="utf-8"))
+            self.assertFalse(report["success"])
+            self.assertEqual([s["result"] for s in report["scales"]], ["failed", "skipped"])
+            stages = {s["stage"]: s for s in report["scales"][0]["stages"]}
+            self.assertEqual(stages["enviando"]["result"], "passed")
+            self.assertIn("selo 200", stages["resposta"]["details"]["error"])
+            self.assertIn("painel de erro", stages["resposta"]["details"]["error"])
 
     def test_keyboard_fails_if_typing_shortcut_letters_changes_workspace_before_save(self):
         with tempfile.TemporaryDirectory() as directory:
