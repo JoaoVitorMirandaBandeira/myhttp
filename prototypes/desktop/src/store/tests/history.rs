@@ -204,7 +204,7 @@ fn reopening_builds_another_request_and_keeps_the_original() {
     tab.base = Some(reopened.request);
     let slot = store.save_edit(&tab, Active::Keep).unwrap();
     let requests = &store.workspace().collections[0].requests;
-    assert_eq!(slot, (0, original.len()));
+    assert_eq!(slot.slot, (0, original.len()));
     assert_eq!(requests[..original.len()], original[..]);
     assert_ne!(requests[original.len()].id, original[0].id);
     assert_eq!(requests[original.len()].folder, "Contas");

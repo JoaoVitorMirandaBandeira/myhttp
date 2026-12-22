@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, ffi::OsString, io, path::PathBuf};
 
 use myhttp_core::{
     AuthType, BodyType, Collection, Environment, Request, Workspace, WorkspaceError,
-    read_pair_lines, write_pair_line,
+    is_variable_name, read_pair_lines, write_pair_line,
 };
 use serde_json::{Value, json};
 
@@ -683,17 +683,17 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
     Ok(request)
 }
 
-/// A mesma regra dos nomes que `{{nome}}` reconhece: não pode ficar vazio, ter espaço nas
-/// pontas nem conter aspas duplas, chaves ou quebra de linha.
+/// A regra é a do núcleo, que também recusa espaço nas pontas; aqui só se escolhe o motivo.
 pub fn variable_name_error(name: &str) -> Option<String> {
+    if is_variable_name(name) {
+        return None;
+    }
     let reason = if name.trim().is_empty() {
         "não pode ficar vazio"
-    } else if name.contains(['{', '}', '"', '\n', '\r']) {
-        "não pode conter aspas duplas, chaves nem quebra de linha"
     } else if name.trim() != name {
         "não pode começar nem terminar com espaço"
     } else {
-        return None;
+        "não pode conter aspas duplas, chaves nem quebra de linha"
     };
     Some(format!(
         "Nome de variável inválido em \"{name}\": {reason}."
