@@ -456,6 +456,90 @@ fn symbolic_links_are_never_followed() {
 }
 
 #[test]
+fn a_file_list_mismatch_stops_reexport_without_touching_any_file() {
+    // Arquivo do usuário adicionado a `files` sem ser citado por nenhuma coleção não é apagado.
+    let mut document = sample();
+    let (_temporary, target) = exported(&load(&document));
+    let notes = "colecoes/notas.json";
+    fs::write(target.join(notes), "do usuário").unwrap();
+    edit_json(&target.join("myhttp.json"), |value| {
+        value["files"].as_array_mut().unwrap().push(json!(notes));
+    });
+    let before = files(&target);
+
+    document["collections"][0]["requests"][0]["url"] = json!("{{base}}/mudou");
+    let error = load(&document)
+        .export_files(&target)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(notes), "{error}");
+    assert_eq!(files(&target), before);
+
+    // O mesmo vale quando a nova exportação tentaria substituir o arquivo não citado.
+    let mut document = sample();
+    let (_temporary, target) = exported(&load(&document));
+    let user_file = "colecoes/API-de-Pedidos/Nova.json";
+    fs::write(target.join(user_file), "do usuário").unwrap();
+    edit_json(&target.join("myhttp.json"), |value| {
+        value["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(user_file));
+    });
+    let before = files(&target);
+
+    document["collections"][0]["requests"]
+        .as_array_mut()
+        .unwrap()
+        .push(request("r-9", "Nova", ""));
+    let error = load(&document)
+        .export_files(&target)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(user_file), "{error}");
+    assert_eq!(files(&target), before);
+
+    // Arquivo citado por uma coleção mas ausente de `files` também interrompe a reexportação.
+    let mut document = sample();
+    let (_temporary, target) = exported(&load(&document));
+    edit_json(&target.join("myhttp.json"), |value| {
+        value["files"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|path| path != LIST);
+    });
+    let before = files(&target);
+
+    document["collections"][0]["requests"][0]["url"] = json!("{{base}}/mudou");
+    let error = load(&document)
+        .export_files(&target)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(LIST), "{error}");
+    assert_eq!(files(&target), before);
+}
+
+#[test]
+fn nonexistent_active_environment_is_refused_on_import() {
+    let workspace = load(&sample());
+    let (_temporary, target) = exported(&workspace);
+    edit_json(&target.join("myhttp.json"), |value| {
+        value["active_environment"] = json!("amb-inexistente");
+    });
+
+    let error = import_error(&target);
+    assert!(error.contains("myhttp.json"), "{error}");
+    assert!(error.contains("amb-inexistente"), "{error}");
+
+    // Ambiente ativo vazio continua válido.
+    edit_json(&target.join("myhttp.json"), |value| {
+        value["active_environment"] = json!("");
+    });
+    let imported = Workspace::import_files(&target).unwrap();
+    assert!(imported.active_environment.is_empty());
+}
+
+#[test]
 fn repeated_ids_are_refused_before_writing() {
     let mut document = sample();
     document["collections"][0]["requests"][1]["id"] = json!("r-1");

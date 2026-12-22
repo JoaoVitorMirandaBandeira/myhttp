@@ -743,6 +743,10 @@ fn update(export: Export, directory: &Path, rename: &mut Rename<'_>) -> Result<(
             format!("a lista de arquivos tem um caminho inválido: {path}"),
         ));
     }
+    if !previous.incomplete {
+        let cited = cited_files(&target, &previous)?;
+        check_file_list(&previous.files, &cited)?;
+    }
 
     // Todas as verificações vêm antes da primeira alteração.
     let mut written = Vec::new();
@@ -830,15 +834,63 @@ struct Reader<'a> {
     ids: HashMap<(&'static str, String), String>,
 }
 
-impl Reader<'_> {
-    fn read<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, FilesError> {
-        if !self.seen.insert(path.to_owned()) {
+fn read_listed<T: DeserializeOwned>(
+    root: &Path,
+    path: &str,
+    seen: &mut HashSet<String>,
+) -> Result<T, FilesError> {
+    if !seen.insert(path.to_owned()) {
+        return Err(invalid(path, "arquivo listado mais de uma vez"));
+    }
+    let bytes =
+        read_existing(root, path)?.ok_or_else(|| invalid(path, "arquivo listado e ausente"))?;
+    let value: Value = parse_json(&bytes, path)?;
+    from_value(value, path)
+}
+
+/// Arquivos citados pelas coleções e ambientes do manifesto.
+fn cited_files(root: &Path, manifest: &Manifest) -> Result<HashSet<String>, FilesError> {
+    let mut cited = HashSet::new();
+    for name in &manifest.collections {
+        let base = child(COLLECTIONS, name)?;
+        let path = format!("{base}/{COLLECTION_FILE}");
+        let file: CollectionFile = read_listed(root, &path, &mut cited)?;
+        collect_cited(root, &base, (&file.folders, &file.requests), &mut cited)?;
+    }
+    for name in &manifest.environments {
+        let path = child(ENVIRONMENTS, name)?;
+        if !cited.insert(path.clone()) {
             return Err(invalid(path, "arquivo listado mais de uma vez"));
         }
-        let bytes = read_existing(self.root, path)?
-            .ok_or_else(|| invalid(path, "arquivo listado e ausente"))?;
-        let value: Value = parse_json(&bytes, path)?;
-        from_value(value, path)
+    }
+    Ok(cited)
+}
+
+fn collect_cited(
+    root: &Path,
+    directory: &str,
+    listed: (&[String], &[String]),
+    cited: &mut HashSet<String>,
+) -> Result<(), FilesError> {
+    let (folders, requests) = listed;
+    for name in requests {
+        let path = child(directory, name)?;
+        if !cited.insert(path.clone()) {
+            return Err(invalid(path, "arquivo listado mais de uma vez"));
+        }
+    }
+    for name in folders {
+        let directory = child(directory, name)?;
+        let path = format!("{directory}/{FOLDER_FILE}");
+        let file: FolderFile = read_listed(root, &path, cited)?;
+        collect_cited(root, &directory, (&file.folders, &file.requests), cited)?;
+    }
+    Ok(())
+}
+
+impl Reader<'_> {
+    fn read<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, FilesError> {
+        read_listed(self.root, path, &mut self.seen)
     }
 
     fn claim(&mut self, kind: &'static str, id: &str, path: &str) -> Result<(), FilesError> {
@@ -1023,6 +1075,20 @@ fn import(directory: &Path) -> Result<Workspace, FilesError> {
         reject_unlisted(&directory, base, &reader.seen)?;
     }
     check_file_list(&manifest.files, &reader.seen)?;
+    if !workspace.active_environment.is_empty()
+        && !workspace
+            .environments
+            .iter()
+            .any(|environment| environment.id == workspace.active_environment)
+    {
+        return Err(invalid(
+            MANIFEST,
+            format!(
+                "active_environment ({}) não existe entre os ambientes importados",
+                workspace.active_environment
+            ),
+        ));
+    }
     Ok(workspace)
 }
 

@@ -32,7 +32,7 @@ O comando aplica antes a mesma limpeza de `secrets sanitize-export`: referência
 
 ## Exportar de novo
 
-O destino precisa ser novo ou já conter um `myhttp.json` desta exportação; um diretório vazio é recusado. Só são substituídos ou removidos os arquivos listados em `files`, sem seguir links simbólicos. Seus outros arquivos (README, `.git`) ficam intactos; um arquivo seu no caminho de um novo interrompe a exportação. Arquivos listados são sobrescritos pelo conteúdo do workspace: traga mudanças do Git com `import-files` antes de exportar.
+O destino precisa ser novo ou já conter um `myhttp.json` desta exportação; um diretório vazio é recusado. Só são substituídos ou removidos os arquivos listados em `files`, sem seguir links simbólicos; antes de alterar qualquer arquivo, a exportação confirma que `files` corresponde ao que as coleções e ambientes do diretório citam (exceto quando `myhttp.json` está marcado `incomplete`). Seus outros arquivos (README, `.git`) ficam intactos; um arquivo seu no caminho de um novo interrompe a exportação. Arquivos listados são sobrescritos pelo conteúdo do workspace: traga mudanças do Git com `import-files` antes de exportar.
 
 Os arquivos são preparados em um diretório temporário ao lado do destino. Em caso de erro, a troca é desfeita. Se o processo for encerrado no meio dela, `myhttp.json` fica com `incomplete`: a importação é recusada e uma nova exportação repara o diretório (o temporário `.myhttp-export-*` pode ser apagado).
 
@@ -41,7 +41,7 @@ Os arquivos são preparados em um diretório temporário ao lado do destino. Em 
 A importação grava apenas um workspace novo; o atual e o backup `.v1.bak` não mudam. Ela preserva IDs, ordem e referências e para, sem criar nada, citando o arquivo quando há:
 
 - marcador de conflito do Git ou JSON inválido (com linha e coluna);
-- campo ausente, ID repetido ou ordem que não cobre os itens;
+- campo ausente, ID repetido, `active_environment` inexistente ou ordem que não cobre os itens;
 - arquivo listado e ausente, ou `.json` em `colecoes/` ou `ambientes/` que não está em nenhuma lista;
 - lista `files` diferente dos arquivos citados pelas demais listas.
 

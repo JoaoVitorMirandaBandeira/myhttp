@@ -79,6 +79,7 @@ fn command() -> Command {
         .subcommand(Command::new("export-insomnia").about(
             "Escreve no stdout o JSON v4 do Insomnia, sem credenciais, e as perdas no stderr.",
         ))
+        .subcommand(
             Command::new("export-files")
                 .about("Exporta o workspace, sem credenciais nem rascunhos, como arquivos versionáveis.")
                 .arg(
