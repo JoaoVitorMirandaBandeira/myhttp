@@ -137,18 +137,38 @@ struct ApiKeyNames {
     query: Vec<String>,
 }
 
-/// Nomes definidos por regras do tipo `rule` no próprio escopo e nas pastas dele.
-pub(crate) fn rule_names(fields: &Map<String, Value>, rule: &str) -> impl Iterator<Item = String> {
+/// Nomes definidos por regras do tipo `rule` no próprio escopo e nas pastas dele. Com a pasta de
+/// uma requisição, das pastas contam só as ancestrais; sem ela, todas.
+pub(crate) fn rule_names(
+    fields: &Map<String, Value>,
+    rule: &str,
+    request_folder: Option<&str>,
+) -> impl Iterator<Item = String> {
     let folders = fields
         .get("folders")
         .and_then(Value::as_array)
         .into_iter()
-        .flatten();
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(move |folder| {
+            request_folder.is_none_or(|request| {
+                let path = folder.get("path").and_then(Value::as_str);
+                path.is_some_and(|path| is_ancestor_folder(path, request))
+            })
+        });
     std::iter::once(fields)
-        .chain(folders.filter_map(Value::as_object))
+        .chain(folders)
         .filter(move |scope| scope.get("auth_type").and_then(Value::as_str) == Some(rule))
         .filter_map(|scope| scope.get("auth_name")?.as_str())
         .map(|name| name.trim().to_owned())
+}
+
+/// Mesma comparação de caminho que o envio faz em `myhttp-core` (`request.rs`).
+fn is_ancestor_folder(path: &str, request_folder: &str) -> bool {
+    !path.is_empty()
+        && request_folder
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" / "))
 }
 
 /// Nomes que um rascunho pode herdar: os da coleção dele ou, sem vínculo confiável, os de todas.
@@ -163,7 +183,7 @@ pub(crate) fn draft_rule_names(
         .iter()
         .filter(|c| !known || c["id"].as_str() == id)
         .filter_map(Value::as_object)
-        .flat_map(|fields| rule_names(fields, rule))
+        .flat_map(|fields| rule_names(fields, rule, None))
         .collect()
 }
 
@@ -188,8 +208,28 @@ fn sanitize_document(
         }
         Value::Object(fields) => {
             let (inherited_headers, inherited_query) = (names.headers.len(), names.query.len());
-            names.headers.extend(rule_names(fields, API_HEADER_RULE));
-            names.query.extend(rule_names(fields, API_QUERY_RULE));
+            // Cada requisição da coleção herda só das pastas ancestrais dela.
+            let mut request_names: Vec<ApiKeyNames> = fields
+                .get("requests")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|request| {
+                    let folder = request["folder"].as_str().unwrap_or_default();
+                    let inherit = |inherited: &[String], rule: &str| -> Vec<String> {
+                        let own = rule_names(fields, rule, Some(folder));
+                        inherited.iter().cloned().chain(own).collect()
+                    };
+                    ApiKeyNames {
+                        headers: inherit(&names.headers, API_HEADER_RULE),
+                        query: inherit(&names.query, API_QUERY_RULE),
+                    }
+                })
+                .collect();
+            names
+                .headers
+                .extend(rule_names(fields, API_HEADER_RULE, None));
+            names.query.extend(rule_names(fields, API_QUERY_RULE, None));
             if fields.contains_key("request") {
                 names
                     .headers
@@ -220,6 +260,15 @@ fn sanitize_document(
                                     record_removal(&location, export);
                                 }
                             }
+                        }
+                    }
+                    "requests" if !request_names.is_empty() => {
+                        let requests = value.as_array_mut().into_iter().flatten();
+                        for (index, (request, names)) in
+                            requests.zip(&mut request_names).enumerate()
+                        {
+                            let location = format!("{location}[{index}]");
+                            sanitize_document(request, &location, export, names, collections);
                         }
                     }
                     "headers" => sanitize_headers(value, &names.headers, &location, export),

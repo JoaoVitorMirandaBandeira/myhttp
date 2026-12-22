@@ -831,6 +831,60 @@ fn export_removes_credentials_embedded_in_urls() {
 }
 
 #[test]
+fn folder_api_key_rules_reach_only_descendant_requests() {
+    let url = "https://example.invalid/?id=123&outro=456";
+    let headers = "X-Custom: um\nX-Outro: dois";
+    let request = |id: &str, folder: &str| json!({"id": id, "folder": folder, "url": url, "headers": headers});
+    let rule = |path: &str, kind: &str, name: &str| json!({"path": path, "auth_type": kind, "auth_name": name});
+    let doc = json!({
+        "collections": [{
+            "id": "c",
+            "folders": [
+                rule("A", "API key na URL", "id"),
+                rule("A / B", "API key na URL", "outro"),
+                rule("H", "API key no header", "X-Custom"),
+                rule("H / B", "API key no header", "X-Outro")
+            ],
+            "requests": [
+                request("url", "A / B"),
+                request("header", "H / B / Implícita"),
+                request("prefixo-url", "AB"),
+                request("prefixo-header", "HB")
+            ]
+        }],
+        "drafts": [{"id": "d", "collection_id": "c", "request": request("r", "AB")}]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let requests = &export.document["collections"][0]["requests"];
+    assert_eq!(requests[0]["url"], "https://example.invalid/?id=&outro=");
+    assert_eq!(requests[0]["headers"], headers);
+    assert_eq!(requests[1]["url"], url);
+    assert_eq!(requests[1]["headers"], "");
+    for index in [2, 3] {
+        assert_eq!(requests[index], doc["collections"][0]["requests"][index]);
+    }
+    // Rascunhos continuam conservadores.
+    let draft = &export.document["drafts"][0]["request"];
+    assert_eq!(draft["url"], "https://example.invalid/?id=&outro=");
+    assert_eq!(draft["headers"], "");
+    assert_eq!(export.stripped_count, 8);
+
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let plan = plan_workspace_migration(&bytes, None).unwrap();
+    let ids: Vec<_> = plan.candidates.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "req:header:header:X-Custom",
+            "req:header:header:X-Outro",
+            "draft:d:header:X-Custom",
+            "draft:d:header:X-Outro",
+        ]
+    );
+}
+
+#[test]
 fn export_redacts_inherited_api_headers_in_requests_and_drafts() {
     let doc = json!({
         "collections": [{

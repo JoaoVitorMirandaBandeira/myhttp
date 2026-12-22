@@ -342,7 +342,7 @@ impl Scan {
         };
         let mut custom = inherited.to_vec();
         if let Some(fields) = request.as_object() {
-            custom.extend(rule_names(fields, API_HEADER_RULE));
+            custom.extend(rule_names(fields, API_HEADER_RULE, None));
         }
         for (line, content) in text.split('\n').enumerate() {
             let Some((name, value)) = split_header_line(content) else {
@@ -417,11 +417,6 @@ fn scan_workspace(document: &Value) -> Result<(Vec<FoundSecret>, usize), SecretE
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     for (ci, collection) in items(&document["collections"]) {
-        let custom_headers: Vec<String> = collection
-            .as_object()
-            .into_iter()
-            .flat_map(|fields| rule_names(fields, API_HEADER_RULE))
-            .collect();
         let col_id = str_or(collection.get("id"), &format!("col-{ci}"));
         let col_name = str_or(collection.get("name"), &col_id);
         let path = format!("/collections/{ci}");
@@ -482,6 +477,12 @@ fn scan_workspace(document: &Value) -> Result<(Vec<FoundSecret>, usize), SecretE
                     key: key.into(),
                 },
             )?;
+            let folder = request["folder"].as_str().unwrap_or_default();
+            let custom_headers: Vec<String> = collection
+                .as_object()
+                .into_iter()
+                .flat_map(|fields| rule_names(fields, API_HEADER_RULE, Some(folder)))
+                .collect();
             scan.headers(
                 request,
                 &format!("{path}/requests/{ri}"),
