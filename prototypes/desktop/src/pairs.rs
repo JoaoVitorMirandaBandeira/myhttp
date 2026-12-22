@@ -8,6 +8,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+use myhttp_core::{read_pair_lines, write_pair_line};
 
 use crate::store::{Row, keep_origins, query_pairs, sensitive_header};
 use crate::{Workbench, action, field, theme::*};
@@ -372,8 +373,12 @@ impl PairEditor {
                 if key.is_empty() && value.is_empty() {
                     return None;
                 }
-                let prefix = if row.enabled { "" } else { "# " };
-                Some(format!("{prefix}{key}{}{value}", self.separator))
+                let line = write_pair_line(&key, &value, self.separator, row.enabled);
+                // Uma linha incompleta continua no texto, para ser corrigida ali.
+                Some(line.unwrap_or_else(|_| {
+                    let prefix = if row.enabled { "" } else { "# " };
+                    format!("{prefix}{key}{}{value}", self.separator)
+                }))
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -629,15 +634,10 @@ pub fn input_cell(
         )
 }
 
+/// Nome, valor e se está ativa, como o núcleo lê; `None` se alguma linha não tem nome.
 pub fn parse(text: &str, separator: char) -> Option<Vec<(&str, &str, bool)>> {
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let disabled = line.strip_prefix("# ");
-            let (key, value) = disabled.unwrap_or(line).split_once(separator)?;
-            let key = key.trim();
-            (!key.is_empty()).then_some((key, value.trim_start(), disabled.is_none()))
-        })
+    read_pair_lines(text, separator)
+        .map(|line| (!line.name.is_empty()).then_some((line.name, line.value, line.enabled)))
         .collect()
 }
 
@@ -653,5 +653,15 @@ mod tests {
         );
         assert!(parse("linha inválida", '=').is_none());
         assert!(parse(":sem chave", ':').is_none());
+    }
+
+    #[test]
+    fn bulk_edit_keeps_the_spaces_of_a_value() {
+        assert_eq!(
+            parse("a=  dois espaços \n# b= um", '='),
+            Some(vec![("a", "  dois espaços ", true), ("b", " um", false)])
+        );
+        // Em cabeçalhos, os espaços iniciais não fazem parte do valor.
+        assert_eq!(parse("A:  x", ':'), Some(vec![("A", "x", true)]));
     }
 }

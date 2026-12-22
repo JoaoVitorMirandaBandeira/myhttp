@@ -468,9 +468,9 @@ fn what_cannot_be_saved_does_not_become_a_draft() {
     let bytes = fs::read(dir.file()).unwrap();
     let mut graphql = changed(&store, (0, 0));
     graphql.form.body_kind = BodyKind::GraphQl;
-    let mut disabled = changed(&store, (0, 1));
-    disabled.form.headers[0].enabled = false;
-    let states = store.store_drafts(&[graphql, disabled]).unwrap();
+    let mut nameless = changed(&store, (0, 1));
+    nameless.form.headers[0].key.clear();
+    let states = store.store_drafts(&[graphql, nameless]).unwrap();
     assert!(
         states
             .iter()
