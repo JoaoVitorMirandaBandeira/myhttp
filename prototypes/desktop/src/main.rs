@@ -389,9 +389,12 @@ impl Draft {
                     InputEvent::PressEnter { .. } => {
                         this.confirm_custom_method(index, window, cx);
                     }
-                    InputEvent::Change if this.drafts[index].method_error.is_some() => {
-                        this.drafts[index].method_error = None;
-                        cx.notify();
+                    InputEvent::Change => {
+                        // Depois de um novo texto, o fechamento volta a avisar.
+                        this.close_warned = false;
+                        if this.drafts[index].method_error.take().is_some() {
+                            cx.notify();
+                        }
                     }
                     _ => {}
                 },
@@ -2007,7 +2010,7 @@ impl Render for Workbench {
                         .border_color(rgb(BORDER))
                         // O botão de fechar próprio não passa pelo aviso da janela.
                         .on_close_window(cx.listener(|this, _, window, cx| {
-                            if this.may_close(cx) {
+                            if this.may_close(window, cx) {
                                 window.remove_window();
                             }
                         }))
@@ -2235,9 +2238,9 @@ fn main() {
                     let view = Workbench::new(store, window, cx);
                     view.focus.focus(window, cx);
                     let workbench = cx.weak_entity();
-                    window.on_window_should_close(cx, move |_, cx| {
+                    window.on_window_should_close(cx, move |window, cx| {
                         workbench
-                            .update(cx, |this, cx| this.may_close(cx))
+                            .update(cx, |this, cx| this.may_close(window, cx))
                             .unwrap_or(true)
                     });
                     view

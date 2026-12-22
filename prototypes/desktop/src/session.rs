@@ -131,8 +131,17 @@ impl Workbench {
 
     /// Guarda os rascunhos antes de fechar a janela. Se algo se perderia, segura o
     /// primeiro fechamento e avisa.
-    pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
-        let lost = self.flush_drafts(cx);
+    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Só a aba ativa pode ter um verbo pendente; trocar de aba o descarta.
+        let invalid = self
+            .current_request()
+            .filter(|&id| self.settle_custom_method(id, window, cx));
+        let mut lost = self.flush_drafts(cx);
+        if let Some(id) = invalid
+            && !lost.contains(&id)
+        {
+            lost.push(id);
+        }
         if lost.is_empty() || self.close_warned {
             return true;
         }
@@ -180,20 +189,48 @@ impl Workbench {
 
     /// Fecha a aba, perguntando antes se ela tem alterações.
     pub fn request_close(&mut self, key: TabKey, window: &mut Window, cx: &mut Context<Self>) {
-        if let TabKey::Request(id) = key
-            && self.drafts[id].unsaved()
-        {
-            self.open_dialog(
-                Dialog::Close {
-                    draft: id,
-                    highlighted: 0,
-                },
-                window,
-                cx,
-            );
-            return;
+        if let TabKey::Request(id) = key {
+            let editing = self.drafts[id].editing_custom_method;
+            let invalid = self.settle_custom_method(id, window, cx);
+            if invalid || self.drafts[id].unsaved() {
+                // O campo confirmado sai da tela; cancelar a pergunta volta ao seletor.
+                if editing && !invalid {
+                    let select = self.drafts[id].method_select.clone();
+                    select.update(cx, |select, cx| select.focus(window, cx));
+                }
+                self.open_dialog(
+                    Dialog::Close {
+                        draft: id,
+                        highlighted: 0,
+                    },
+                    window,
+                    cx,
+                );
+                return;
+            }
         }
         self.close_tab(key, cx);
+    }
+
+    /// Antes de fechar, confirma o verbo digitado sem Enter, como ao salvar; o campo vazio
+    /// não é uma alteração. Devolve se sobrou um texto inválido.
+    fn settle_custom_method(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Sem o campo aberto, o aviso sobre o verbo do arquivo continua na tela.
+        if !self.drafts[id].editing_custom_method {
+            return false;
+        }
+        let input = &self.drafts[id].custom_method_input;
+        if input.read(cx).value().trim().is_empty() {
+            self.discard_custom_method(id);
+        } else {
+            self.confirm_custom_method(id, window, cx);
+        }
+        self.drafts[id].editing_custom_method
     }
 
     pub fn save_and_close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {

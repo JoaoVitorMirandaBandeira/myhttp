@@ -301,6 +301,8 @@ impl Workbench {
         let Some(name) = self.store.node_name(&node) else {
             return;
         };
+        // A caixa devolve o foco à árvore, onde os atalhos valem para o item selecionado.
+        self.tree.selected = Some(node.clone());
         self.ask_name(NameTarget::Rename(node), &name, window, cx);
     }
 

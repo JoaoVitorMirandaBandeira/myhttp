@@ -157,15 +157,41 @@ fn check_path(path: &str) -> Result<(), String> {
 }
 
 /// Declara as pastas implícitas, na ordem em que a árvore já as mostra. Sem isso, declarar
-/// só uma a passaria à frente das irmãs, e uma pasta esvaziada sumiria.
+/// só uma a passaria à frente das irmãs, e uma pasta esvaziada sumiria. Implícitas são as
+/// que só aparecem nas requisições e as ancestrais que faltam de uma pasta declarada.
 fn declare_folders(next: &mut Workspace, collection: &str) -> Result<(), String> {
     let listed = next.list_folders(collection).map_err(message)?;
     let index = collection_index(next, collection)?;
-    let declared: HashSet<String> = next.collections[index]
+    let mut declared: HashSet<String> = next.collections[index]
         .folders
         .iter()
         .map(|folder| folder.path.clone())
         .collect();
+    for folder in &listed {
+        let mut path = parent_path(&folder.path);
+        while !path.is_empty() {
+            // As listadas ficam para o laço seguinte. Com espaços extras, o núcleo gravaria
+            // a ancestral como outra pasta.
+            if check_path(path).is_ok()
+                && !listed.iter().any(|other| other.path == path)
+                && declared.insert(path.to_owned())
+            {
+                next.create_folder(collection, path).map_err(message)?;
+                // Antes das descendentes, para a cópia dela sair ao lado da original.
+                let folders = &mut next.collections[index].folders;
+                let first = folders.iter().position(|other| {
+                    other
+                        .path
+                        .strip_prefix(path)
+                        .is_some_and(|rest| rest.starts_with(FOLDER_SEP))
+                });
+                if let Some(first) = first {
+                    folders[first..].rotate_right(1);
+                }
+            }
+            path = parent_path(path);
+        }
+    }
     for folder in listed {
         if declared.contains(&folder.path) {
             continue;

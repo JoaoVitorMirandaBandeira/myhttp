@@ -249,6 +249,54 @@ fn folders_that_exist_only_in_requests_keep_their_order() {
 }
 
 #[test]
+fn a_missing_ancestor_folder_can_be_renamed_duplicated_and_deleted() {
+    let (dir, mut store) = workspace_with(&["A / B / C", "D"], &[]);
+    store
+        .change(&Change::Rename(folder("c1", "A"), "Z".into()))
+        .unwrap();
+    let reopened = open(&dir.file());
+    assert_eq!(folder_names(&reopened.tree()[0]), ["Z", "D"]);
+    assert_eq!(folder_names(&reopened.tree()[0].folders[0]), ["B"]);
+    assert_eq!(
+        folder_names(&reopened.tree()[0].folders[0].folders[0]),
+        ["C"]
+    );
+
+    let (_dir, mut store) = workspace_with(&["A / B", "D"], &[]);
+    let copy = store.change(&Change::Duplicate(folder("c1", "A"))).unwrap();
+    let Some(NodeRef::Folder { path, .. }) = copy.created else {
+        panic!("duplicar devolve a cópia");
+    };
+    let root = &store.tree()[0];
+    assert_eq!(folder_names(root), ["A", path.as_str(), "D"]);
+    assert_eq!(folder_names(&root.folders[1]), ["B"]);
+
+    let (_dir, mut store) = workspace_with(&["A / B", "D"], &[]);
+    assert_eq!(store.removal_count(&folder("c1", "A")), Ok(0));
+    store.change(&Change::Delete(folder("c1", "A"))).unwrap();
+    assert_eq!(folder_names(&store.tree()[0]), ["D"]);
+}
+
+#[test]
+fn a_missing_ancestor_is_declared_once_and_only_as_written() {
+    // Duas filhas e uma requisição citam a mesma ancestral.
+    let (_dir, mut store) = workspace_with(&["A / B", "A / D"], &["A"]);
+    store
+        .change(&Change::Rename(folder("c1", "A"), "Z".into()))
+        .unwrap();
+    assert_eq!(folder_names(&store.tree()[0]), ["Z"]);
+    assert_eq!(folder_names(&store.tree()[0].folders[0]), ["B", "D"]);
+    assert_eq!(store.workspace().collections[0].folders.len(), 3);
+
+    // Declarar "A " a gravaria como "A", que já existe.
+    let (_dir, mut store) = workspace_with(&["A  / B", "A"], &[]);
+    store
+        .change(&Change::Rename(folder("c1", "A"), "Z".into()))
+        .unwrap();
+    assert_eq!(store.workspace().collections[0].folders.len(), 2);
+}
+
+#[test]
 fn requests_move_only_among_the_ones_in_the_same_folder() {
     let (_dir, mut store) = workspace_with(&[], &["P", "", "P", ""]);
     store
