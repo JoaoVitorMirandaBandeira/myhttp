@@ -53,16 +53,23 @@ O pacote não tem scripts de instalação nem de remoção e não apaga nada da 
 
 ## Onde ficam os dados
 
-A janela Rust atual **não grava workspace**. Coleções, ambientes, rascunhos e histórico são dados de demonstração em memória e se perdem ao fechar. Ela só grava arquivos quando você usa **Salvar corpo**, no caminho que escolher.
+A janela Rust grava o workspace em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/desktop.json`. Para usar outro arquivo, passe o caminho como primeiro argumento: `myhttp-desktop caminho.json`. Se o arquivo ainda não existe, a janela mostra exemplos em memória e o cria no primeiro salvamento, já com os exemplos.
 
-O protótipo em Python e as ferramentas `myhttp-engine` usam arquivos que o pacote não cria, não altera e não remove:
+A gravação acontece quando você usa **Salvar** ou Ctrl+S. São gravados a requisição ou o ambiente da aba atual e a troca de ambiente ativo, se houver. Sem aba aberta, Ctrl+S grava só essa troca. Não há salvamento automático: o que não foi salvo se perde ao fechar, e o histórico fica só em memória. **Salvar corpo** grava a resposta à parte, no caminho que você escolher.
 
+A janela mostra um erro e não grava se não conseguiu ler o arquivo, se ele mudou no disco depois de aberto ou se a edição tem algo que o formato não representa.
+
+Ao salvar, fica ao lado do workspace um arquivo de trava, `desktop.json.lock`. Se o arquivo aberto estiver no formato v1, o primeiro salvamento o converte para v2 e guarda o original com o sufixo `.v1.bak`. Isso vale para o `workspace.json` do protótipo em Python passado como argumento: depois de convertido, o protótipo não o abre mais.
+
+O pacote em si não cria, não altera e não remove dados. Removê-lo mantém:
+
+- `desktop.json`, ou o arquivo que você passou à janela, e os auxiliares ao lado dele;
 - `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/workspace.json`, o workspace do protótipo em Python;
 - os arquivos ao lado dele, como `workspace.json.lock` e `workspace.json.v1.bak`;
 - qualquer outro caminho passado ao `myhttp-engine` com `--workspace`;
 - credenciais migradas para o cofre do sistema, descritas em `docs/cofre-credenciais.md`.
 
-Faça cópia desses arquivos antes de apagá-los manualmente. O workspace e os backups podem conter credenciais.
+Faça cópia desses arquivos antes de apagá-los manualmente. O workspace e os backups podem conter credenciais em texto claro. Marcar uma variável como secreta só a mascara na tela; o `desktop.json` é gravado com permissão `0600`.
 
 ## Convívio com a instalação pelo código-fonte
 
