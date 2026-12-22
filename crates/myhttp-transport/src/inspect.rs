@@ -27,24 +27,29 @@ pub fn search_text(text: &str, query: &str, max_matches: usize) -> TextMatches {
 
     let query: String = query.chars().flat_map(char::to_lowercase).collect();
     let mut lowercase = String::with_capacity(text.len());
-    let mut boundaries = Vec::new();
-    for (offset, ch) in text.char_indices() {
-        boundaries.push((lowercase.len(), offset));
-        lowercase.extend(ch.to_lowercase());
-    }
-    boundaries.push((lowercase.len(), text.len()));
+    lowercase.extend(text.chars().flat_map(char::to_lowercase));
 
-    let original_offset = |offset| {
-        boundaries
-            .binary_search_by_key(&offset, |&(lower, _)| lower)
-            .ok()
-            .map(|index| boundaries[index].1)
+    let original_offset_cursor = || {
+        let mut chars = text.chars();
+        let mut lower_offset = 0;
+        move |offset| {
+            while lower_offset < offset {
+                lower_offset += chars
+                    .next()?
+                    .to_lowercase()
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+            }
+            (lower_offset == offset).then_some(text.len() - chars.as_str().len())
+        }
     };
+    let mut start_offset = original_offset_cursor();
+    let mut end_offset = original_offset_cursor();
     let mut offset = 0;
     while let Some(found) = lowercase[offset..].find(&query) {
         let start = offset + found;
         let end = start + query.len();
-        if let (Some(start), Some(end)) = (original_offset(start), original_offset(end)) {
+        if let (Some(start), Some(end)) = (start_offset(start), end_offset(end)) {
             if result.ranges.len() == max_matches {
                 result.clipped = true;
                 break;
@@ -90,8 +95,11 @@ pub struct JsonTree<'a> {
     pub clipped: bool,
 }
 
+const MAX_JSON_POINTER_BYTES: usize = 16 * 1024 * 1024;
+
 /// Percorre as linhas visíveis em pré-ordem, incluindo a raiz com ponteiro vazio.
 /// Os ponteiros em `collapsed` ocultam os descendentes. Resumos de strings exibem até 80 caracteres do valor.
+/// `clipped` indica linhas omitidas por `max_rows` ou pelo limite total de 16 MiB de ponteiros.
 pub fn json_tree<'a>(
     value: &'a Value,
     collapsed: &BTreeSet<String>,
@@ -100,6 +108,7 @@ pub fn json_tree<'a>(
     type Children<'a> = Box<dyn Iterator<Item = (JsonLabel<'a>, &'a Value)> + 'a>;
 
     let mut rows: Vec<JsonRow<'a>> = Vec::new();
+    let mut pointer_bytes_remaining = MAX_JSON_POINTER_BYTES;
     let mut stack: Vec<(Option<usize>, Children<'a>)> =
         vec![(None, Box::new(std::iter::once((JsonLabel::Root, value))))];
 
@@ -116,13 +125,13 @@ pub fn json_tree<'a>(
         }
 
         let parent = parent_row.map_or("", |index| &rows[index].pointer);
-        let pointer = match label {
-            JsonLabel::Root => String::new(),
-            JsonLabel::Key(key) => {
-                format!("{parent}/{}", key.replace('~', "~0").replace('/', "~1"))
-            }
-            JsonLabel::Index(index) => format!("{parent}/{index}"),
+        let Some(pointer) = json_pointer(parent, label, pointer_bytes_remaining) else {
+            return JsonTree {
+                rows,
+                clipped: true,
+            };
         };
+        pointer_bytes_remaining -= pointer.len();
         let (kind, summary, child_count) = json_summary(value);
         let depth = stack.len() - 1;
         let row_index = rows.len();
@@ -159,6 +168,43 @@ pub fn json_tree<'a>(
         rows,
         clipped: false,
     }
+}
+
+fn json_pointer(parent: &str, label: JsonLabel<'_>, remaining: usize) -> Option<String> {
+    let index;
+    let segment = match label {
+        JsonLabel::Root => return Some(String::new()),
+        JsonLabel::Key(key) => key,
+        JsonLabel::Index(value) => {
+            index = value.to_string();
+            &index
+        }
+    };
+    let base_len = parent.len() + 1 + segment.len();
+    let remaining = remaining.checked_sub(base_len)?;
+    let escapes = segment
+        .bytes()
+        .filter(|byte| matches!(byte, b'~' | b'/'))
+        .count();
+    if escapes > remaining {
+        return None;
+    }
+
+    let mut pointer = String::with_capacity(base_len + escapes);
+    pointer.push_str(parent);
+    pointer.push('/');
+    if escapes == 0 {
+        pointer.push_str(segment);
+    } else {
+        for ch in segment.chars() {
+            match ch {
+                '~' => pointer.push_str("~0"),
+                '/' => pointer.push_str("~1"),
+                _ => pointer.push(ch),
+            }
+        }
+    }
+    Some(pointer)
 }
 
 fn json_summary(value: &Value) -> (JsonKind, String, usize) {
@@ -267,6 +313,7 @@ mod tests {
         assert_eq!(matches.ranges, std::slice::from_ref(&(0..3)));
         assert!(matches.clipped);
         assert_eq!(search_text("AbAbA", "aba", 2).ranges, [0..3, 2..5]);
+        assert_eq!(search_text("ééé", "ÉÉ", 10).ranges, [0..4, 2..6]);
         assert!(search_text("a", "a", 0).clipped);
         for (text, query) in [("", "a"), ("a", ""), ("a", "b")] {
             let matches = search_text(text, query, 0);
@@ -327,6 +374,19 @@ mod tests {
         assert_eq!(tree.rows[0].summary, "[]");
         assert_eq!(tree.rows[0].child_count, 0);
         assert!(!tree.clipped);
+    }
+
+    #[test]
+    fn arvore_limita_o_total_de_bytes_dos_ponteiros() {
+        let key = "~".repeat(MAX_JSON_POINTER_BYTES / 4 - 1);
+        let value = json!({(key): [0, 1]});
+        let tree = json_tree(&value, &BTreeSet::new(), 4);
+        assert!(tree.clipped);
+        assert_eq!(tree.rows.len(), 3);
+        assert_eq!(
+            tree.rows.iter().map(|row| row.pointer.len()).sum::<usize>(),
+            MAX_JSON_POINTER_BYTES
+        );
     }
 
     #[test]
