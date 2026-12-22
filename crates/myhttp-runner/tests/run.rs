@@ -4,10 +4,10 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use myhttp_core::{PreparedRequest, Workspace};
+use myhttp_core::{AuthType, PreparedRequest, Workspace};
 use myhttp_runner::{
-    Assertion, DataSet, ErrorPolicy, Extraction, HttpSender, Plan, PlanError, Report, Sender,
-    Source, Step, StepStatus, VariableOrigin, review, run,
+    Assertion, DataSet, ErrorPolicy, Extraction, HttpSender, Plan, PlanError, Report, Review,
+    Sender, Source, Step, StepStatus, VariableOrigin, review, run,
 };
 use myhttp_secrets::{MapEnv, MemorySecretStore, SecretResolver};
 use myhttp_transport::{
@@ -891,6 +891,228 @@ fn review_shows_order_values_and_policy_without_secrets() {
             .unwrap()
             .contains("sessao")
     );
+}
+
+#[test]
+fn review_masks_variables_used_by_authentication() {
+    let mut workspace = workspace(
+        json!({"chave": "{{interna}}", "interna": "token-literal-777", "usuario": "ana",
+               "solo": "usuario-token-999", "base": "http://api.interno"}),
+        vec![
+            request(
+                "publica",
+                "{{base}}/{{interna}}",
+                json!({"auth_type": "Nenhuma"}),
+            ),
+            request("herdada", "{{base}}", json!({})),
+            request(
+                "senha",
+                "{{base}}",
+                json!({"auth_type": "Basic", "auth_name": "{{usuario}}",
+                       "auth_value": "{{coluna}}{{indefinida}}"}),
+            ),
+            request(
+                "sem-senha",
+                "{{base}}",
+                json!({"auth_type": "Basic", "auth_name": "{{solo}}"}),
+            ),
+        ],
+    );
+    workspace.collections[0].auth_type = AuthType::Bearer;
+    workspace.collections[0].auth_value = "{{chave}}".into();
+    let mut plan = plan(vec![
+        step("publica"),
+        step("herdada"),
+        step("senha"),
+        step("sem-senha"),
+    ]);
+    plan.data = Some(DataSet::from_csv(b"coluna\nda-coluna-888\n").unwrap());
+
+    let summary = review(&plan, &workspace).unwrap();
+
+    let text = serde_json::to_string(&summary).unwrap();
+    for leak in ["token-literal-777", "da-coluna-888", "usuario-token-999"] {
+        assert!(!text.contains(leak), "vazou {leak}");
+    }
+    assert_eq!(summary.data_rows[0]["coluna"], "[REDACTED]");
+    // Só o que alimenta a credencial é mascarado.
+    assert!(text.contains("http://api.interno"));
+}
+
+#[test]
+fn review_keeps_the_basic_user_visible() {
+    let workspace = workspace(
+        json!({"usuario": "ana", "s": "s3nh4-literal"}),
+        vec![request(
+            "r",
+            "http://127.0.0.1:1/",
+            json!({"auth_type": "Basic", "auth_name": "{{usuario}}", "auth_value": "{{s}}"}),
+        )],
+    );
+
+    let summary = review(&plan(vec![step("r")]), &workspace).unwrap();
+
+    let values: Vec<_> = summary.steps[0]
+        .variables
+        .iter()
+        .map(|v| (v.name.as_str(), v.value.as_deref()))
+        .collect();
+    assert_eq!(
+        values,
+        [("s", Some("[REDACTED]")), ("usuario", Some("ana"))]
+    );
+}
+
+#[test]
+fn review_ends_on_a_variable_chain_deeper_than_the_core_allows() {
+    let mut variables: serde_json::Map<String, Value> = (0..39)
+        .map(|index| {
+            (
+                format!("v{index}"),
+                format!("{{{{v{}}}}}", index + 1).into(),
+            )
+        })
+        .collect();
+    variables.insert("v39".into(), "literal".into());
+    let workspace = workspace(
+        variables.into(),
+        vec![request(
+            "r",
+            "http://127.0.0.1:1/",
+            json!({"auth_type": "Bearer", "auth_value": "{{v0}}"}),
+        )],
+    );
+    // Numa outra thread, para que uma regressão falhe em vez de travar os testes.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(review(&plan(vec![step("r")]), &workspace)));
+
+    let summary = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a prévia não terminou")
+        .unwrap();
+
+    let problem = summary.steps[0].problem.as_deref().unwrap();
+    assert!(problem.contains("circular ou profunda"), "{problem}");
+}
+
+#[test]
+fn review_tells_which_rows_lack_a_data_column() {
+    let requests = || vec![request("r", "http://127.0.0.1:1/{{id}}", json!({}))];
+    let mut plan = plan(vec![step("r")]);
+    plan.data = Some(DataSet::from_json(br#"[{"id":1},{},{"id":3}]"#).unwrap());
+    let variables =
+        |summary: &Review| -> Vec<(String, VariableOrigin, Option<String>, Vec<usize>)> {
+            summary.steps[0]
+                .variables
+                .iter()
+                .map(|v| {
+                    (
+                        v.name.clone(),
+                        v.origin,
+                        v.value.clone(),
+                        v.missing_rows.clone(),
+                    )
+                })
+                .collect()
+        };
+
+    // Sem outra definição, a linha que não tem a coluna não pode ser preparada.
+    let summary = review(&plan, &workspace(json!({}), requests())).unwrap();
+    assert_eq!(
+        variables(&summary),
+        [("id".into(), VariableOrigin::Data, None, vec![2])]
+    );
+    let problem = summary.steps[0].problem.as_deref().unwrap();
+    assert!(problem.starts_with("Iteração 2: "), "{problem}");
+
+    // Com uma definição no ambiente, a prévia mostra também o que ela usa.
+    let fallback = workspace(json!({"id": "{{padrao}}", "padrao": "7"}), requests());
+    let summary = review(&plan, &fallback).unwrap();
+    assert_eq!(
+        variables(&summary),
+        [
+            ("id".into(), VariableOrigin::Data, None, vec![2]),
+            (
+                "padrao".into(),
+                VariableOrigin::Environment,
+                Some("7".into()),
+                Vec::new()
+            ),
+        ]
+    );
+    assert_eq!(summary.steps[0].problem, None);
+}
+
+#[test]
+fn extracted_cookie_value_is_masked_on_its_own() {
+    let server = Server::new(|request| {
+        let mut answer = reply(200, r#"{"eco":"valor-do-cookie-123"}"#)?;
+        if request.starts_with("GET /login") {
+            answer.headers = vec![(
+                "Set-Cookie".into(),
+                "id=\"valor-do-cookie-123\"; Path=/; HttpOnly".into(),
+            )];
+        }
+        Some(answer)
+    });
+    let workspace = workspace(
+        json!({}),
+        vec![
+            request("login", &format!("{}/login", server.url), json!({})),
+            request("eco", &format!("{}/eco", server.url), json!({})),
+        ],
+    );
+    let mut login = step("login");
+    login.extractions = vec![Extraction {
+        variable: "c".into(),
+        source: Source::Header {
+            name: "set-cookie".into(),
+        },
+        sensitive: false,
+    }];
+    login.assertions = vec![json_equals("$.eco", json!("x"))];
+    let mut echo = step("eco");
+    echo.assertions = vec![json_equals("$.eco", json!("x"))];
+    let mut plan = plan(vec![login, echo]);
+    plan.on_error = ErrorPolicy::Continue;
+
+    let report = execute(&plan, &workspace, &CancelHandle::new());
+
+    for step in &report.iterations[0].steps {
+        assert_eq!(
+            step.assertions[0].message,
+            "JSON $.eco igual: esperado \"x\"; recebido \"[REDACTED]\""
+        );
+    }
+}
+
+#[test]
+fn repeated_extraction_that_fails_leaves_the_variable_unavailable() {
+    let server = Server::new(|_| reply(200, r#"{"v":"primeiro"}"#));
+    let workspace = workspace(
+        json!({}),
+        vec![
+            request("a", &format!("{}/a", server.url), json!({})),
+            request("b", &format!("{}/b?v={{{{v}}}}", server.url), json!({})),
+        ],
+    );
+    let mut first = step("a");
+    first.extractions = vec![
+        from_json("v", "$.v", false),
+        from_json("v", "$.ausente", false),
+    ];
+    let mut plan = plan(vec![first, step("b")]);
+    plan.on_error = ErrorPolicy::Continue;
+
+    let report = execute(&plan, &workspace, &CancelHandle::new());
+
+    assert_eq!(
+        statuses(&report),
+        [[StepStatus::Failed, StepStatus::Failed]]
+    );
+    let error = report.iterations[0].steps[1].error.as_deref().unwrap();
+    assert!(error.contains("extração que falhou"), "{error}");
+    assert_eq!(server.received().len(), 1);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use thiserror::Error;
 
@@ -85,17 +86,17 @@ impl DataSet {
 
     /// Lista de objetos. Textos entram sem aspas; os demais valores, como escritos no arquivo.
     pub fn from_json(bytes: &[u8]) -> Result<Self, DataError> {
-        let objects: Vec<BTreeMap<String, Box<RawValue>>> =
+        let objects: Vec<Object> =
             serde_json::from_str(text(bytes)?).map_err(|_| DataError::Json)?;
         if objects.is_empty() {
             return Err(DataError::Empty);
         }
         let mut columns = BTreeSet::new();
         let mut rows = Vec::with_capacity(objects.len());
-        for object in objects {
-            let names = column_names(object.keys().map(String::as_str))?;
+        for Object(pairs) in objects {
+            let names = column_names(pairs.iter().map(|(name, _)| name.as_str()))?;
             let mut row = Row::new();
-            for (name, value) in names.into_iter().zip(object.into_values()) {
+            for (name, (_, value)) in names.into_iter().zip(pairs) {
                 let raw = value.get();
                 let value = if raw.starts_with('"') {
                     serde_json::from_str(raw).map_err(|_| DataError::Json)?
@@ -111,6 +112,33 @@ impl DataSet {
             columns: columns.into_iter().collect(),
             rows,
         })
+    }
+}
+
+/// Pares na ordem do arquivo. Um mapa descartaria chaves repetidas sem avisar.
+struct Object(Vec<(String, Box<RawValue>)>);
+
+impl<'de> Deserialize<'de> for Object {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Pairs;
+
+        impl<'de> Visitor<'de> for Pairs {
+            type Value = Object;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("um objeto")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Object, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some(pair) = map.next_entry()? {
+                    pairs.push(pair);
+                }
+                Ok(Object(pairs))
+            }
+        }
+
+        deserializer.deserialize_map(Pairs)
     }
 }
 

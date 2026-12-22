@@ -184,7 +184,7 @@ pub(crate) struct Extracted {
     /// Como aparece no relatório quando não é sensível.
     pub(crate) shown: String,
     pub(crate) sensitive: bool,
-    /// Textos internos de um objeto ou lista, também mascarados quando sensível.
+    /// Textos internos de um objeto, lista ou cookie, também mascarados quando sensível.
     pub(crate) parts: Vec<String>,
 }
 
@@ -201,10 +201,14 @@ pub(crate) fn extract(
                 .first()
                 .map(|value| (*value).to_owned())
                 .ok_or("cabeçalho ausente na resposta")?;
+            let cookie = name
+                .eq_ignore_ascii_case("set-cookie")
+                .then(|| cookie_value(&value))
+                .flatten();
             Ok(Extracted {
                 shown: value.clone(),
                 sensitive: named || is_sensitive_name(name),
-                parts: Vec::new(),
+                parts: cookie.into_iter().collect(),
                 value,
             })
         }
@@ -228,6 +232,13 @@ pub(crate) fn extract(
             })
         }
     }
+}
+
+/// Valor do cookie de um `Set-Cookie`, sem nome, atributos nem aspas.
+fn cookie_value(header: &str) -> Option<String> {
+    let pair = header.split(';').next()?;
+    let (_, value) = pair.split_once('=')?;
+    Some(value.trim().trim_matches('"').to_owned())
 }
 
 fn collect_strings(value: &Value, output: &mut Vec<String>) {

@@ -204,7 +204,11 @@ impl Run<'_> {
                     extracted.insert(extraction.variable.clone(), Some(found.value));
                     (true, text)
                 }
-                Err(reason) => (false, reason.to_owned()),
+                Err(reason) => {
+                    // Outra extração da mesma etapa pode ter definido esta variável.
+                    extracted.insert(extraction.variable.clone(), None);
+                    (false, reason.to_owned())
+                }
             };
             record.extractions.push(Finding {
                 passed,

@@ -79,3 +79,10 @@ fn invalid_or_empty_data_is_rejected() {
         Err(DataError::Column)
     );
 }
+
+#[test]
+fn json_rejects_a_repeated_key_instead_of_dropping_a_value() {
+    for json in [&br#"[{"id":1,"id":2}]"#[..], br#"[{"id":1},{"a":1,"a":1}]"#] {
+        assert_eq!(DataSet::from_json(json), Err(DataError::Column));
+    }
+}
