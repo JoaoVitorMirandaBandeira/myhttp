@@ -185,6 +185,31 @@ fn a_hash_in_a_parameter_value_is_refused_instead_of_dropped() {
 }
 
 #[test]
+fn rebuilding_the_url_from_the_table_keeps_the_fragment() {
+    for (url, query, expected) in [
+        ("/a?q=1#topo", "q=2", "/a?q=2#topo"),
+        ("/a#topo", "q=2", "/a?q=2#topo"),
+        ("/a?q=1", "q=2", "/a?q=2"),
+        ("/a", "q=2", "/a?q=2"),
+        ("/a?q=1#topo", "", "/a#topo"),
+        ("/a?q=1", "", "/a"),
+        ("/a?q=1#topo?x=2", "q=2", "/a?q=2#topo?x=2"),
+        ("/a#topo?x=2", "q=2", "/a?q=2#topo?x=2"),
+        ("/a#topo?x=2", "", "/a#topo?x=2"),
+    ] {
+        assert_eq!(url_with_query(url, query), expected, "{url} + {query}");
+    }
+
+    // A janela remonta a cada tecla: um `#` digitado num valor não pode virar fragmento.
+    let url = ["cor=#", "cor=#f", "cor=%23f"]
+        .into_iter()
+        .fold("/a?cor=x#topo".to_owned(), |url, query| {
+            url_with_query(&url, query)
+        });
+    assert_eq!(url, "/a?cor=%23f#topo");
+}
+
+#[test]
 fn line_endings_alone_do_not_rewrite_the_body() {
     let mut original = new_request();
     original.body_type = BodyType::Text;

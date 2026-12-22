@@ -1744,12 +1744,7 @@ impl Workbench {
         {
             let url = &self.drafts[id].url;
             let current = url.read(cx).value();
-            let base = current.split('?').next().unwrap_or_default();
-            let next = if query.is_empty() {
-                base.to_owned()
-            } else {
-                format!("{base}?{query}")
-            };
+            let next = store::url_with_query(&current, &query);
             if next != current.as_str() {
                 url.update(cx, |input, cx| input.set_value(next, window, cx));
             }

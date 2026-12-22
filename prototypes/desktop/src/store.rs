@@ -88,6 +88,18 @@ pub fn query_pairs(url: &str) -> impl Iterator<Item = (&str, &str)> {
         .map(|part| part.split_once('=').unwrap_or((part, "")))
 }
 
+/// Troca a query da URL pela montada na tabela, mantendo o fragmento no fim. Um `#` vindo
+/// da tabela é escapado para não ser lido como fragmento na edição seguinte.
+pub fn url_with_query(url: &str, query: &str) -> String {
+    let (head, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let base = head.split_once('?').map_or(head, |(base, _)| base);
+    if query.is_empty() {
+        format!("{base}{fragment}")
+    } else {
+        format!("{base}?{}{fragment}", query.replace('#', "%23"))
+    }
+}
+
 /// Mesma separação de linhas do núcleo: `# ` não desativa nada e uma linha sem separador
 /// não tem nome.
 fn lines_to_rows(text: &str, separator: char) -> Vec<Row> {
