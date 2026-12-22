@@ -1,0 +1,22 @@
+{
+  "casos": [
+    {
+      "nome": "responder-eco",
+      "ferramenta": "responder",
+      "argumentos": { "texto": "oi" },
+      "esperado": {
+        "content": [{ "type": "text", "text": "{\"texto\":\"oi\"}" }],
+        "isError": false
+      }
+    },
+    {
+      "nome": "responder-segundo",
+      "ferramenta": "responder",
+      "argumentos": { "texto": "segundo caso" },
+      "esperado": {
+        "content": [{ "type": "text", "text": "{\"texto\":\"segundo caso\"}" }],
+        "isError": false
+      }
+    }
+  ]
+}
