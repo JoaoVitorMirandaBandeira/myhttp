@@ -10,7 +10,9 @@ use gpui_kit::{
 };
 use myhttp_core::{read_pair_lines, write_pair_line};
 
-use crate::store::{Row, keep_origins, query_pairs, sensitive_header};
+use crate::store::{
+    Row, carry_bare, continued, keep_origins, query_parts, query_string, sensitive_header,
+};
 use crate::{Workbench, action, field, theme::*};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,8 @@ pub struct PairRow {
     pub enabled: bool,
     /// Chave ou valor digitados aqui, e não na URL.
     from_table: bool,
+    /// Sem `=` na URL, como `flag`. Um valor digitado torna `=` obrigatório.
+    bare: bool,
     masked: bool,
     /// O usuário pediu para ver o valor de um cabeçalho sensível.
     revealed: bool,
@@ -61,6 +65,7 @@ impl PairEditor {
             window,
             move |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) && this.pair_editor(request, kind).bulk {
+                    this.pair_editor_mut(request, kind).remember_bulk_bare(cx);
                     this.pairs_changed(request, kind, window, cx);
                 }
             },
@@ -79,14 +84,16 @@ impl PairEditor {
         editor.rows = data
             .iter()
             .map(|row| {
-                editor.row(
+                let mut pair = editor.row(
                     &row.key,
                     &row.value,
                     &row.description,
                     row.enabled,
                     window,
                     cx,
-                )
+                );
+                pair.bare = row.bare;
+                pair
             })
             .collect();
         editor
@@ -111,9 +118,11 @@ impl PairEditor {
                     description: description(index),
                     enabled,
                     from_table: false,
+                    bare: false,
                 })
                 .collect();
             keep_origins(&self.origins(cx), &mut rows, true);
+            carry_bare(&self.origins(cx), &mut rows);
             return Some(rows);
         }
         Some(
@@ -126,6 +135,7 @@ impl PairEditor {
                     description: description(index),
                     enabled: row.enabled,
                     from_table: row.from_table,
+                    bare: row.bare,
                 })
                 .collect(),
         )
@@ -140,18 +150,37 @@ impl PairEditor {
                 value: row.value.read(cx).value().to_string(),
                 enabled: row.enabled,
                 from_table: row.from_table,
+                bare: row.bare,
                 ..Row::default()
             })
             .collect()
     }
 
-    fn mark_typed(&mut self, input: EntityId) {
+    fn mark_typed(&mut self, input: EntityId, cx: &App) {
         if let Some(row) = self
             .rows
             .iter_mut()
             .find(|row| [row.key.entity_id(), row.value.entity_id()].contains(&input))
         {
             row.from_table = true;
+            row.bare = still_bare(
+                row.bare,
+                input == row.value.entity_id(),
+                &row.value.read(cx).value(),
+            );
+        }
+    }
+
+    /// Com o texto do lote válido, cada linha da tabela que continua nele recebe o `bare`
+    /// que o texto deixou. Sem isso, `flag=x` seguido de `flag=` voltaria a ser `flag`.
+    fn remember_bulk_bare(&mut self, cx: &App) {
+        let Some(next) = self.snapshot(cx) else {
+            return;
+        };
+        for (old, row) in continued(&self.origins(cx), &next).into_iter().zip(&next) {
+            if let Some(old) = old {
+                self.rows[old].bare = row.bare;
+            }
         }
     }
 
@@ -187,7 +216,7 @@ impl PairEditor {
                 move |this, input, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         this.pair_editor_mut(request, kind)
-                            .mark_typed(input.entity_id());
+                            .mark_typed(input.entity_id(), cx);
                         this.pairs_changed(request, kind, window, cx);
                     }
                     InputEvent::Focus | InputEvent::Blur => cx.notify(),
@@ -201,6 +230,7 @@ impl PairEditor {
             description,
             enabled,
             from_table: false,
+            bare: false,
             masked,
             revealed: false,
             _subscriptions: subscriptions,
@@ -223,6 +253,7 @@ impl PairEditor {
             })
             .collect();
         keep_origins(&self.origins(cx), &mut origins, true);
+        carry_bare(&self.origins(cx), &mut origins);
         self.rows = rows
             .into_iter()
             .zip(origins)
@@ -235,6 +266,7 @@ impl PairEditor {
                     .unwrap_or_default();
                 let mut row = self.row(key, value, &description, enabled, window, cx);
                 row.from_table = origin.from_table;
+                row.bare = origin.bare;
                 row
             })
             .collect();
@@ -258,10 +290,11 @@ impl PairEditor {
             .into_iter()
             .filter(|row| row.enabled)
             .collect();
-        let mut origins: Vec<Row> = query_pairs(url)
-            .map(|(key, value)| Row {
+        let mut origins: Vec<Row> = query_parts(url)
+            .map(|(key, value, has_equals)| Row {
                 key: key.to_owned(),
                 value: value.to_owned(),
+                bare: !has_equals,
                 ..Row::default()
             })
             .collect();
@@ -273,6 +306,7 @@ impl PairEditor {
                 let description = descriptions.get(i).map_or("", |s| s.as_ref());
                 let mut row = self.row(&origin.key, &origin.value, description, true, window, cx);
                 row.from_table = origin.from_table;
+                row.bare = origin.bare;
                 row
             })
             .collect();
@@ -285,35 +319,7 @@ impl PairEditor {
     }
 
     pub fn url_query(&self, cx: &App) -> Option<String> {
-        let format = |key: &str, value: &str| {
-            if value.is_empty() {
-                key.to_owned()
-            } else {
-                format!("{key}={value}")
-            }
-        };
-        if self.bulk {
-            let text = self.raw.read(cx).value();
-            return Some(
-                parse(&text, '=')?
-                    .into_iter()
-                    .filter(|(_, _, enabled)| *enabled)
-                    .map(|(key, value, _)| format(key, value))
-                    .collect::<Vec<_>>()
-                    .join("&"),
-            );
-        }
-        Some(
-            self.rows
-                .iter()
-                .filter(|row| row.enabled)
-                .filter_map(|row| {
-                    let key = row.key.read(cx).value();
-                    (!key.is_empty()).then(|| format(&key, &row.value.read(cx).value()))
-                })
-                .collect::<Vec<_>>()
-                .join("&"),
-        )
+        Some(query_string(&self.snapshot(cx)?))
     }
 
     /// Mascara os valores de cabeçalhos de credencial que não foram revelados. `values`
@@ -560,6 +566,12 @@ impl PairEditor {
     }
 }
 
+/// Se a linha continua sem `=` depois de digitar. Digitar um valor põe o `=`: `flag` vira
+/// `flag=valor`, e esvaziado fica `flag=`.
+fn still_bare(bare: bool, value_typed: bool, value: &str) -> bool {
+    bare && (!value_typed || value.is_empty())
+}
+
 pub fn table() -> Div {
     div()
         .overflow_hidden()
@@ -643,7 +655,19 @@ pub fn parse(text: &str, separator: char) -> Option<Vec<(&str, &str, bool)>> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{parse, still_bare};
+
+    #[test]
+    fn typing_a_value_gives_a_bare_name_its_equals_sign() {
+        // Digitar na chave não muda nada, qualquer que seja o valor.
+        assert!(still_bare(true, false, ""));
+        assert!(still_bare(true, false, "x"));
+        assert!(!still_bare(true, true, "x"));
+        // Um evento no valor que continua vazio não põe o `=`.
+        assert!(still_bare(true, true, ""));
+        // Esvaziado depois, o `=` não volta a sumir.
+        assert!(!still_bare(false, true, ""));
+    }
 
     #[test]
     fn bulk_edit_keeps_disabled_rows_and_values_with_separators() {
