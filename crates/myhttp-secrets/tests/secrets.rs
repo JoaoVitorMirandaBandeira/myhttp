@@ -429,6 +429,22 @@ fn export_keeps_query_text_that_is_not_a_credential() {
 }
 
 #[test]
+fn export_removes_percent_encoded_braces_from_sensitive_query_values() {
+    let doc = json!({
+        "url": "https://example.invalid/?api_key=%7B%7Bsegredo%7D%7D&token={{token}}",
+        "params": "api_key=%7B%7Bsegredo%7D%7D\ntoken={{token}}"
+    });
+
+    let sanitized = sanitize_workspace_for_export(&doc);
+    assert_eq!(
+        sanitized.document["url"],
+        "https://example.invalid/?api_key=&token={{token}}"
+    );
+    assert_eq!(sanitized.document["params"], "api_key=\ntoken={{token}}");
+    assert_eq!(sanitized.stripped_count, 2);
+}
+
+#[test]
 fn migration_and_sanitization_cover_recognized_drafts_list_format() {
     let dir = tempfile::tempdir().unwrap();
     let workspace_path = dir.path().join("workspace.json");

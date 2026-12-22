@@ -234,10 +234,10 @@ fn sanitize_pair(
         _ => name,
     };
     if is_sensitive_query_name(checked, auth_name) {
-        let decoded = percent_decode(value);
-        if is_header_reference(&decoded) {
+        if is_header_reference(&percent_decode(value)) {
             export.preserved_references += 1;
-        } else if !is_only_variables(&decoded) {
+        // Sem decodificar: o preparo do envio trata `%7B%7Bx%7D%7D` como texto literal.
+        } else if !is_only_variables(value) {
             record_removal(location, export);
             return format!("{name}=");
         }

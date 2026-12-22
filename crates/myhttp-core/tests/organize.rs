@@ -881,6 +881,18 @@ fn create_folder_declares_listed_implicit_path_without_normalizing() {
 }
 
 #[test]
+fn create_folder_rejects_listed_path_with_blank_segment() {
+    let mut ws = ws_with_folders(&[], vec![req("r1", "R1", " "), req("r2", "R2", "A /  ")]);
+
+    for path in [" ", "A /  "] {
+        let listed = ws.list_folders("c1").unwrap();
+        assert!(listed.iter().any(|f| f.path == path));
+        assert_eq!(ws.create_folder("c1", path), Err(OrganizeError::EmptyName));
+    }
+    assert!(ws.collections[0].folders.is_empty());
+}
+
+#[test]
 fn deleting_collection_keeps_draft_of_request_moved_elsewhere() {
     let mut ws = ws();
     let c2 = ws.create_collection("C2").unwrap();

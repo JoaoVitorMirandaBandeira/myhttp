@@ -115,13 +115,15 @@ impl Workspace {
         collection_id: &str,
         path: impl Into<String>,
     ) -> Result<String, OrganizeError> {
-        // Um caminho já listado vale como está: requisições antigas podem citá-lo com espaços.
+        // Um caminho já listado, se válido, vale como está: requisições antigas podem citá-lo
+        // com espaços.
         let mut path = path.into();
+        let normalized = normalize_folder_path(path.as_str())?;
         let listed = self
             .list_folders(collection_id)
             .is_ok_and(|folders| folders.iter().any(|f| f.path == path));
         if !listed {
-            path = normalize_folder_path(path)?;
+            path = normalized;
         }
         let col = self.single_collection_index(collection_id)?;
         if self.collections[col].folders.iter().any(|f| f.path == path) {
