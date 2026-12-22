@@ -38,6 +38,20 @@ impl Default for CallbackOptions {
     }
 }
 
+impl CallbackOptions {
+    /// O caminho precisa começar com `/`, sem query, fragmento ou espaço. Quem salva uma
+    /// configuração chama isto também, para recusá-la antes de gravar.
+    pub fn validate(&self) -> Result<(), OAuthError> {
+        if !self.path.starts_with('/') || self.path.contains(['?', '#', ' ']) {
+            return Err(OAuthError::Config(
+                "o caminho de retorno precisa começar com `/`, sem query, fragmento ou espaço."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// O que um retorno precisa conferir.
 pub(crate) struct Expected {
     pub path: String,
@@ -47,11 +61,7 @@ pub(crate) struct Expected {
 }
 
 pub(crate) async fn bind(options: &CallbackOptions) -> Result<(TcpListener, u16), OAuthError> {
-    if !options.path.starts_with('/') || options.path.contains(['?', '#', ' ']) {
-        return Err(OAuthError::Config(
-            "o caminho de retorno precisa começar com `/`, sem query, fragmento ou espaço.".into(),
-        ));
-    }
+    options.validate()?;
     let failed = |_| CallbackError::Bind { port: options.port };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port))
         .await

@@ -56,6 +56,7 @@ fn sensitive_store() -> (TempDir, Store) {
 
 fn screen(store: &Store) -> Screen {
     Screen {
+        environment_slot: Some(0),
         environment: store.workspace().environments.first().map(env_form),
         scopes: Vec::new(),
     }
