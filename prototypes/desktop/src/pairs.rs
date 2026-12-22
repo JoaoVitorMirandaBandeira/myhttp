@@ -163,10 +163,11 @@ impl PairEditor {
             .find(|row| [row.key.entity_id(), row.value.entity_id()].contains(&input))
         {
             row.from_table = true;
-            // Digitar um valor põe o `=`: `flag` vira `flag=valor`, e esvaziado fica `flag=`.
-            if input == row.value.entity_id() && !row.value.read(cx).value().is_empty() {
-                row.bare = false;
-            }
+            row.bare = still_bare(
+                row.bare,
+                input == row.value.entity_id(),
+                &row.value.read(cx).value(),
+            );
         }
     }
 
@@ -565,6 +566,12 @@ impl PairEditor {
     }
 }
 
+/// Se a linha continua sem `=` depois de digitar. Digitar um valor põe o `=`: `flag` vira
+/// `flag=valor`, e esvaziado fica `flag=`.
+fn still_bare(bare: bool, value_typed: bool, value: &str) -> bool {
+    bare && (!value_typed || value.is_empty())
+}
+
 pub fn table() -> Div {
     div()
         .overflow_hidden()
@@ -648,7 +655,19 @@ pub fn parse(text: &str, separator: char) -> Option<Vec<(&str, &str, bool)>> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{parse, still_bare};
+
+    #[test]
+    fn typing_a_value_gives_a_bare_name_its_equals_sign() {
+        // Digitar na chave não muda nada, qualquer que seja o valor.
+        assert!(still_bare(true, false, ""));
+        assert!(still_bare(true, false, "x"));
+        assert!(!still_bare(true, true, "x"));
+        // Um evento no valor que continua vazio não põe o `=`.
+        assert!(still_bare(true, true, ""));
+        // Esvaziado depois, o `=` não volta a sumir.
+        assert!(!still_bare(false, true, ""));
+    }
 
     #[test]
     fn bulk_edit_keeps_disabled_rows_and_values_with_separators() {

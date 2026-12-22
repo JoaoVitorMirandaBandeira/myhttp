@@ -446,11 +446,25 @@ impl Export {
     fn rows(&mut self, text: &str, separator: char) -> Vec<Value> {
         let mut rows = Vec::new();
         for line in read_pair_lines(text, separator) {
-            if line.name.is_empty() {
+            // Desativada e sem `=` (como `# flag`): o nome é o texto da linha, sem valor.
+            // `# =x` tem `=` na linha original e continua sem nome.
+            let bare = separator == '='
+                && !line.enabled
+                && line.name.is_empty()
+                && text
+                    .lines()
+                    .nth(line.number - 1)
+                    .is_some_and(|raw| !raw.contains(separator));
+            let (name, value) = if bare {
+                (line.value.trim(), "")
+            } else {
+                (line.name, line.value)
+            };
+            if name.is_empty() {
                 self.lose(ExportLoss::IncompatibleLines);
                 continue;
             }
-            let mut row = json!({"name": self.text(line.name), "value": self.text(line.value)});
+            let mut row = json!({"name": self.text(name), "value": self.text(value)});
             if !line.enabled {
                 row["disabled"] = Value::Bool(true);
             }
