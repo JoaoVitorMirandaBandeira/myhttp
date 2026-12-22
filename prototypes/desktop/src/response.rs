@@ -1,20 +1,23 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use gpui_kit::component::Sizable;
 use gpui_kit::{component::spinner::Spinner, prelude::*, *};
 use myhttp_transport::CancelHandle;
 
 use crate::{
-    HttpMethod, RequestTab, TabKey, Workbench, action,
+    RequestTab, TabKey, Workbench, action,
     auth_response::{AuthContext, contextualize, describe_auth},
     body::size_label,
     demo::{Exchange, SendError, simulate_prepared},
     environments::EnvironmentPopup,
     live_http,
     redaction::{Redactor, SentRequest},
-    response_model::Prepared,
+    response_model,
     response_view::Inspection,
-    store::PreparedSend,
+    store::{Dispatch, Prepared, simulated_vault, system_vault},
     tab_button,
     theme::*,
 };
@@ -57,15 +60,6 @@ impl Drop for PendingSend {
     }
 }
 
-pub struct HistoryEntry {
-    request: usize,
-    method: HttpMethod,
-    name: SharedString,
-    status: Option<u16>,
-    at: String,
-    environment: SharedString,
-}
-
 impl Workbench {
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.current_request() else {
@@ -87,24 +81,15 @@ impl Workbench {
             title: "Requisição não enviada",
             detail,
         });
-        let prepared = edit
-            .and_then(|edit| self.store.prepare(&edit, &screen))
-            .map_err(|mut error| {
-                if error.title == "Variável não definida" {
-                    error.detail = format!("{} Ambiente: {environment_name}.", error.detail);
-                }
-                error
-            });
         let live_http = self.live_http;
-        let environment_id = self.active_environment;
-        let mut history = HistoryEntry {
-            request: id,
-            method: draft.method.clone(),
-            name: draft.name.read(cx).value(),
-            status: None,
-            at: String::new(),
-            environment: environment_name,
+        let network = self.network.state.clone();
+        // Só o envio real vai para o histórico.
+        let snapshot = match &edit {
+            Ok(edit) if live_http => self.history_snapshot(edit, &screen, cx),
+            _ => None,
         };
+        let outgoing = edit.and_then(|edit| self.store.outgoing(&edit, &screen));
+        let environment_id = self.active_environment;
         let cancel = CancelHandle::new();
         let request_cancel = cancel.clone();
         let task = cx.spawn(async move |view, cx| {
@@ -114,47 +99,94 @@ impl Workbench {
                         .timer(Duration::from_millis(650))
                         .await;
                 }
-                let PreparedSend {
+                let outgoing = outgoing?;
+                // A leitura do cofre pode bloquear: fica fora da thread da interface.
+                let Prepared {
                     request,
+                    upload,
                     auth,
                     credentials,
                     secrets,
-                } = prepared?;
-                let authorization = describe_auth(&request, &auth);
-                // O retrato mascarado sai antes de a requisição ser movida para o envio.
-                let (request, sent, redactor, credentials) = cx
+                    redactor,
+                } = cx
                     .background_executor()
                     .spawn(async move {
-                        let redactor = Redactor::new(&secrets, &credentials);
-                        let sent = SentRequest::new(&request, &redactor);
-                        (request, sent, redactor, credentials)
+                        if live_http {
+                            outgoing.prepare(system_vault())
+                        } else {
+                            outgoing.prepare(simulated_vault)
+                        }
+                    })
+                    .await
+                    .map_err(|mut error| {
+                        if error.title == "Variável não definida" {
+                            error.detail =
+                                format!("{} Ambiente: {environment_name}.", error.detail);
+                        }
+                        error
+                    })?;
+                let authorization = describe_auth(&request, &auth, &redactor);
+                // O retrato mascarado sai antes de a requisição ser movida para o envio.
+                let with_upload = upload.is_some();
+                let (request, sent, masker, credentials) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let masker = Redactor::new(&secrets, &credentials);
+                        let mut sent = SentRequest::new(&request, &masker);
+                        if with_upload {
+                            sent.body = Some("Arquivo ou multipart: veja a aba Prévia.".to_owned());
+                        }
+                        (request, sent, masker, credentials)
                     })
                     .await;
                 let exchange = if live_http {
-                    cx.background_executor()
-                        .spawn(live_http::send(request, request_cancel))
-                        .await?
+                    let recording = snapshot.map(|snapshot| {
+                        let dispatch = Dispatch {
+                            url: request.url.to_string(),
+                            credentials: credentials.clone(),
+                            redactor: redactor.clone(),
+                            sent_at: SystemTime::now(),
+                        };
+                        Workbench::record_dispatch(snapshot, dispatch, view.clone(), cx)
+                    });
+                    let (sent, result) = cx
+                        .background_executor()
+                        .spawn(live_http::send(request, upload, request_cancel, network))
+                        .await;
+                    if let Some(recording) = recording {
+                        let duration = result
+                            .as_ref()
+                            .ok()
+                            .map(|exchange| Duration::from_millis(exchange.duration_ms as u64));
+                        recording.finish(sent, duration);
+                    }
+                    result.map_err(|mut error| {
+                        error.detail = redactor.redact_text(&error.detail);
+                        error
+                    })?
+                } else if upload.is_some() {
+                    Err(SendError {
+                        title: "Simulação não envia arquivos",
+                        detail: "Ative o modo HTTP real na barra superior para enviar arquivo ou multipart."
+                            .to_owned(),
+                    })?
                 } else {
                     simulate_prepared(&request)?
                 };
-                let environment = history.environment.clone();
+                let environment = environment_name.clone();
                 let response = cx
                     .background_executor()
                     .spawn(async move {
                         let context =
                             contextualize(&exchange, &authorization, &environment, &credentials);
-                        let prepared = Prepared::new(&exchange, sent, &redactor);
+                        let prepared = response_model::Prepared::new(&exchange, sent, &masker);
                         (Arc::new(exchange), context.map(Box::new), prepared)
                     })
                     .await;
-                Ok(response)
+                Ok::<_, SendError>(response)
             }
             .await;
             let _ = view.update(cx, |this, cx| {
-                history.at = chrono::Local::now().format("%T").to_string();
-                history.status = outcome.as_ref().ok().map(|(exchange, ..)| exchange.status);
-                this.history.push_front(history);
-                this.history.truncate(30);
                 let draft = &mut this.drafts[id];
                 draft.response_tab = ResponseTab::Body;
                 draft.response_view = ResponseView::Pretty;
@@ -188,73 +220,6 @@ impl Workbench {
             drop(task);
             cx.notify();
         }
-    }
-
-    pub fn history_list(&self, cx: &Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .when(self.history.is_empty(), |list| {
-                list.child(
-                    div()
-                        .p_2()
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("Nenhum envio ainda. Clique em Enviar em uma requisição."),
-                )
-            })
-            .children(self.history.iter().enumerate().map(|(i, entry)| {
-                let request = entry.request;
-                let (status, color) = match entry.status {
-                    Some(code) if (200..300).contains(&code) => (code.to_string(), SUCCESS),
-                    Some(code) => (code.to_string(), DANGER),
-                    None => ("erro".into(), DANGER),
-                };
-                action(("history-entry", i))
-                    .accessibility_label(format!("Reabrir {} · {status}", entry.name))
-                    .flex_col()
-                    .items_start()
-                    .gap(px(2.))
-                    .px(px(10.))
-                    .py_2()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_color(rgb(TEXT))
-                            .child(
-                                crate::method_label(&entry.method)
-                                    .min_w_0()
-                                    .w_auto()
-                                    .max_w(px(64.)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(entry.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_family(MONO)
-                                    .text_size(px(11.))
-                                    .text_color(rgb(color))
-                                    .child(status),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .font_family(MONO)
-                            .text_size(px(11.))
-                            .child(format!("{} · {}", entry.at, entry.environment)),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.reopen(request, cx)))
-            }))
     }
 
     pub fn response_panel(&self, cx: &Context<Self>) -> Div {

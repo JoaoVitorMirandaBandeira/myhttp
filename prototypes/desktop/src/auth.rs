@@ -2,6 +2,7 @@
 
 use gpui_kit::{
     component::{
+        IndexPath,
         input::{Input, InputEvent, InputState},
         select::{Select, SelectEvent},
     },
@@ -96,6 +97,21 @@ impl AuthInputs {
         }
     }
 
+    /// Passa a usar Bearer com o token dado.
+    pub fn use_bearer(&mut self, token: &str, window: &mut Window, cx: &mut App) {
+        self.kind = AuthType::Bearer;
+        let row = AUTH_KINDS
+            .iter()
+            .position(|kind| *kind == AuthType::Bearer)
+            .unwrap_or_default();
+        self.select.update(cx, |select, cx| {
+            select.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
+        });
+        self.token.update(cx, |input, cx| {
+            input.set_value(token.to_owned(), window, cx);
+        });
+    }
+
     pub fn set(&self, fields: &AuthFields, window: &mut Window, cx: &mut App) {
         for (state, value) in [
             (&self.token, &fields.token),
@@ -107,7 +123,7 @@ impl AuthInputs {
     }
 }
 
-fn labeled(label: &'static str, state: &Entity<InputState>) -> Div {
+pub fn labeled(label: &'static str, state: &Entity<InputState>) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -131,7 +147,7 @@ impl Workbench {
         match target {
             TabKey::Request(id) => Some(&mut self.drafts[id].auth),
             TabKey::Scope(id) => Some(&mut self.scopes[id].auth),
-            TabKey::Environment(_) => None,
+            TabKey::Environment(_) | TabKey::Network => None,
         }
     }
 
@@ -139,7 +155,7 @@ impl Workbench {
         if let TabKey::Request(id) = target {
             self.touch(id, cx);
         } else {
-            self.close_warned = false;
+            self.close_warning.edited();
             cx.notify();
         }
     }

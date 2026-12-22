@@ -3,9 +3,14 @@ name = "myhttp-oauth"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# Repassa a escolha de runtime do cofre: a janela a desliga, como faz no `myhttp-secrets`.
+default = ["runtime-tokio"]
+runtime-tokio = ["myhttp-secrets/runtime-tokio"]
+
 [dependencies]
 myhttp-core = { path = "../myhttp-core" }
-myhttp-secrets = { path = "../myhttp-secrets" }
+myhttp-secrets = { path = "../myhttp-secrets", default-features = false }
 myhttp-transport = { path = "../myhttp-transport" }
 base64.workspace = true
 http.workspace = true

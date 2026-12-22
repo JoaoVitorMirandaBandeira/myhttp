@@ -1,6 +1,6 @@
 //! Árvore lateral de coleções, com menu de contexto e atalhos.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{base::Button, prelude::*, *};
 
@@ -471,9 +471,10 @@ impl Workbench {
     }
 
     fn tree_rows(&self, filter: &str, cx: &App) -> Vec<(usize, usize, TreeRow<'_>)> {
+        let drafts = open_drafts(self.drafts.iter().map(|draft| (draft.slot, draft.removed)));
         let mut rows = Vec::new();
         for (collection, node) in self.store.tree().iter().enumerate() {
-            self.folder_rows(collection, node, 0, filter, cx, &mut rows);
+            self.folder_rows(collection, node, 0, (filter, &drafts), cx, &mut rows);
         }
         rows
     }
@@ -484,7 +485,7 @@ impl Workbench {
         collection: usize,
         node: &'a Node,
         depth: usize,
-        filter: &str,
+        (filter, drafts): (&str, &HashMap<(usize, usize), usize>),
         cx: &App,
         rows: &mut Vec<(usize, usize, TreeRow<'a>)>,
     ) {
@@ -501,13 +502,10 @@ impl Workbench {
             return;
         }
         for folder in &node.folders {
-            self.folder_rows(collection, folder, depth + 1, filter, cx, rows);
+            self.folder_rows(collection, folder, depth + 1, (filter, drafts), cx, rows);
         }
         for &index in &node.requests {
-            let draft = self
-                .drafts
-                .iter()
-                .position(|draft| !draft.removed && draft.slot == Some((collection, index)));
+            let draft = drafts.get(&(collection, index)).copied();
             let matches = !searching
                 || match draft {
                     Some(id) => matches_request(
@@ -736,6 +734,19 @@ fn request_row(
         .when(dirty, |button| button.child(dot(6., ACCENT)))
 }
 
+/// Índice das abas abertas por posição no arquivo, montado uma vez por renderização.
+fn open_drafts(
+    slots: impl IntoIterator<Item = (Option<(usize, usize)>, bool)>,
+) -> HashMap<(usize, usize), usize> {
+    let mut open = HashMap::new();
+    for (id, (slot, removed)) in slots.into_iter().enumerate() {
+        if !removed && let Some(slot) = slot {
+            open.entry(slot).or_insert(id);
+        }
+    }
+    open
+}
+
 fn tree_button(id: impl Into<ElementId>, expanded: bool, label: impl Into<SharedString>) -> Button {
     let label = label.into();
     Button::new(id)
@@ -762,7 +773,21 @@ fn tree_button(id: impl Into<ElementId>, expanded: bool, label: impl Into<Shared
 
 #[cfg(test)]
 mod tests {
-    use super::{matches_request, search_target};
+    use super::{matches_request, open_drafts, search_target};
+
+    #[test]
+    fn open_drafts_indexes_the_first_open_tab_of_each_slot() {
+        let open = open_drafts([
+            (Some((0, 1)), false),
+            (None, false),
+            (Some((0, 1)), false),
+            (Some((1, 0)), false),
+            (Some((1, 1)), true),
+        ]);
+        assert_eq!(open.get(&(0, 1)), Some(&0));
+        assert_eq!(open.get(&(1, 0)), Some(&3));
+        assert_eq!(open.get(&(1, 1)), None);
+    }
 
     #[test]
     fn busca_encontra_nome_metodo_caminho_e_url() {

@@ -7,32 +7,42 @@ use std::{collections::BTreeMap, ffi::OsString, io, path::PathBuf};
 
 use myhttp_core::{
     AuthType, BodyType, Collection, Environment, Request, Workspace, WorkspaceError,
+    is_variable_name, read_pair_lines, write_pair_line,
 };
 use serde_json::{Value, json};
 
 use crate::{HttpMethod, body::BodyKind, demo::EXAMPLES};
 
 mod drafts;
+mod history;
 mod import;
+mod oauth;
 mod preview;
 mod scopes;
 mod structure;
+mod upload;
+mod vault;
 
 pub use drafts::{DraftState, Edit, new_id};
-pub use import::{Import, Summary, read_import};
-pub use preview::{
-    EffectiveAuth, Inspected, MASK, PreparedSend, Screen, sensitive_header, sensitive_name,
+pub use history::{
+    Dispatch, Listing, Recording, Snapshot, environment_warning, load_history, prune_history,
 };
+pub use import::{Import, Summary, read_import};
+pub use oauth::{FlowKind, Profile};
+pub use preview::{EffectiveAuth, Inspected, MASK, Screen, sensitive_header, sensitive_name};
 pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
     scope_target, uses_name,
 };
 pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef};
+pub use upload::{MultipartKind, MultipartRow, UploadPreview, UploadPreviewField, inspect_path};
+pub use vault::{FROM_VAULT, Prepared, from_vault, shared_vault, simulated_vault, system_vault};
 
 /// Chaves deste programa nos campos `extra` do formato v2.
 const DESCRIPTIONS: &str = "desktop_descriptions";
 const DISABLED: &str = "desktop_disabled_variables";
 const SECRETS: &str = "desktop_secret_variables";
+const REDACTED_DRAFT: &str = "desktop_redacted_draft";
 const FOLDER_SEP: &str = " / ";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -86,6 +96,8 @@ pub struct Form {
     pub raw_format: usize,
     pub raw: String,
     pub urlencoded: Vec<Row>,
+    pub file_path: String,
+    pub multipart: Vec<MultipartRow>,
     pub auth: AuthType,
     pub token: String,
     /// Usuário do Basic ou nome da API key.
@@ -127,19 +139,12 @@ pub fn url_with_query(url: &str, query: &str) -> String {
     }
 }
 
-/// Mesma separação de linhas do núcleo: `# ` não desativa nada e uma linha sem separador
-/// não tem nome.
+/// As linhas como o núcleo as lê, ativas e desativadas.
 fn lines_to_rows(text: &str, separator: char) -> Vec<Row> {
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let (key, value) = line.split_once(separator).unwrap_or(("", line));
-            let value = if separator == ':' {
-                value.trim_start()
-            } else {
-                value
-            };
-            Row::new(key.trim(), value)
+    read_pair_lines(text, separator)
+        .map(|line| Row {
+            enabled: line.enabled,
+            ..Row::new(line.name, line.value)
         })
         .collect()
 }
@@ -179,21 +184,27 @@ fn unsafe_in_url(ch: char) -> bool {
     ch == ' ' || ch == '\\' || ch.is_ascii_control()
 }
 
+/// Nome (`key`) ou valor de `params` como aparece na URL.
+fn encode_param(text: &str, key: bool) -> String {
+    encode_outside_references(text, |ch| {
+        unsafe_in_url(ch) || matches!(ch, '%' | '&' | '#' | '+') || (key && ch == '=')
+    })
+}
+
 /// O núcleo codifica `params` e os acrescenta à query da URL. A janela mostra tudo na URL.
 fn merged_url(url: &str, params: &str) -> String {
-    let rows = lines_to_rows(params, '=');
+    let mut rows = lines_to_rows(params, '=');
+    rows.retain(|row| row.enabled);
     if rows.is_empty() {
         return url.to_owned();
     }
-    let encode = |text: &str, key: bool| {
-        encode_outside_references(text, |ch| {
-            unsafe_in_url(ch) || matches!(ch, '%' | '&' | '#' | '+') || (key && ch == '=')
-        })
-    };
     let extra = rows
         .iter()
         .map(|row| {
-            let (key, value) = (encode(&row.key, true), encode(&row.value, false));
+            let (key, value) = (
+                encode_param(&row.key, true),
+                encode_param(&row.value, false),
+            );
             if value.is_empty() && !key.is_empty() {
                 key
             } else {
@@ -300,16 +311,12 @@ fn split_params(
             continue;
         }
         let decoded = decode_outside_references(key).zip(decode_outside_references(value));
-        let (key, value) = decoded
-            .filter(|(key, value)| {
-                !key.is_empty()
-                    && !key.contains('=')
-                    && !format!("{key}{value}").contains(['\n', '\r'])
-            })
+        let line = decoded
+            .and_then(|(key, value)| write_pair_line(&key, &value, '=', true).ok())
             .ok_or_else(|| {
                 format!("O parâmetro \"{key}\" não pode ser gravado junto dos que usam variáveis.")
             })?;
-        params.push(format!("{key}={value}"));
+        params.push(line);
         params_order.extend(at);
     }
     if params.is_empty() {
@@ -364,12 +371,35 @@ pub fn form_from_request(request: &Request) -> Form {
     let mut params: Vec<_> = query_pairs(&url)
         .map(|(key, value)| Row::new(key, value))
         .collect();
+    // As desativadas não estão na URL: vêm depois, escritas como estariam nela.
+    params.extend(
+        lines_to_rows(&request.params, '=')
+            .into_iter()
+            .filter(|row| !row.enabled)
+            .map(|row| Row {
+                key: encode_param(&row.key, true),
+                value: encode_param(&row.value, false),
+                ..row
+            }),
+    );
     describe(&mut params, request, "params");
     let mut headers = lines_to_rows(&request.headers, ':');
     describe(&mut headers, request, "headers");
     let mut urlencoded = Vec::new();
+    let mut file_path = String::new();
+    let mut multipart = Vec::new();
     let (body_kind, raw_format, raw) = match request.body_type {
-        BodyType::None => (BodyKind::None, 0, request.body.clone()),
+        BodyType::None => {
+            let (kind, path, rows) = upload::read_upload(request);
+            file_path = path;
+            multipart = rows;
+            let raw = if kind == BodyKind::None {
+                request.body.clone()
+            } else {
+                String::new()
+            };
+            (kind, 0, raw)
+        }
         BodyType::Json => (BodyKind::Raw, 0, request.body.clone()),
         BodyType::Text => (BodyKind::Raw, 1, request.body.clone()),
         BodyType::Form => {
@@ -390,6 +420,8 @@ pub fn form_from_request(request: &Request) -> Form {
         raw_format,
         raw,
         urlencoded,
+        file_path,
+        multipart,
         auth: request.auth_type,
         token: auth.token,
         auth_name: auth.name,
@@ -414,11 +446,6 @@ fn descriptions(rows: &[Row]) -> Vec<&str> {
 
 fn check_rows(rows: &[Row], place: &str, separator: Option<char>) -> Result<(), String> {
     for row in rows.iter().filter(|row| !row.is_blank()) {
-        if !row.enabled {
-            return Err(format!(
-                "Há uma linha desativada em {place}. O formato do arquivo a enviaria mesmo assim; ative ou remova a linha."
-            ));
-        }
         if row.key.trim().is_empty() {
             return Err(format!(
                 "Há uma linha sem nome em {place}. Preencha o nome ou remova a linha."
@@ -433,12 +460,50 @@ fn check_rows(rows: &[Row], place: &str, separator: Option<char>) -> Result<(), 
     Ok(())
 }
 
-fn join_rows(rows: &[Row], separator: &str) -> String {
+fn write_line(
+    name: &str,
+    value: &str,
+    separator: char,
+    enabled: bool,
+    place: &str,
+) -> Result<String, String> {
+    write_pair_line(name, value, separator, enabled)
+        .map_err(|error| format!("A linha \"{name}\" em {place} não pode ser gravada: {error}"))
+}
+
+fn write_rows(rows: &[Row], place: &str, separator: char) -> Result<String, String> {
+    check_rows(rows, place, Some(separator))?;
+    let lines = rows
+        .iter()
+        .filter(|row| !row.is_blank())
+        .map(|row| write_line(&row.key, &row.value, separator, row.enabled, place))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(lines.join("\n"))
+}
+
+/// Linhas preenchidas, ativas e desativadas, cada grupo na ordem da tabela.
+fn by_state(rows: &[Row]) -> (Vec<Row>, Vec<Row>) {
     rows.iter()
         .filter(|row| !row.is_blank())
-        .map(|row| format!("{}{separator}{}", row.key, row.value))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .cloned()
+        .partition(|row| row.enabled)
+}
+
+/// Linhas de `params` para as desativadas da tabela, que as mostra como na URL.
+fn disabled_params(rows: &[Row]) -> Result<Vec<String>, String> {
+    rows.iter()
+        .map(|row| {
+            let (key, value) = decode_outside_references(&row.key)
+                .zip(decode_outside_references(&row.value))
+                .ok_or_else(|| {
+                    format!(
+                        "O parâmetro desativado \"{}\" não é um texto válido e não pode ser gravado.",
+                        row.key
+                    )
+                })?;
+            write_line(&key, &value, '=', false, "parâmetros")
+        })
+        .collect()
 }
 
 fn set_descriptions(request: &mut Request, list: &str, rows: &[Row]) {
@@ -476,13 +541,16 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
         request.method = form.method.clone();
     }
 
-    // As linhas na ordem em que o arquivo as devolverá, que é a das descrições.
-    let mut params = form.params.clone();
-    if form.url != loaded.url || content(&form.params) != content(&loaded.params) {
+    // As linhas na ordem em que o arquivo as devolverá, que é a das descrições: as ativas
+    // e depois as desativadas.
+    let (mut params, disabled) = by_state(&form.params);
+    let (loaded_active, loaded_disabled) = by_state(&loaded.params);
+    let disabled_changed = content(&disabled) != content(&loaded_disabled);
+    if form.url != loaded.url || content(&params) != content(&loaded_active) || disabled_changed {
         check_rows(&form.params, "parâmetros", None)?;
-        let table = content(&form.params)
-            .into_iter()
-            .map(|(key, value, _)| (key, value));
+        let table = params
+            .iter()
+            .map(|row| (row.key.as_str(), row.value.as_str()));
         if !query_pairs(&form.url)
             .filter(|(key, value)| !key.is_empty() || !value.is_empty())
             .eq(table)
@@ -497,26 +565,46 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
             && !original.params.trim().is_empty()
             && !original.url.contains('#')
         {
-            // Só o endereço mudou: `params` continua como estava no arquivo.
-            let base = form.url.split('?').next().unwrap_or_default().trim();
-            let suffix = original.url.find('?').map_or("", |at| &original.url[at..]);
-            request.url = encode_outside_references(base, unsafe_in_url) + suffix;
+            // A query não mudou: as linhas ativas de `params` continuam como no arquivo.
+            if form.url != loaded.url {
+                let base = form.url.split('?').next().unwrap_or_default().trim();
+                let suffix = original.url.find('?').map_or("", |at| &original.url[at..]);
+                request.url = encode_outside_references(base, unsafe_in_url) + suffix;
+            }
+            if disabled_changed {
+                let mut lines: Vec<String> = original
+                    .params
+                    .lines()
+                    .filter(|line| read_pair_lines(line, '=').all(|pair| pair.enabled))
+                    .map(str::to_owned)
+                    .collect();
+                lines.extend(disabled_params(&disabled)?);
+                request.params = lines.join("\n");
+            }
         } else {
             // A query passa a ficar na URL, para não sair duplicada. Só vai para `params` o
             // que tem variável e não foi escrito na URL, para o núcleo codificar depois de
             // resolver.
-            let url = encode_outside_references(form.url.trim(), unsafe_in_url);
-            let rows: Vec<&Row> = form.params.iter().filter(|row| !row.is_blank()).collect();
-            let from_table: Vec<bool> = rows.iter().map(|row| row.from_table).collect();
-            let order;
-            (request.url, request.params, order) = split_params(&url, original, &from_table)?;
-            params = order.into_iter().map(|at| rows[at].clone()).collect();
+            // O espaço no fim de um valor digitado na tabela faz parte dele.
+            let typed = if params.last().is_some_and(|row| row.from_table) {
+                form.url.trim_start()
+            } else {
+                form.url.trim()
+            };
+            let url = encode_outside_references(typed, unsafe_in_url);
+            let from_table: Vec<bool> = params.iter().map(|row| row.from_table).collect();
+            let (url, active, order) = split_params(&url, original, &from_table)?;
+            request.url = url;
+            let mut lines: Vec<String> = active.lines().map(str::to_owned).collect();
+            lines.extend(disabled_params(&disabled)?);
+            request.params = lines.join("\n");
+            params = order.into_iter().map(|at| params[at].clone()).collect();
         }
     }
+    params.extend(disabled);
 
     if content(&form.headers) != content(&loaded.headers) {
-        check_rows(&form.headers, "cabeçalhos", Some(':'))?;
-        request.headers = join_rows(&form.headers, ": ");
+        request.headers = write_rows(&form.headers, "cabeçalhos", ':')?;
     }
 
     let kind_changed = form.body_kind != loaded.body_kind || form.raw_format != loaded.raw_format;
@@ -525,6 +613,7 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
     match form.body_kind {
         BodyKind::None => {
             request.body_type = BodyType::None;
+            request.upload = None;
             if raw_changed {
                 request.body = form.raw.clone();
             }
@@ -540,21 +629,32 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
                     );
                 }
             };
+            request.upload = None;
             if kind_changed || raw_changed {
                 request.body = form.raw.clone();
             }
         }
         BodyKind::UrlEncoded => {
             request.body_type = BodyType::Form;
+            request.upload = None;
             if kind_changed || content(&form.urlencoded) != content(&loaded.urlencoded) {
-                check_rows(&form.urlencoded, "corpo urlencoded", Some('='))?;
-                request.body = join_rows(&form.urlencoded, "=");
+                request.body = write_rows(&form.urlencoded, "corpo urlencoded", '=')?;
             }
             if descriptions(&form.urlencoded) != descriptions(&loaded.urlencoded) {
                 set_descriptions(&mut request, "urlencoded", &form.urlencoded);
             }
         }
-        BodyKind::FormData | BodyKind::Binary | BodyKind::GraphQl => {
+        BodyKind::FormData | BodyKind::Binary => {
+            request.body_type = BodyType::None;
+            request.body.clear();
+            if kind_changed
+                || form.file_path != loaded.file_path
+                || form.multipart != loaded.multipart
+            {
+                request.upload = upload::write_upload(form)?;
+            }
+        }
+        BodyKind::GraphQl => {
             return Err(format!(
                 "Corpo {} ainda não pode ser salvo. A requisição não foi gravada.",
                 form.body_kind.label()
@@ -582,6 +682,23 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
         }
     }
     Ok(request)
+}
+
+/// A regra é a do núcleo, que também recusa espaço nas pontas; aqui só se escolhe o motivo.
+pub fn variable_name_error(name: &str) -> Option<String> {
+    if is_variable_name(name) {
+        return None;
+    }
+    let reason = if name.trim().is_empty() {
+        "não pode ficar vazio"
+    } else if name.trim() != name {
+        "não pode começar nem terminar com espaço"
+    } else {
+        "não pode conter aspas duplas, chaves nem quebra de linha"
+    };
+    Some(format!(
+        "Nome de variável inválido em \"{name}\": {reason}."
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -659,6 +776,9 @@ pub fn apply_env_form(original: &Environment, form: &EnvForm) -> Result<Environm
                 continue;
             }
             return Err("Há uma variável com valor e sem nome.".to_owned());
+        }
+        if let Some(error) = variable_name_error(&variable.name) {
+            return Err(error);
         }
         if !variable.enabled {
             disabled.push(json!({

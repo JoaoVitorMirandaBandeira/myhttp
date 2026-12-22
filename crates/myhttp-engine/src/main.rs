@@ -1,7 +1,8 @@
 mod collection;
 mod junit;
+mod secrets_apply;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use myhttp_core::{
 };
 use myhttp_secrets::{
     LinuxKeyringStore, Redactor, SECRET_REF_PREFIX, SanitizedExport, SecretRef, SecretResolver,
-    SecretStore, VaultStatus, plan_workspace_migration, sanitize_workspace_for_export,
+    SecretStore, VaultStatus, sanitize_workspace_for_export,
 };
 use myhttp_transport::{
     CancelHandle, DEFAULT_MAX_REDIRECTS, HttpRuntime, MultipartField, RedirectPolicy,
@@ -85,6 +86,26 @@ fn command() -> Command {
         .subcommand(Command::new("export-insomnia").about(
             "Escreve no stdout o JSON v4 do Insomnia, sem credenciais, e as perdas no stderr.",
         ))
+        .subcommand(
+            Command::new("export-files")
+                .about("Exporta o workspace, sem credenciais nem rascunhos, como arquivos versionáveis.")
+                .arg(
+                    Arg::new("directory")
+                        .value_name("DIRETORIO")
+                        .value_parser(value_parser!(PathBuf))
+                        .required(true),
+                ),
+        )
+        .subcommand(
+            Command::new("import-files")
+                .about("Cria um workspace v2 a partir de um diretório exportado.")
+                .arg(
+                    Arg::new("directory")
+                        .value_name("DIRETORIO")
+                        .value_parser(value_parser!(PathBuf))
+                        .required(true),
+                ),
+        )
         .subcommand(
             Command::new("inspect")
                 .about("Valida o formato sem gravar ou enviar tráfego.")
@@ -162,6 +183,24 @@ fn command() -> Command {
                     Command::new("plan")
                         .about("Lista credenciais em texto claro e orientações de backup sem expor valores.")
                         .arg(Arg::new("json").long("json").action(ArgAction::SetTrue)),
+                )
+                .subcommand(
+                    Command::new("apply")
+                        .about("Grava no cofre as credenciais aprovadas e as troca por referências; sem IDs nem --all, só mostra o plano.")
+                        .arg(
+                            Arg::new("ids")
+                                .value_name("ID")
+                                .help("IDs mostrados por `secrets plan`; use aspas se houver espaços.")
+                                .num_args(0..)
+                                .action(ArgAction::Append),
+                        )
+                        .arg(
+                            Arg::new("all")
+                                .long("all")
+                                .help("Aprova todas as credenciais do plano.")
+                                .action(ArgAction::SetTrue)
+                                .conflicts_with("ids"),
+                        ),
                 )
                 .subcommand(
                     Command::new("sanitize-export")
@@ -459,28 +498,30 @@ fn run_secrets(root_args: &ArgMatches, options: &ArgMatches) -> Result<(), Strin
             Ok(())
         }
         Some(("plan", sub)) => {
-            let path = require_workspace_path(root_args)?;
-            let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
-            let plan =
-                plan_workspace_migration(&bytes, Some(path)).map_err(|err| err.to_string())?;
+            let plan = secrets_apply::read_plan(require_workspace_path(root_args)?)?;
             if sub.get_flag("json") {
                 let encoded = serde_json::to_string_pretty(&plan).map_err(|err| err.to_string())?;
                 println!("{encoded}");
             } else {
-                println!(
-                    "{} credencial(is) para revisar, {} já migrada(s).",
-                    plan.candidates.len(),
-                    plan.already_migrated
-                );
-                for candidate in &plan.candidates {
-                    println!(
-                        "- {} -> {} ({})",
-                        candidate.id, candidate.suggested_ref, candidate.masked_preview
-                    );
-                }
-                println!("{}", plan.backup_guidance.summary);
+                secrets_apply::print_plan(&plan, &mut std::io::stdout())
+                    .map_err(|err| err.to_string())?;
             }
             Ok(())
+        }
+        Some(("apply", sub)) => {
+            let ids: BTreeSet<String> = sub
+                .get_many::<String>("ids")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            secrets_apply::apply(
+                require_workspace_path(root_args)?,
+                &ids,
+                sub.get_flag("all"),
+                || Ok(Box::new(LinuxKeyringStore::new()?)),
+                &mut std::io::stdout(),
+            )
         }
         Some(("sanitize-export", _)) => {
             let sanitized = read_sanitized(require_workspace_path(root_args)?)?;
@@ -553,6 +594,21 @@ fn run(args: ArgMatches) -> Result<(), String> {
     }
     if args.subcommand_name() == Some("export-insomnia") {
         return run_export_insomnia(path);
+    }
+    if let Some(("export-files", options)) = args.subcommand() {
+        let directory = options
+            .get_one::<PathBuf>("directory")
+            .expect("diretório é obrigatório");
+        return run_export_files(path, directory);
+    }
+    if let Some(("import-files", options)) = args.subcommand() {
+        let directory = options
+            .get_one::<PathBuf>("directory")
+            .expect("diretório é obrigatório");
+        let workspace = Workspace::import_files(directory).map_err(|error| error.to_string())?;
+        save_new(&workspace, path)?;
+        println!("Workspace importado.");
+        return Ok(());
     }
     if args.subcommand_name() == Some("migrate") {
         match migrate_workspace(path).map_err(|err| err.to_string())? {
@@ -772,6 +828,23 @@ fn run_import_openapi(source: &Path, destination: &Path) -> Result<(), String> {
     for note in &import.notes {
         println!("Aviso: {note}");
     }
+    Ok(())
+}
+
+fn run_export_files(source: &Path, directory: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(source).map_err(|error| error.to_string())?;
+    let document: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "O workspace contém JSON inválido.".to_owned())?;
+    let sanitized = sanitize_workspace_for_export(&document);
+    let encoded = serde_json::to_vec(&sanitized.document).map_err(|error| error.to_string())?;
+    let workspace = Workspace::from_json(&encoded).map_err(|error| error.to_string())?;
+    workspace
+        .export_files(directory)
+        .map_err(|error| error.to_string())?;
+    println!(
+        "Workspace exportado. {} valor(es) sensível(is) removido(s).",
+        sanitized.stripped_count
+    );
     Ok(())
 }
 

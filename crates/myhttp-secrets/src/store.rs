@@ -378,6 +378,27 @@ impl SecretResolver {
         }
     }
 
+    /// Apaga o item do cofre e a cópia da sessão. Se o cofre falhar, nada é apagado.
+    ///
+    /// Numa referência de sessão, a falta de um cofre não impede apagar a memória; um cofre
+    /// bloqueado impede, porque pode guardar uma cópia anterior. `env` não é apagável.
+    pub fn delete(&self, reference: &SecretRef) -> Result<(), SecretError> {
+        let (id, session_only) = match reference {
+            SecretRef::Keyring { id } => (id, false),
+            SecretRef::Session { id } => (id, true),
+            SecretRef::Env { .. } => {
+                return Err(SecretError::InvalidReference(
+                    "Variáveis de ambiente não são apagadas pelo myhttp.".into(),
+                ));
+            }
+        };
+        match self.persistent.delete(id) {
+            Err(SecretError::VaultUnavailable { .. }) if session_only => {}
+            result => result?,
+        }
+        self.session.delete(id)
+    }
+
     /// Tenta gravar no cofre do sistema; se bloqueado/indisponível, armazena temporariamente na sessão.
     pub fn store_or_session(
         &self,
