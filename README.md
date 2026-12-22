@@ -57,7 +57,7 @@ Também é possível abrir a janela pelo terminal em uma sessão gráfica Linux:
 CARGO_TARGET_DIR=target/desktop-prototype cargo run --locked --manifest-path prototypes/desktop/Cargo.toml
 ```
 
-Para detalhes de uso, workspace, variáveis, autenticação, painel de 401 e 403, atalhos e limites, veja o [guia da janela Rust](docs/guia-janela-rust.md).
+Para detalhes de uso, workspace, variáveis, autenticação, atalhos e limites, veja o [guia da janela Rust](docs/guia-janela-rust.md).
 
 Dados falsos em português: `{{faker.nome}}`, `{{faker.cpf}}` e outras 46 chaves geram valores novos a cada envio, na URL, nos cabeçalhos e no corpo; a lista está na [seção Dados falsos do guia](docs/guia-janela-rust.md#dados-falsos).
 

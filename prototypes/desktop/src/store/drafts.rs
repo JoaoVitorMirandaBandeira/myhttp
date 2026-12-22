@@ -2,55 +2,19 @@
 //! reabrir e descartadas ao salvar.
 
 use myhttp_core::{Draft, OrganizeError, PairLine, Request, Workspace, read_pair_lines};
-use myhttp_secrets::SECRET_REF_PREFIX;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{
-    Active, Form, REDACTED_DRAFT, Store, apply_form, fresh_id, new_request, preview::REFERENCE,
-    sensitive_name,
-};
+use super::{Active, Form, REDACTED_DRAFT, Store, apply_form, fresh_id, new_request};
 
-const REDACTED_NOTICE: &str =
-    "O token, a senha ou o cabeçalho de autorização ainda não salvo não foi guardado no rascunho.";
-const RECOVERED_REDACTED_NOTICE: &str = "O token, a senha ou o cabeçalho de autorização ainda não salvo não voltou no rascunho; informe-o de novo.";
 const KEPT_NOTICE: &str = "Salvo. O token, a senha ou o cabeçalho que não voltou no rascunho continua com o valor do arquivo; para apagá-lo, mude o tipo de autenticação ou remova o cabeçalho.";
-
-/// Só referências que o envio resolve, com ou sem esquema; pode ir para o rascunho como
-/// está. Um literal junto delas também é segredo.
-fn is_reference(value: &str) -> bool {
-    let value = value.trim();
-    let value = match value.split_once(char::is_whitespace) {
-        Some((scheme, rest))
-            if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic") =>
-        {
-            rest.trim_start()
-        }
-        _ => value,
-    };
-    if let Some(target) = value.strip_prefix(SECRET_REF_PREFIX) {
-        return !target.contains(char::is_whitespace);
-    }
-    REFERENCE.is_match(value) && REFERENCE.replace_all(value, "").trim().is_empty()
-}
-
-/// Um valor literal e não vazio, que não pode ir para o rascunho antes de salvo.
-fn is_literal_secret(value: &str) -> bool {
-    let value = value.trim();
-    !value.is_empty() && !is_reference(value)
-}
-
-/// O valor já está no arquivo, mesmo que o tipo ou o nome da autenticação tenham mudado.
-fn auth_is_saved(request: &Request, saved: Option<&Request>) -> bool {
-    saved.is_some_and(|saved| saved.auth_value == request.auth_value)
-}
 
 /// Cabeçalhos com este nome, ativos ou desativados.
 fn headers_named<'a>(headers: &'a str, name: &'a str) -> impl Iterator<Item = PairLine<'a>> {
     read_pair_lines(headers, ':').filter(move |line| line.name.eq_ignore_ascii_case(name))
 }
 
-/// Campos retirados de um rascunho desde o último salvamento do arquivo.
-#[derive(Default)]
+/// Campos que uma versão anterior tirou do rascunho antes de guardá-lo, lidos do marcador
+/// `desktop_redacted_draft`. Só rascunhos antigos têm o marcador.
 struct Missing {
     auth: bool,
     headers: Vec<String>,
@@ -70,83 +34,9 @@ impl Missing {
                 .collect(),
         }
     }
-
-    fn marker(&self) -> Value {
-        json!({ "auth": self.auth, "headers": self.headers })
-    }
-
-    fn is_empty(&self) -> bool {
-        !self.auth && self.headers.is_empty()
-    }
-
-    /// Se algum campo retirado do rascunho continua vazio.
-    fn unfilled(&self, request: &Request) -> bool {
-        (self.auth && request.auth_value.trim().is_empty())
-            || self.headers.iter().any(|name| {
-                let values: Vec<&str> = headers_named(&request.headers, name)
-                    .map(|line| line.value.trim())
-                    .collect();
-                values.is_empty() || values.iter().any(|value| value.is_empty())
-            })
-    }
-
-    /// Soma o que já tinha sido retirado no rascunho anterior, mesmo que preenchido depois: o
-    /// marcador só sai quando o arquivo é salvo.
-    fn keep_previous(&mut self, previous: Self) {
-        self.auth |= previous.auth;
-        for name in previous.headers {
-            let listed = self
-                .headers
-                .iter()
-                .any(|other| other.eq_ignore_ascii_case(&name));
-            if !listed {
-                self.headers.push(name);
-            }
-        }
-    }
 }
 
-/// Tira do rascunho os segredos literais que o arquivo ainda não tem. Referências
-/// `{{variável}}` e `myhttp-secret://` ficam, e o que já está salvo também.
-fn redact_unsaved(request: &mut Request, saved: Option<&Request>) -> Missing {
-    let mut missing = Missing::default();
-    if !auth_is_saved(request, saved) && is_literal_secret(&request.auth_value) {
-        request.auth_value.clear();
-        missing.auth = true;
-    }
-    let mut headers = String::with_capacity(request.headers.len());
-    let mut first = true;
-    for line in request.headers.split('\n') {
-        if !first {
-            headers.push('\n');
-        }
-        first = false;
-        // `written` mantém o `# ` de uma linha desativada; `pair.name` vem sem ele.
-        let Some(((written, _), pair)) =
-            line.split_once(':').zip(read_pair_lines(line, ':').next())
-        else {
-            headers.push_str(line);
-            continue;
-        };
-        let value = pair.value.trim();
-        let same_as_saved = saved.is_some_and(|saved| {
-            headers_named(&saved.headers, pair.name).any(|other| other.value.trim() == value)
-        });
-        if sensitive_name(pair.name) && is_literal_secret(value) && !same_as_saved {
-            headers.push_str(written);
-            headers.push(':');
-            missing.headers.push(pair.name.to_owned());
-        } else {
-            headers.push_str(line);
-        }
-    }
-    if !missing.headers.is_empty() {
-        request.headers = headers;
-    }
-    missing
-}
-
-/// Repõe o valor do arquivo no que foi retirado do rascunho e continua vazio. Trocar o
+/// Repõe o valor do arquivo no que um rascunho antigo tirou e continua vazio. Trocar o
 /// tipo de autenticação ou remover o cabeçalho apaga. Devolve se repôs algo.
 fn keep_saved(request: &mut Request, saved: &Request, missing: &Missing) -> bool {
     let mut kept = false;
@@ -225,8 +115,6 @@ pub enum DraftState {
     Stored,
     /// Igual ao que está salvo: não há o que guardar.
     Clean,
-    /// Guardado sem o segredo literal que ainda não estava salvo; a aba segue não salva.
-    Redacted(String),
     /// Não pode ser representada no arquivo; o rascunho anterior, se houver, fica.
     Blocked(String),
 }
@@ -291,7 +179,7 @@ impl Store {
     pub fn save_edit(&mut self, edit: &Edit, active: Active) -> Result<SavedEdit, String> {
         let mut request = edited(&self.workspace, edit)?;
         let mut notice = None;
-        // Só a aba recuperada voltou sem o que foi retirado.
+        // Só a aba recuperada voltou sem o que um rascunho antigo tirou.
         if edit.base.is_some()
             && let Some(slot) = edit.slot
             && let Ok(drafts) = self.workspace.list_drafts()
@@ -368,18 +256,15 @@ impl Store {
                     continue;
                 }
             };
-            let mut missing = redact_unsaved(&mut request, saved);
-            let redacted = !missing.is_empty();
-            // A aba recuperada voltou sem o que foi retirado; o marcador segue até salvar o arquivo.
+            // O marcador de um rascunho antigo segue na aba recuperada até o arquivo ser
+            // salvo, para que o valor que ainda está nele não seja apagado.
             if edit.base.is_some()
-                && let Some(previous) = previous.first()
+                && let Some(draft) = previous.first()
+                && let Some(marker) = draft.request.extra.get(REDACTED_DRAFT)
             {
-                missing.keep_previous(Missing::read(&previous.request));
-            }
-            if !missing.is_empty() {
                 request
                     .extra
-                    .insert(REDACTED_DRAFT.to_owned(), missing.marker());
+                    .insert(REDACTED_DRAFT.to_owned(), marker.clone());
             } else if saved == Some(&request) {
                 discard_in(&mut next, &edit.draft_id)?;
                 states.push(DraftState::Clean);
@@ -391,11 +276,7 @@ impl Store {
                 request,
             })
             .map_err(|error| error.to_string())?;
-            states.push(if redacted {
-                DraftState::Redacted(REDACTED_NOTICE.to_owned())
-            } else {
-                DraftState::Stored
-            });
+            states.push(DraftState::Stored);
         }
         if next != self.workspace {
             self.write(next)?;
@@ -427,7 +308,6 @@ impl Store {
         };
         let mut recovered: Vec<Recovered> = Vec::new();
         let mut notice = None;
-        let mut any_redacted = false;
         for draft in drafts {
             let mut matches =
                 self.workspace
@@ -453,22 +333,14 @@ impl Store {
                 continue;
             }
             let mut request = draft.request;
-            // O marcador fica só no arquivo, para não chegar à requisição salva. O aviso vale
-            // só para o que ainda está vazio.
-            let missing = Missing::read(&request);
+            // O marcador de um rascunho antigo fica só no arquivo, para não chegar à
+            // requisição salva.
             request.extra.remove(REDACTED_DRAFT);
-            any_redacted |= missing.unfilled(&request);
             recovered.push(Recovered {
                 draft_id: draft.id,
                 slot,
                 collection_id: draft.collection_id,
                 request,
-            });
-        }
-        if any_redacted {
-            notice = Some(match notice {
-                Some(existing) => format!("{existing} {RECOVERED_REDACTED_NOTICE}"),
-                None => RECOVERED_REDACTED_NOTICE.to_owned(),
             });
         }
         (recovered, notice)
