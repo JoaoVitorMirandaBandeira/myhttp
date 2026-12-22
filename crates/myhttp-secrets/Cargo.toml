@@ -2,6 +2,7 @@
 name = "myhttp-secrets"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 # O `oo7` e o `ashpd` aceitam um só runtime por compilação. O motor usa tokio. A janela
