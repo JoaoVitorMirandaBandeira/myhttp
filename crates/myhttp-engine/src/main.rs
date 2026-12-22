@@ -210,7 +210,17 @@ fn prepare_with_secrets(
             }))
         })
         .map_err(|error| error.to_string())?;
-    let redactor = Redactor::new(secrets.values().map(|value| value.expose().to_owned()));
+    // Um cabeçalho guardado inteiro traz o esquema; o token sozinho também precisa ser mascarado.
+    let redactor = Redactor::new(secrets.values().flat_map(|value| {
+        let value = value.expose();
+        let token = value
+            .split_once(' ')
+            .filter(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic")
+            })
+            .map(|(_, token)| token.trim().to_owned());
+        std::iter::once(value.to_owned()).chain(token)
+    }));
     for (_, value) in &mut request.headers {
         if let Ok(text) = value.to_str()
             && redactor.redact_text(text) != text

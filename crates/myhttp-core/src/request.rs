@@ -274,6 +274,7 @@ fn parse_pairs(
     separator: char,
     field: &'static str,
     strict: bool,
+    replaced: Option<&str>,
     resolve_field: &mut impl FnMut(&str, &str) -> Result<String, PrepareError>,
 ) -> Result<Vec<(String, String)>, PrepareError> {
     text.lines()
@@ -295,10 +296,16 @@ fn parse_pairs(
                 value
             };
             let location = format!("{field}, linha {}", index + 1);
-            Ok((
-                resolve_field(name, &location)?,
-                resolve_field(value, &location)?,
-            ))
+            let name = resolve_field(name, &location)?;
+            // O que a autenticação vai substituir é descartado depois: o valor nem é resolvido.
+            let value = if replaced
+                .is_some_and(|other| !name.is_empty() && name.eq_ignore_ascii_case(other))
+            {
+                String::new()
+            } else {
+                resolve_field(value, &location)?
+            };
+            Ok((name, value))
         })
         .collect()
 }
@@ -350,16 +357,30 @@ fn resolve_fields(
         Some(method) => Some((method, parse_url(&address)?)),
         None => None,
     };
-    let mut pairs = |text: &str, separator, field| {
-        parse_pairs(text, separator, field, preparing, &mut resolve_field)
+    // O nome da API key no header é necessário antes de ler os cabeçalhos.
+    let api_header = match auth_type {
+        AuthType::ApiHeader => Some(resolve_field(auth_name, "autenticação")?),
+        _ => None,
     };
-    let mut headers = pairs(&request.headers, ':', "cabeçalhos")?;
-    let mut query = pairs(&request.params, '=', "parâmetros")?;
+    let replaced = match auth_type {
+        AuthType::Bearer | AuthType::Basic => Some("Authorization"),
+        _ => api_header.as_deref(),
+    };
+    let mut pairs = |text: &str, separator, field, replaced: Option<&str>| {
+        parse_pairs(
+            text,
+            separator,
+            field,
+            preparing,
+            replaced,
+            &mut resolve_field,
+        )
+    };
+    let mut headers = pairs(&request.headers, ':', "cabeçalhos", replaced)?;
+    let mut query = pairs(&request.params, '=', "parâmetros", None)?;
     let auth_name = match auth_type {
-        AuthType::Basic | AuthType::ApiHeader | AuthType::ApiQuery => {
-            resolve_field(auth_name, "autenticação")?
-        }
-        _ => String::new(),
+        AuthType::Basic | AuthType::ApiQuery => resolve_field(auth_name, "autenticação")?,
+        _ => api_header.unwrap_or_default(),
     };
     if preparing && auth_type == AuthType::ApiQuery && auth_name.is_empty() {
         return Err(PrepareError::ApiKey);
@@ -381,6 +402,7 @@ fn resolve_fields(
                 '=',
                 "corpo do formulário",
                 preparing,
+                None,
                 &mut resolve_field,
             )?),
             "application/x-www-form-urlencoded",

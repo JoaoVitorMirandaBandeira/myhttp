@@ -120,36 +120,80 @@ pub fn sanitize_workspace_for_export(document: &Value) -> SanitizedExport {
         &mut sanitized,
         "workspace",
         &mut export,
-        &mut Vec::new(),
+        &mut ApiKeyNames::default(),
         collections,
     );
     export.document = sanitized;
     export
 }
 
-fn api_headers(fields: &Map<String, Value>) -> impl Iterator<Item = String> {
+pub(crate) const API_HEADER_RULE: &str = "API key no header";
+const API_QUERY_RULE: &str = "API key na URL";
+
+/// Nomes definidos pelas regras de API key em vigor no ponto visitado.
+#[derive(Default)]
+struct ApiKeyNames {
+    headers: Vec<String>,
+    query: Vec<String>,
+}
+
+/// Nomes definidos por regras do tipo `rule` no próprio escopo e nas pastas dele. Com a pasta de
+/// uma requisição, das pastas contam só as ancestrais; sem ela, todas.
+pub(crate) fn rule_names(
+    fields: &Map<String, Value>,
+    rule: &str,
+    request_folder: Option<&str>,
+) -> impl Iterator<Item = String> {
     let folders = fields
         .get("folders")
         .and_then(Value::as_array)
         .into_iter()
-        .flatten();
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(move |folder| {
+            request_folder.is_none_or(|request| {
+                let path = folder.get("path").and_then(Value::as_str);
+                path.is_some_and(|path| is_ancestor_folder(path, request))
+            })
+        });
     std::iter::once(fields)
-        .chain(folders.filter_map(Value::as_object))
-        .filter(|scope| scope.get("auth_type").and_then(Value::as_str) == Some("API key no header"))
+        .chain(folders)
+        .filter(move |scope| scope.get("auth_type").and_then(Value::as_str) == Some(rule))
         .filter_map(|scope| scope.get("auth_name")?.as_str())
         .map(|name| name.trim().to_owned())
+}
+
+/// Mesma comparação de caminho que o envio faz em `myhttp-core` (`request.rs`).
+fn is_ancestor_folder(path: &str, request_folder: &str) -> bool {
+    !path.is_empty()
+        && request_folder
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" / "))
+}
+
+/// Nomes que um rascunho pode herdar: os da coleção dele ou, sem vínculo confiável, os de todas.
+pub(crate) fn draft_rule_names(
+    draft: &Map<String, Value>,
+    collections: &[Value],
+    rule: &str,
+) -> Vec<String> {
+    let id = draft.get("collection_id").and_then(Value::as_str);
+    let known = id.is_some() && collections.iter().any(|c| c["id"].as_str() == id);
+    collections
+        .iter()
+        .filter(|c| !known || c["id"].as_str() == id)
+        .filter_map(Value::as_object)
+        .flat_map(|fields| rule_names(fields, rule, None))
+        .collect()
 }
 
 fn sanitize_document(
     node: &mut Value,
     location: &str,
     export: &mut SanitizedExport,
-    custom_headers: &mut Vec<String>,
+    names: &mut ApiKeyNames,
     collections: &[Value],
 ) {
-    if let Value::Object(fields) = node {
-        sanitize_query_fields(fields, location, export);
-    }
     match node {
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
@@ -157,76 +201,103 @@ fn sanitize_document(
                     item,
                     &format!("{location}[{index}]"),
                     export,
-                    custom_headers,
+                    names,
                     collections,
                 );
             }
         }
         Value::Object(fields) => {
-            let inherited = custom_headers.len();
-            custom_headers.extend(api_headers(fields));
+            let (inherited_headers, inherited_query) = (names.headers.len(), names.query.len());
+            // Cada requisição da coleção herda só das pastas ancestrais dela.
+            let mut request_names: Vec<ApiKeyNames> = fields
+                .get("requests")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|request| {
+                    let folder = request["folder"].as_str().unwrap_or_default();
+                    let inherit = |inherited: &[String], rule: &str| -> Vec<String> {
+                        let own = rule_names(fields, rule, Some(folder));
+                        inherited.iter().cloned().chain(own).collect()
+                    };
+                    ApiKeyNames {
+                        headers: inherit(&names.headers, API_HEADER_RULE),
+                        query: inherit(&names.query, API_QUERY_RULE),
+                    }
+                })
+                .collect();
+            names
+                .headers
+                .extend(rule_names(fields, API_HEADER_RULE, None));
+            names.query.extend(rule_names(fields, API_QUERY_RULE, None));
             if fields.contains_key("request") {
-                let id = fields.get("collection_id").and_then(Value::as_str);
-                // Sem vínculo confiável, proteja as chaves de todas as coleções.
-                let known = id.is_some() && collections.iter().any(|c| c["id"].as_str() == id);
-                custom_headers.extend(
-                    collections
-                        .iter()
-                        .filter(|c| !known || c["id"].as_str() == id)
-                        .filter_map(Value::as_object)
-                        .flat_map(api_headers),
-                );
+                names
+                    .headers
+                    .extend(draft_rule_names(fields, collections, API_HEADER_RULE));
+                names
+                    .query
+                    .extend(draft_rule_names(fields, collections, API_QUERY_RULE));
             }
+            sanitize_query_fields(fields, &names.query, location, export);
             for (key, value) in fields {
                 let location = format!("{location}.{key}");
                 match key.as_str() {
                     "variables" => {
                         if let Some(variables) = value.as_object_mut() {
                             for (name, variable) in variables {
+                                let location = format!("{location}.{name}");
                                 sanitize_value(
                                     variable,
                                     is_sensitive_variable_name(name),
-                                    &format!("{location}.{name}"),
+                                    &location,
                                     export,
                                 );
+                                // Uma URL base guardada em variável também pode levar a senha.
+                                if let Value::String(text) = variable
+                                    && let Some(stripped) = strip_userinfo(text)
+                                {
+                                    *text = stripped;
+                                    record_removal(&location, export);
+                                }
                             }
                         }
                     }
-                    "headers" => sanitize_headers(value, custom_headers, &location, export),
+                    "requests" if !request_names.is_empty() => {
+                        let requests = value.as_array_mut().into_iter().flatten();
+                        for (index, (request, names)) in
+                            requests.zip(&mut request_names).enumerate()
+                        {
+                            let location = format!("{location}[{index}]");
+                            sanitize_document(request, &location, export, names, collections);
+                        }
+                    }
+                    "headers" => sanitize_headers(value, &names.headers, &location, export),
                     "auth_value" | "token" | "password" | "api_key" => {
                         sanitize_value(value, true, &location, export);
                     }
-                    _ => sanitize_document(value, &location, export, custom_headers, collections),
+                    _ => sanitize_document(value, &location, export, names, collections),
                 }
             }
-            custom_headers.truncate(inherited);
+            names.headers.truncate(inherited_headers);
+            names.query.truncate(inherited_query);
         }
         _ => {}
     }
 }
 
-/// Esvazia parâmetros sensíveis de `params` e de `url`, sem recodificar o restante.
+/// Esvazia parâmetros sensíveis de `params` e de `url`, e tira a credencial da autoridade da URL,
+/// sem recodificar o restante.
 fn sanitize_query_fields(
     fields: &mut Map<String, Value>,
+    auth_names: &[String],
     location: &str,
     export: &mut SanitizedExport,
 ) {
-    let auth_name = fields
-        .get("auth_type")
-        .and_then(Value::as_str)
-        .filter(|kind| *kind == "API key na URL")
-        .and_then(|_| fields.get("auth_name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned);
-    let auth_name = auth_name.as_deref();
-
     if let Some(Value::String(params)) = fields.get_mut("params") {
         let location = format!("{location}.params");
         let lines: Vec<String> = params
             .split('\n')
-            .map(|line| sanitize_pair(line, false, auth_name, &location, export))
+            .map(|line| sanitize_pair(line, false, auth_names, &location, export))
             .collect();
         *params = lines.join("\n");
     }
@@ -236,7 +307,7 @@ fn sanitize_query_fields(
         let mut query_part = |query: &str, in_fragment: bool| {
             let pairs: Vec<String> = query
                 .split('&')
-                .map(|pair| sanitize_pair(pair, in_fragment, auth_name, &location, export))
+                .map(|pair| sanitize_pair(pair, in_fragment, auth_names, &location, export))
                 .collect();
             pairs.join("&")
         };
@@ -253,15 +324,39 @@ fn sanitize_query_fields(
             sanitized.push('#');
             sanitized.push_str(&query_part(fragment, true));
         }
+        if let Some(stripped) = strip_userinfo(&sanitized) {
+            sanitized = stripped;
+            record_removal(&location, export);
+        }
         *url = sanitized;
     }
+}
+
+/// Devolve a URL sem `usuario:senha@`, ou `None` quando não há o que remover. Credenciais
+/// escritas como `{{variaveis}}` ficam.
+fn strip_userinfo(url: &str) -> Option<String> {
+    let head = &url[..url.find(['?', '#']).unwrap_or(url.len())];
+    let start = head.find("://")? + 3;
+    let authority = head[start..].split('/').next()?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    // Sem senha, o próprio usuário costuma ser o token.
+    let credential = match userinfo.split_once(':') {
+        Some((_, password)) if !password.is_empty() => password,
+        Some((user, _)) => user,
+        None => userinfo,
+    };
+    if is_only_variables(credential) {
+        return None;
+    }
+    let host = start + userinfo.len() + 1;
+    Some(format!("{}{}", &url[..start], &url[host..]))
 }
 
 /// Trata um `nome=valor`, mantendo o nome como foi escrito.
 fn sanitize_pair(
     pair: &str,
     in_fragment: bool,
-    auth_name: Option<&str>,
+    auth_names: &[String],
     location: &str,
     export: &mut SanitizedExport,
 ) -> String {
@@ -273,7 +368,7 @@ fn sanitize_pair(
         Some((_, after_route)) if in_fragment => after_route,
         _ => name,
     };
-    if is_sensitive_query_name(checked, auth_name) {
+    if is_sensitive_query_name(checked, auth_names) {
         if is_header_reference(&percent_decode(value)) {
             export.preserved_references += 1;
         // Sem decodificar: o preparo do envio trata `%7B%7Bx%7D%7D` como texto literal.
@@ -285,14 +380,16 @@ fn sanitize_pair(
     pair.to_owned()
 }
 
-fn is_sensitive_query_name(raw: &str, auth_name: Option<&str>) -> bool {
+fn is_sensitive_query_name(raw: &str, auth_names: &[String]) -> bool {
     // `# ` marca uma linha desativada.
     let name = raw.trim().trim_start_matches('#').trim();
     let decoded = percent_decode(name);
     [name, decoded.trim()].into_iter().any(|name| {
         is_sensitive_variable_name(name)
             || is_sensitive_header_name(name)
-            || auth_name.is_some_and(|custom| name.eq_ignore_ascii_case(custom))
+            || auth_names
+                .iter()
+                .any(|custom| !custom.is_empty() && name.eq_ignore_ascii_case(custom))
     })
 }
 
@@ -342,18 +439,12 @@ fn sanitize_headers(
     location: &str,
     export: &mut SanitizedExport,
 ) {
-    let is_sensitive = |name: &str| {
-        is_sensitive_header_name(name)
-            || custom_headers
-                .iter()
-                .any(|custom| name.trim().eq_ignore_ascii_case(custom))
-    };
+    let is_sensitive = |name: &str| is_sensitive_header(name, custom_headers);
     match headers {
         Value::String(text) => {
             let mut sanitized = Vec::new();
             for line in text.lines() {
-                let header = line.trim().strip_prefix("# ").unwrap_or(line);
-                let Some((name, raw)) = header.split_once(':') else {
+                let Some((name, raw)) = split_header_line(line) else {
                     if !line.trim().is_empty() {
                         record_removal(location, export);
                     }
@@ -401,7 +492,21 @@ fn sanitize_headers(
     }
 }
 
-fn is_header_reference(raw: &str) -> bool {
+/// Separa `Nome: valor`, inclusive em linha desativada com `#`.
+pub(crate) fn split_header_line(line: &str) -> Option<(&str, &str)> {
+    let (name, value) = line.split_once(':')?;
+    Some((name.trim().trim_start_matches('#').trim(), value.trim()))
+}
+
+/// Cabeçalho conhecido como sensível ou nomeado por uma regra "API key no header".
+pub(crate) fn is_sensitive_header(name: &str, custom_headers: &[String]) -> bool {
+    is_sensitive_header_name(name)
+        || custom_headers
+            .iter()
+            .any(|custom| name.trim().eq_ignore_ascii_case(custom))
+}
+
+pub(crate) fn is_header_reference(raw: &str) -> bool {
     let raw = raw.trim();
     SecretRef::parse(raw).is_ok()
         || raw.split_once(' ').is_some_and(|(scheme, reference)| {

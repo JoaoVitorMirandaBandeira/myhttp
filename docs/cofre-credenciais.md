@@ -26,8 +26,10 @@ O fluxo em duas etapas evita sobrescrever credenciais sem revisão prévia:
 
 1. **`plan_workspace_migration`** (`myhttp-engine --workspace <arquivo> secrets plan`):
    - Lê o JSON (v1 ou v2) sem modificá-lo;
-   - Identifica valores de `auth_value` em texto claro, inclusive os guardados em regras inativas, e variáveis com nomes sensíveis (`token`, `secret`, `password`, `senha`, `api_key` etc.) em coleções, pastas, ambientes, requisições e rascunhos. Referências simples como `{{token}}` continuam apontando para a variável do escopo ativo.
-   - Exibe uma prévia mascarada e uma referência ilustrativa;
+   - Identifica valores de `auth_value` em texto claro, inclusive os guardados em regras inativas, e variáveis com nomes sensíveis (`token`, `secret`, `password`, `senha`, `api_key` etc.) em coleções, pastas, ambientes, requisições e rascunhos.
+   - Identifica, em `headers` de requisições e rascunhos, os cabeçalhos sensíveis da lista abaixo e os nomeados por regras "API key no header", inclusive em linhas desativadas com `#`. O valor inteiro vai para o cofre (em `Authorization: Bearer xyz`, `Bearer xyz`) e a referência ocupa o lugar dele no próprio cabeçalho.
+   - Não propõe valores que tenham qualquer `{{variável}}`, como `{{prefixo}}-{{token}}`: o envio precisa continuar expandindo o texto, e quem deve ser migrado são as variáveis que o formam. Só são propostas as que têm nome sensível, e a parte literal de um valor como `abc{{x}}` continua no arquivo.
+   - Exibe uma prévia mascarada (sem nenhum trecho do valor nos cabeçalhos) e uma referência ilustrativa;
    - Detecta arquivos de backup adjacentes (`.v1.bak` e `.bak`) e emite `BackupGuidance` explicando que backups antigos preservam valores em texto claro e orientando validação e limpeza segura após a migração.
 2. **`apply_workspace_migration`**:
    - Adquire o lock exclusivo `workspace.json.lock` (`0600`);
@@ -38,4 +40,11 @@ O fluxo em duas etapas evita sobrescrever credenciais sem revisão prévia:
 
 - `SecretValue` usa `zeroize::Zeroizing<String>` e imprime apenas `SecretValue([REDACTED])` em `Debug`.
 - `Redactor` remove ocorrências de segredos resolvidos em textos e mascara cabeçalhos sensíveis (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Api-Key`, `X-Auth-Token`) preservando apenas o esquema (`Bearer [REDACTED]`).
-- `sanitize_workspace_for_export` (`myhttp-engine --workspace <arquivo> secrets sanitize-export`) remove valores de autenticação, variáveis e cabeçalhos reconhecidos como sensíveis, inclusive em rascunhos. A exportação preserva referências válidas.
+- `sanitize_workspace_for_export` (`myhttp-engine --workspace <arquivo> secrets sanitize-export`) remove valores de autenticação, variáveis e cabeçalhos reconhecidos como sensíveis, inclusive em rascunhos. Em `params` e na URL, esvazia os parâmetros sensíveis e os nomeados por regras "API key na URL" da requisição, das pastas ancestrais ou da coleção (em rascunhos, de qualquer pasta da coleção). O mesmo alcance vale para "API key no header", aqui e na migração. Também remove `usuario:senha@` de URLs em `url` e em variáveis, salvo quando a senha é formada só por `{{variáveis}}`. A exportação preserva referências válidas.
+
+## Limites
+
+- O corpo da requisição não é migrado nem limpo na exportação, porque não há como distinguir credencial de dado.
+- A migração só lê `headers` em texto, o formato que o envio usa, e não propõe credenciais escritas em `params` ou na URL.
+- Nomes de API key escritos como `{{variável}}` em `auth_name` não são expandidos ao procurar cabeçalhos e parâmetros.
+- Uma senha com `/`, `?` ou `#` sem codificação torna a URL inválida e não é reconhecida pela exportação.

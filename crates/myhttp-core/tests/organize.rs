@@ -960,6 +960,61 @@ fn create_folder_rejects_listed_path_with_blank_segment() {
 }
 
 #[test]
+fn request_and_folder_operations_keep_the_spaces_of_existing_folders() {
+    let mut ws = ws_with_folders(&[("fx", "X")], vec![req("r1", "R1", "")]);
+    let c2 = ws.create_collection("C2").unwrap();
+    ws.create_request(&c2, " A ", req("seed", "Seed", ""))
+        .unwrap();
+    // A pasta ainda não existia: o nome digitado é normalizado.
+    assert_eq!(ws.collections[1].requests[0].folder, "A");
+    ws.collections[1].requests[0].folder = " A / B ".into();
+    // Mesmo que uma requisição antiga cite " ", texto em branco continua indicando a raiz.
+    ws.create_request(&c2, "", req("branco", "Branco", ""))
+        .unwrap();
+    ws.collections[1].requests[1].folder = " ".into();
+
+    // Pasta listada, ancestral listado e subpasta nova sob ele.
+    for (typed, expected) in [
+        (" A / B ", " A / B "),
+        (" A", " A"),
+        (" A /  Nova ", " A / Nova"),
+        (" Outra ", "Outra"),
+        (" ", ""),
+        ("   ", ""),
+    ] {
+        let id = ws.create_request(&c2, typed, req("", "N", "")).unwrap();
+        let created = ws.collections[1].requests.iter().find(|r| r.id == id);
+        assert_eq!(created.unwrap().folder, expected, "{typed:?}");
+
+        ws.move_request("r1", &c2, typed, None).unwrap();
+        let moved = ws.collections[1].requests.iter().find(|r| r.id == "r1");
+        assert_eq!(moved.unwrap().folder, expected, "{typed:?}");
+    }
+
+    ws.move_folder("fx", &c2, Some(" A".into()), None).unwrap();
+    assert!(
+        ws.collections[1]
+            .folders
+            .iter()
+            .any(|f| f.id == "fx" && f.path == " A / X")
+    );
+    ws.create_folder(&c2, " A / Declarada ").unwrap();
+    assert!(
+        ws.collections[1]
+            .folders
+            .iter()
+            .any(|f| f.path == " A / Declarada")
+    );
+
+    let before = ws.clone();
+    assert_eq!(
+        ws.move_folder("fx", &c2, Some(" A /  ".into()), None),
+        Err(OrganizeError::EmptyName)
+    );
+    assert_eq!(ws, before);
+}
+
+#[test]
 fn deleting_collection_keeps_draft_of_request_moved_elsewhere() {
     let mut ws = ws();
     let c2 = ws.create_collection("C2").unwrap();

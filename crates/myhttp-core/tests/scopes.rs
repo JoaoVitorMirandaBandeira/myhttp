@@ -276,6 +276,49 @@ fn inspection_reports_variable_errors_even_in_unfinished_headers() {
 }
 
 #[test]
+fn preparation_skips_headers_replaced_by_authentication() {
+    let mut ws = workspace();
+    let secret = |raw: &str| {
+        assert!(!raw.contains("antigo"), "cabeçalho substituído resolvido");
+        Ok(None)
+    };
+    ws.collections[0].requests[0].headers =
+        "authorization: myhttp-secret://env/antigo\nAuthorization: {{ausente}}".into();
+    let prepared = ws.prepare_with_secrets("r", secret).unwrap();
+    assert_eq!(prepared.headers.len(), 1);
+    assert_eq!(prepared.headers[0].1, "Bearer sintetico-local");
+    assert!(ws.inspect("r").is_ok());
+
+    let req = &mut ws.collections[0].requests[0];
+    req.auth_type = AuthType::Basic;
+    req.auth_name = "usuario".into();
+    req.auth_value = "nova".into();
+    assert_eq!(
+        ws.prepare_with_secrets("r", secret).unwrap().headers.len(),
+        1
+    );
+
+    // O nome da API key pode vir de uma variável.
+    let req = &mut ws.collections[0].requests[0];
+    req.variables.insert("chave".into(), "X-Chave".into());
+    req.auth_type = AuthType::ApiHeader;
+    req.auth_name = "{{chave}}".into();
+    req.headers = "x-chave: {{ausente}}\n{{chave}}: myhttp-secret://env/antigo".into();
+    let prepared = ws.prepare_with_secrets("r", secret).unwrap();
+    assert_eq!(prepared.headers.len(), 1);
+    assert_eq!(prepared.headers[0].1, "nova");
+
+    // Sem substituição, o cabeçalho continua sendo resolvido.
+    let req = &mut ws.collections[0].requests[0];
+    req.auth_type = AuthType::None;
+    req.headers = "Authorization: {{ausente}}".into();
+    assert!(matches!(
+        ws.prepare("r"),
+        Err(PrepareError::Undefined { .. })
+    ));
+}
+
+#[test]
 fn preparation_rejects_invalid_targets_before_resolving_auth() {
     let mut ws = workspace();
     ws.collections[0].folders[0].auth_value = "myhttp-secret://keyring/credencial".into();
