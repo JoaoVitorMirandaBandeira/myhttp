@@ -39,7 +39,8 @@ pub struct OAuthConfig {
 }
 
 impl OAuthConfig {
-    pub(crate) fn validate(&self) -> Result<(), OAuthError> {
+    /// Recusa o que [`crate::OAuthSession::new`] recusaria, sem criar a sessão.
+    pub fn validate(&self) -> Result<(), OAuthError> {
         validate_endpoint(&self.token_url, "token")?;
         if let Flow::AuthorizationCode { authorization_url } = &self.flow {
             validate_endpoint(authorization_url, "autorização")?;

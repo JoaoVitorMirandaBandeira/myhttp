@@ -113,6 +113,26 @@ fn sending_uses_the_precedence_and_authentication_of_the_core() {
 }
 
 #[test]
+fn sensitive_variables_are_listed_wherever_they_are_sent() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    // Marcada como secreta, com nome comum e usada num corpo.
+    let variables = &mut screen.environment.as_mut().unwrap().variables;
+    let host = variables
+        .iter_mut()
+        .find(|variable| variable.name == "host");
+    host.unwrap().secret = true;
+    let mut post = tab(&store, 0);
+    post.form.method = "POST".into();
+    post.form.body_kind = BodyKind::Raw;
+    post.form.raw = "{\"nota\": \"{{host}}\"}".into();
+    let prepared = store.prepare(&post, &screen).ok().unwrap();
+    assert!(prepared.secrets.contains(&"ambiente.test".to_owned()));
+    // `cracha` vem da autenticação herdada da coleção.
+    assert!(prepared.secrets.contains(&"abc".to_owned()));
+}
+
+#[test]
 fn variables_of_the_request_win_over_the_environment() {
     let (_dir, mut store) = scoped();
     let mut next = store.workspace().clone();
@@ -129,6 +149,58 @@ fn variables_of_the_request_win_over_the_environment() {
     let inspected = store.inspect(&tab(&store, 0), &screen(&store)).unwrap();
     assert_eq!(used(&inspected, "base").origin, "Requisição");
     assert_eq!(used(&inspected, "base").overrides, ["Coleção Primeira"]);
+}
+
+#[test]
+fn a_saved_invalid_name_only_blocks_the_requests_that_use_it() {
+    let (_dir, mut store) = scoped();
+    let mut next = store.workspace().clone();
+    let variables = &mut next.environments[0].variables;
+    variables.insert("a\"b".into(), "x".into());
+    variables.insert(" solto ".into(), "y".into());
+    variables.insert(String::new(), "sem nome".into());
+    variables.insert("via".into(), "{{a\"b}}".into());
+    store.write(next).unwrap();
+
+    let screen = screen(&store);
+    assert!(store.prepare(&tab(&store, 0), &screen).is_ok());
+
+    for reference in ["{{a\"b}}", "{{via}}", "{{solto}}"] {
+        let mut edit = tab(&store, 0);
+        edit.form.headers = vec![Row::new("X-Uso", reference)];
+        let error = refusal(&store, &edit, &screen);
+        assert!(
+            error.detail.contains("Nome de variável inválido"),
+            "{reference}: {}",
+            error.detail
+        );
+        let inspected = store.inspect(&edit, &screen).unwrap();
+        assert!(inspected.errors.contains(&error.detail), "{reference}");
+    }
+
+    // Digitado na tela e ainda não salvo, continua recusado.
+    let mut typed = screen.clone();
+    let variables = &mut typed.environment.as_mut().unwrap().variables;
+    variables.push(Variable {
+        name: "novo\"".into(),
+        value: "z".into(),
+        enabled: true,
+        secret: false,
+    });
+    assert!(store.prepare(&tab(&store, 0), &typed).is_err());
+
+    // Salvar o ambiente também continua recusando.
+    let mut form = screen.environment.unwrap();
+    form.name = "Outro nome".into();
+    let error = store
+        .save_environment(Some(0), &form, Active::Keep)
+        .unwrap_err();
+    assert!(error.contains("sem nome"), "{error}");
+    form.variables.retain(|variable| !variable.name.is_empty());
+    let error = store
+        .save_environment(Some(0), &form, Active::Keep)
+        .unwrap_err();
+    assert!(error.contains("Nome de variável inválido"), "{error}");
 }
 
 #[test]

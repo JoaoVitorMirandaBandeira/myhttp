@@ -21,10 +21,11 @@ use regex::{Captures, Regex};
 #[cfg(test)]
 use super::vault::Prepared;
 use super::{
-    Edit, EnvForm, NodeRef, ScopeForm, Store, apply_scope, collect_variables, drafts, new_request,
-    query_pairs, scope_target,
+    Edit, EnvForm, NodeRef, ScopeForm, Store, apply_scope, collect_variables, drafts, env_form,
+    new_request, query_pairs, scope_target,
     scopes::Variables,
     upload::{UploadPreview, build_upload_preview},
+    variable_name_error,
     vault::{FROM_VAULT, Outgoing, from_vault},
 };
 use crate::{auth_response::known_scheme, demo::SendError};
@@ -115,6 +116,8 @@ pub struct Scopes {
     /// Pasta e variáveis próprias da requisição.
     request: Request,
     secrets: HashSet<String>,
+    /// Nomes inválidos já salvos no ambiente; só impedem o envio de quem os usa.
+    invalid: HashSet<String>,
 }
 
 impl Store {
@@ -181,12 +184,41 @@ impl Store {
             ..Workspace::default()
         };
         let mut secrets = HashSet::new();
+        let mut invalid = HashSet::new();
         if let Some(form) = &screen.environment {
             let enabled = || form.variables.iter().filter(|variable| variable.enabled);
-            let variables = collect_variables(
-                enabled().map(|variable| (variable.name.as_str(), variable.value.as_str())),
+            let saved_names: HashSet<String> = self
+                .workspace()
+                .environments
+                .iter()
+                .flat_map(|environment| env_form(environment).variables)
+                .map(|variable| variable.name)
+                .collect();
+            // Um nome inválido ainda não salvo continua recusado logo aqui.
+            let (old, rows): (Vec<_>, Vec<_>) = enabled().partition(|variable| {
+                // A linha em branco do editor não é uma variável.
+                !(variable.name.is_empty() && variable.value.is_empty())
+                    && variable_name_error(&variable.name).is_some()
+                    && saved_names.contains(&variable.name)
+            });
+            let in_environment = |error| format!("Ambiente \"{}\": {error}", form.name);
+            let mut variables = collect_variables(
+                rows.iter()
+                    .map(|variable| (variable.name.as_str(), variable.value.as_str())),
             )
-            .map_err(|error| format!("Ambiente \"{}\": {error}", form.name))?;
+            .map_err(in_environment)?;
+            for variable in old {
+                if variables
+                    .insert(variable.name.clone(), variable.value.clone())
+                    .is_some()
+                {
+                    return Err(in_environment(format!(
+                        "A variável \"{}\" está repetida.",
+                        variable.name
+                    )));
+                }
+                invalid.insert(variable.name.clone());
+            }
             secrets.extend(
                 enabled()
                     .filter(|variable| variable.secret)
@@ -204,6 +236,7 @@ impl Store {
             workspace,
             request,
             secrets,
+            invalid,
         })
     }
 
@@ -237,12 +270,23 @@ impl Store {
                 detail,
             })?;
         let (auth, auth_name, auth_value) = scopes.auth(&request);
+        let mut effective = request.clone();
+        effective.auth_value.clone_from(&auth_value);
+        let secrets = scopes.secret_values(&effective);
+        let workspace = scopes.with(request);
+        if let Some(detail) = scopes.invalid_used(&workspace) {
+            return Err(SendError {
+                title: "Requisição não enviada",
+                detail,
+            });
+        }
         Ok(Outgoing {
-            workspace: scopes.with(request),
+            workspace,
             auth,
             auth_name,
             auth_value,
             rows: edit.form.multipart.clone(),
+            secrets,
         })
     }
 
@@ -385,6 +429,47 @@ impl Scopes {
         let mut workspace = self.workspace.clone();
         workspace.collections[0].requests = vec![request];
         workspace
+    }
+
+    /// Recusa de um nome inválido do ambiente que a requisição usa, direta ou indiretamente.
+    /// Quem diz o que é usado, e qual definição vence, é o núcleo.
+    fn invalid_used(&self, workspace: &Workspace) -> Option<String> {
+        if self.invalid.is_empty() {
+            return None;
+        }
+        let name = match workspace.inspect(PREVIEW_ID) {
+            Ok(inspection) => inspection
+                .variables
+                .iter()
+                .find(|(name, scopes)| {
+                    self.invalid.contains(**name)
+                        && matches!(scopes.first(), Some(Scope::Environment(_)))
+                })
+                .map(|(name, _)| (*name).to_owned()),
+            // O núcleo procura o nome sem os espaços das pontas.
+            Err(PrepareError::Undefined { name, .. }) => self
+                .invalid
+                .iter()
+                .find(|invalid| invalid.trim() == name)
+                .cloned(),
+            Err(_) => None,
+        }?;
+        let environment = &workspace.environments.first()?.name;
+        variable_name_error(&name).map(|error| format!("Ambiente \"{environment}\": {error}"))
+    }
+
+    fn secret_values(&self, request: &Request) -> Vec<String> {
+        let mut probe = blank(request);
+        probe.url = "http://localhost/".to_owned();
+        probe.body_type = BodyType::Text;
+        let mut probe = self.with(probe);
+        self.sensitive(Some(request))
+            .into_iter()
+            .filter_map(|name| {
+                resolve_text(&mut probe, format!("{{{{{name}}}}}"), |_: &str| Ok(None))
+            })
+            .filter(|value| !value.is_empty())
+            .collect()
     }
 
     fn variable_maps(&mut self) -> impl Iterator<Item = &mut Variables> {
@@ -774,6 +859,11 @@ impl Scopes {
         let mut errors: Vec<String> = Vec::new();
         for probe in probes {
             let workspace = self.with(probe);
+            if let Some(error) = self.invalid_used(&workspace)
+                && !errors.contains(&error)
+            {
+                errors.push(error);
+            }
             match workspace.inspect(PREVIEW_ID) {
                 Ok(inspection) => {
                     for (name, scopes) in inspection.variables {

@@ -1,0 +1,479 @@
+//! Retrato já mascarado da requisição enviada. A janela guarda só este retrato, nunca a
+//! requisição preparada nem as credenciais.
+
+use http::header::{AUTHORIZATION, CONTENT_TYPE, PROXY_AUTHORIZATION};
+use myhttp_core::PreparedRequest;
+use serde_json::Value;
+use url::Url;
+
+use crate::{
+    auth_response::{known_scheme, masker},
+    store::{MASK, sensitive_name},
+};
+
+/// Quanto do corpo enviado é mostrado.
+pub const MAX_SENT_BODY_BYTES: usize = 64 * 1024;
+
+pub struct Redactor {
+    matcher: Box<dyn Fn(&str) -> String + Send + Sync>,
+    /// Variáveis secretas curtas demais para o filtro: o texto que as contém é todo omitido.
+    short_secrets: Vec<String>,
+    /// Credenciais curtas demais para o filtro, comparadas com o valor inteiro.
+    short_credentials: Vec<String>,
+    /// Em minúsculas, como o `url` deixa o domínio.
+    host_secrets: Vec<String>,
+}
+
+impl Redactor {
+    pub fn new(secrets: &[String], credentials: &[String]) -> Self {
+        let short = |values: &[String]| {
+            values
+                .iter()
+                .filter(|value| (1..4).contains(&value.trim().chars().count()))
+                .cloned()
+                .collect()
+        };
+        let mut all: Vec<String> = secrets.iter().chain(credentials).cloned().collect();
+        // Um segredo que é uma URL chega dividido: o que vem depois do domínio também conta.
+        let parts: Vec<String> = all
+            .iter()
+            .filter_map(|secret| Url::parse(secret).ok())
+            .filter(Url::has_host)
+            .flat_map(|url| {
+                [
+                    Some(url.path()).filter(|path| *path != "/"),
+                    url.query(),
+                    url.fragment(),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+            })
+            .collect();
+        all.extend(parts);
+        let long_credentials = credentials
+            .iter()
+            .filter(|value| value.trim().chars().count() >= 4);
+        Self {
+            matcher: Box::new(masker(&all)),
+            short_secrets: short(secrets),
+            short_credentials: short(credentials),
+            host_secrets: secrets
+                .iter()
+                .chain(long_credentials)
+                .map(|value| value.trim().to_lowercase())
+                .filter(|value| !value.is_empty())
+                .collect(),
+        }
+    }
+
+    pub fn text(&self, value: &str) -> String {
+        if self.short_credentials.iter().any(|short| short == value)
+            || self
+                .short_secrets
+                .iter()
+                .any(|short| value.contains(short.as_str()))
+        {
+            return MASK.to_owned();
+        }
+        (self.matcher)(value)
+    }
+
+    /// Valor de um campo com nome: o nome de credencial basta para ocultá-lo.
+    fn named(&self, name: &str, value: &str) -> String {
+        if sensitive_name(name) && !value.is_empty() {
+            MASK.to_owned()
+        } else {
+            self.text(value)
+        }
+    }
+
+    /// Pares `nome=valor` de uma query, fragmento ou corpo de formulário.
+    fn pairs(&self, encoded: &str) -> String {
+        // Antes de dividir e decodificar: um segredo pode conter `&`, `+` ou `%`.
+        (self.matcher)(encoded)
+            .split('&')
+            .map(|pair| {
+                let Some((name, value)) = url::form_urlencoded::parse(pair.as_bytes()).next()
+                else {
+                    return String::new();
+                };
+                let Some((raw_name, raw_value)) = pair.split_once('=') else {
+                    return if self.text(&name) == name {
+                        pair.to_owned()
+                    } else {
+                        MASK.to_owned()
+                    };
+                };
+                let shown_name = if self.text(&name) == name {
+                    raw_name
+                } else {
+                    MASK
+                };
+                let shown_value =
+                    if self.named(&name, &value) == value && self.text(raw_value) == raw_value {
+                        raw_value
+                    } else {
+                        MASK
+                    };
+                format!("{shown_name}={shown_value}")
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    fn path(&self, path: &str) -> String {
+        // O filtro vê o caminho inteiro, como foi escrito e decodificado; os segredos curtos,
+        // cada segmento.
+        let filtered = (self.matcher)(path);
+        let decoded = percent_decode(&filtered);
+        let whole = (self.matcher)(&decoded);
+        let segments: Vec<String> = whole.split('/').map(|part| self.text(part)).collect();
+        let shown = segments.join("/");
+        if filtered == path && shown == decoded {
+            path.to_owned()
+        } else if shown.starts_with('/') {
+            shown
+        } else {
+            // A máscara cobriu a barra inicial, que separa o domínio.
+            format!("/{shown}")
+        }
+    }
+
+    pub fn url(&self, url: &Url) -> String {
+        let mut shown = format!("{}://", url.scheme());
+        if !url.username().is_empty() || url.password().is_some() {
+            shown.push_str(MASK);
+            shown.push('@');
+        }
+        if let Some(host) = url.host_str() {
+            let hidden = self.text(host) != host
+                || self
+                    .host_secrets
+                    .iter()
+                    .any(|secret| host.contains(secret.as_str()));
+            shown.push_str(if hidden { MASK } else { host });
+        }
+        if let Some(port) = url.port() {
+            shown.push_str(&format!(":{port}"));
+        }
+        shown.push_str(&self.path(url.path()));
+        if let Some(query) = url.query() {
+            shown.push('?');
+            shown.push_str(&self.pairs(query));
+        }
+        if let Some(fragment) = url.fragment() {
+            shown.push('#');
+            shown.push_str(&self.pairs(fragment));
+        }
+        shown
+    }
+
+    fn body(&self, text: &str, form: bool) -> String {
+        if serde_json::from_str::<Value>(text).is_ok() {
+            // O filtro vem antes da leitura, que mudaria a forma de um segredo com escapes ou
+            // com um trecho de JSON.
+            return serde_json::from_str::<Value>(&(self.matcher)(text))
+                .and_then(|value| serde_json::to_string_pretty(&self.json(&value)))
+                .unwrap_or_else(|_| {
+                    "Corpo JSON omitido: não foi possível mascará-lo com segurança.".to_owned()
+                });
+        }
+        if form {
+            self.pairs(text)
+        } else {
+            self.text(text)
+        }
+    }
+
+    fn json(&self, value: &Value) -> Value {
+        match value {
+            Value::Null => Value::Null,
+            Value::Bool(_) | Value::Number(_) => {
+                let text = value.to_string();
+                if self.text(&text) == text {
+                    value.clone()
+                } else {
+                    Value::String(MASK.to_owned())
+                }
+            }
+            Value::String(text) => Value::String(self.text(text)),
+            Value::Array(items) => Value::Array(items.iter().map(|item| self.json(item)).collect()),
+            Value::Object(entries) => Value::Object(
+                entries
+                    .iter()
+                    .map(|(key, item)| {
+                        let empty = item.is_null() || item.as_str() == Some("");
+                        let item = if sensitive_name(key) && !empty {
+                            Value::String(MASK.to_owned())
+                        } else {
+                            self.json(item)
+                        };
+                        (self.text(key), item)
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
+pub struct SentRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    /// Ausente quando nada foi enviado no corpo.
+    pub body: Option<String>,
+    pub body_clipped: bool,
+}
+
+impl SentRequest {
+    pub fn new(request: &PreparedRequest, redactor: &Redactor) -> Self {
+        let headers = request
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let text = String::from_utf8_lossy(value.as_bytes());
+                let authorization = *name == AUTHORIZATION || *name == PROXY_AUTHORIZATION;
+                let shown = if text.is_empty() {
+                    String::new()
+                } else if value.is_sensitive() || sensitive_name(name.as_str()) {
+                    match text
+                        .split_once(' ')
+                        .and_then(|(scheme, _)| known_scheme(scheme).filter(|_| authorization))
+                    {
+                        Some(scheme) => format!("{scheme} {MASK}"),
+                        None => MASK.to_owned(),
+                    }
+                } else {
+                    redactor.text(&text)
+                };
+                (name.as_str().to_owned(), shown)
+            })
+            .collect();
+        let form = request.headers.iter().any(|(name, value)| {
+            *name == CONTENT_TYPE
+                && value
+                    .as_bytes()
+                    .to_ascii_lowercase()
+                    .starts_with(b"application/x-www-form-urlencoded")
+        });
+        let mut body = request.body.as_deref().map(|bytes| {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return format!("Corpo binário de {} bytes.", bytes.len());
+            };
+            // A máscara vem antes do corte: um segredo na borda não sobra pela metade.
+            redactor.body(text, form)
+        });
+        let mut body_clipped = false;
+        if let Some(body) = &mut body
+            && body.len() > MAX_SENT_BODY_BYTES
+        {
+            body.truncate(body.floor_char_boundary(MAX_SENT_BODY_BYTES));
+            body_clipped = true;
+        }
+        Self {
+            method: request.method.as_str().to_owned(),
+            url: redactor.url(&request.url),
+            headers,
+            body,
+            body_clipped,
+        }
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| text.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{HeaderName, HeaderValue};
+
+    fn request(url: &str, headers: &[(&str, &str)], body: Option<&str>) -> PreparedRequest {
+        PreparedRequest {
+            method: http::Method::POST,
+            url: url.parse().unwrap(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                        HeaderValue::from_str(value).unwrap(),
+                    )
+                })
+                .collect(),
+            body: body.map(|body| body.as_bytes().to_vec()),
+        }
+    }
+
+    fn owned(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn secrets_leave_the_url_headers_and_json_body() {
+        let redactor = Redactor::new(&owned(&["valor/muito secreto"]), &[]);
+        let sent = SentRequest::new(
+            &request(
+                "http://ana:senha123@localhost:8080/a/valor%2Fmuito%20secreto?token=abc&x=1#access_token=zz",
+                &[
+                    ("authorization", "Bearer abcdef"),
+                    ("cookie", "s=1"),
+                    ("x-echo", "valor/muito secreto"),
+                    ("accept", "application/json"),
+                ],
+                Some(r#"{"password":"literal","nota":"valor/muito secreto","n":2}"#),
+            ),
+            &redactor,
+        );
+        assert_eq!(
+            sent.url,
+            "http://••••@localhost:8080/a/••••?token=••••&x=1#access_token=••••"
+        );
+        assert_eq!(
+            sent.headers,
+            [
+                ("authorization".to_owned(), "Bearer ••••".to_owned()),
+                ("cookie".to_owned(), MASK.to_owned()),
+                ("x-echo".to_owned(), MASK.to_owned()),
+                ("accept".to_owned(), "application/json".to_owned()),
+            ]
+        );
+        let body: Value = serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"password": MASK, "nota": MASK, "n": 2})
+        );
+    }
+
+    #[test]
+    fn short_credentials_hide_whole_values_without_hiding_unrelated_text() {
+        let redactor = Redactor::new(&[], &owned(&["k9"]));
+        let sent = SentRequest::new(
+            &request(
+                "http://localhost/k9/ok9?chave=k9&outra=ok9",
+                &[("content-type", "application/x-www-form-urlencoded")],
+                Some("chave=k9&nome=Ana"),
+            ),
+            &redactor,
+        );
+        assert_eq!(sent.url, "http://localhost/••••/ok9?chave=••••&outra=ok9");
+        assert_eq!(sent.body.as_deref(), Some("chave=••••&nome=Ana"));
+
+        // O domínio chega em minúsculas.
+        let redactor = Redactor::new(&owned(&["InquilinoX"]), &[]);
+        let url = "http://InquilinoX.exemplo.test/".parse().unwrap();
+        assert_eq!(redactor.url(&url), "http://••••/");
+
+        // Uma variável secreta curta esconde o texto que a contém.
+        let redactor = Redactor::new(&owned(&["k9"]), &[]);
+        assert_eq!(redactor.text("pin=k9;"), MASK);
+        assert_eq!(redactor.text("outro"), "outro");
+    }
+
+    #[test]
+    fn secrets_are_found_before_the_url_is_split_or_decoded() {
+        for (secret, url, shown) in [
+            (
+                "ab+cd/ef==",
+                "http://localhost/?k=ab+cd/ef==",
+                "http://localhost/?k=••••",
+            ),
+            (
+                "abc%2Fdef",
+                "http://localhost/p/abc%2Fdef?k=abc%2Fdef",
+                "http://localhost/p/••••?k=••••",
+            ),
+            (
+                "sv=1&sig=abc",
+                "http://localhost/?sv=1&sig=abc",
+                "http://localhost/?••••",
+            ),
+            (
+                "https://hooks.exemplo.test/services/T0/XYZ",
+                "https://hooks.exemplo.test/services/T0/XYZ",
+                "https://hooks.exemplo.test/••••",
+            ),
+        ] {
+            let redactor = Redactor::new(&owned(&[secret]), &[]);
+            assert_eq!(redactor.url(&url.parse().unwrap()), shown, "{secret}");
+        }
+    }
+
+    #[test]
+    fn secrets_are_found_in_json_as_it_was_sent() {
+        let sent = |secret: &str, body: &str| {
+            SentRequest::new(
+                &request("http://localhost/", &[], Some(body)),
+                &Redactor::new(&owned(&[secret]), &[]),
+            )
+            .body
+            .unwrap()
+        };
+        let escaped = sent(r"linha\nsigilosa", r#"{"a":"linha\nsigilosa"}"#);
+        assert!(!escaped.contains("sigilosa"), "{escaped}");
+
+        let fragment = r#""usuario":"ana","chave":"xyz""#;
+        let body = sent(fragment, &format!("{{{fragment}}}"));
+        assert!(!body.contains("ana") && !body.contains("xyz"), "{body}");
+
+        // Um número secreto deixa o texto ilegível como JSON: nada do corpo é mostrado.
+        let body = sent("98765", r#"{"pin":98765,"password":"literal"}"#);
+        assert!(
+            !body.contains("98765") && !body.contains("literal"),
+            "{body}"
+        );
+
+        let form = SentRequest::new(
+            &request(
+                "http://localhost/",
+                &[("content-type", "Application/X-WWW-Form-Urlencoded")],
+                Some("senha=literal"),
+            ),
+            &Redactor::new(&[], &[]),
+        );
+        assert_eq!(form.body.as_deref(), Some("senha=••••"));
+    }
+
+    #[test]
+    fn the_body_is_masked_before_it_is_cut() {
+        let secret = "segredo-na-borda";
+        let text = format!("{}{secret}fim", "a".repeat(MAX_SENT_BODY_BYTES - 6));
+        let sent = SentRequest::new(
+            &request("http://localhost/", &[], Some(&text)),
+            &Redactor::new(&owned(&[secret]), &[]),
+        );
+        let body = sent.body.unwrap();
+        assert!(sent.body_clipped);
+        assert!(body.len() <= MAX_SENT_BODY_BYTES);
+        assert!(!body.contains("seg"));
+
+        let sent = SentRequest::new(
+            &request("http://localhost/", &[], None),
+            &Redactor::new(&[], &[]),
+        );
+        assert_eq!(sent.body, None);
+        assert_eq!(sent.url, "http://localhost/");
+    }
+}

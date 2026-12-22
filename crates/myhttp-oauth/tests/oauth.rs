@@ -412,6 +412,62 @@ async fn renova_antes_de_vencer_e_mantem_o_refresh() {
 }
 
 #[tokio::test]
+async fn renew_pede_outro_token_com_o_atual_ainda_valido() {
+    let provider = Provider::start(|index, _| match index {
+        0 => tokens("acesso-1", Some("renovacao-1"), 3600),
+        1 => tokens("acesso-2", None, 3600),
+        _ => tokens("acesso-3", None, 3600),
+    })
+    .await;
+    let cancel = CancellationToken::new();
+    let harness = Harness::new(provider.code_config());
+    harness.authorize().await.unwrap();
+
+    let renewed = harness.session.renew(&cancel).await.unwrap();
+    assert_eq!(renewed.expose(), "acesso-2");
+    assert_eq!(provider.requests()[1].form["grant_type"], "refresh_token");
+
+    let credentials = Harness::new(provider.credentials_config());
+    assert_eq!(credentials.token().await.unwrap(), "acesso-3");
+    credentials.session.renew(&cancel).await.unwrap();
+    assert_eq!(provider.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn renew_sem_refresh_pede_o_navegador_e_mantem_o_token() {
+    let provider = Provider::start(|_, _| tokens("acesso-1", None, 3600)).await;
+    let harness = Harness::new(provider.code_config());
+    harness.authorize().await.unwrap();
+
+    let error = harness.session.renew(&CancellationToken::new()).await;
+    assert!(matches!(error, Err(OAuthError::NeedsAuthorization(_))));
+    assert_eq!(harness.token().await.unwrap(), "acesso-1");
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn settled_espera_a_renovacao_cujo_chamador_desistiu() {
+    let provider = Provider::start(|_, _| Reply {
+        delay: Duration::from_millis(150),
+        ..tokens("acesso-1", None, 3600)
+    })
+    .await;
+    let harness = Harness::new(provider.credentials_config());
+    let cancel = CancellationToken::new();
+    let (result, ()) = tokio::join!(harness.session.renew(&cancel), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    assert_eq!(result.unwrap_err(), OAuthError::Cancelled);
+    assert_eq!(harness.session.metadata().access_token, None);
+    harness.session.settled().await;
+    assert_eq!(
+        harness.stored(harness.session.metadata().access_token),
+        "acesso-1"
+    );
+}
+
+#[tokio::test]
 async fn chamadas_simultaneas_fazem_uma_renovacao() {
     // Validade menor que a margem: quem esperou não pode renovar de novo.
     let provider = Provider::start(|_, _| Reply {

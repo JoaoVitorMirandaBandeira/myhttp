@@ -1,6 +1,9 @@
 //! Referências ao cofre no envio, com as mesmas regras do comando `send` do motor.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use myhttp_core::{PrepareError, PreparedField, PreparedRequest, PreparedUpload, Workspace};
 use myhttp_secrets::{
@@ -24,16 +27,21 @@ pub fn from_vault(value: &str) -> bool {
     value.contains(SECRET_REF_PREFIX)
 }
 
+/// Um só para o envio e o OAuth: o que fica em memória com o cofre fechado vale para os
+/// dois. Nunca é descartado, porque o cofre do Linux tem um runtime próprio.
+pub fn shared_vault() -> Result<Arc<SecretResolver>, SecretError> {
+    static VAULT: Mutex<Option<Arc<SecretResolver>>> = Mutex::new(None);
+    let mut vault = VAULT.lock().unwrap_or_else(PoisonError::into_inner);
+    let resolver = match &mut *vault {
+        Some(resolver) => resolver,
+        empty => empty.insert(Arc::new(SecretResolver::system()?)),
+    };
+    Ok(Arc::clone(resolver))
+}
+
 /// O cofre do sistema, aberto só na primeira referência. A leitura pode bloquear.
 pub fn system_vault() -> impl FnMut(&SecretRef) -> Result<SecretValue, SecretError> {
-    let mut resolver = None;
-    move |reference| {
-        let resolver = match &mut resolver {
-            Some(resolver) => resolver,
-            empty => empty.insert(SecretResolver::system()?),
-        };
-        resolver.resolve(reference)
-    }
+    |reference| shared_vault()?.resolve(reference)
 }
 
 pub fn simulated_vault(_: &SecretRef) -> Result<SecretValue, SecretError> {
@@ -49,6 +57,8 @@ pub struct Outgoing {
     pub(super) auth_value: String,
     /// Linhas do multipart na tela, para o erro citar a linha certa.
     pub(super) rows: Vec<MultipartRow>,
+    /// Valor das variáveis sensíveis, sem os do cofre. Só para mascarar o que se mostra.
+    pub(super) secrets: Vec<String>,
 }
 
 pub struct Prepared {
@@ -57,6 +67,8 @@ pub struct Prepared {
     pub auth: EffectiveAuth,
     /// O que o painel de 401 e 403 mascara, inclusive tudo o que veio do cofre.
     pub credentials: Vec<String>,
+    /// Valor das variáveis sensíveis, onde quer que apareçam. Só para mascarar o que se mostra.
+    pub secrets: Vec<String>,
     /// Apaga de um texto os valores lidos do cofre.
     pub redactor: Redactor,
 }
@@ -139,6 +151,7 @@ impl Outgoing {
             upload,
             auth: self.auth.clone(),
             credentials,
+            secrets: self.secrets.clone(),
             redactor,
         })
     }
