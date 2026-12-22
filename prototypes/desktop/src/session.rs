@@ -263,22 +263,12 @@ impl Workbench {
             Some((collection, request)) => {
                 let saved =
                     self.store.workspace().collections[collection].requests[request].clone();
-                // A posição na lista é o que as inscrições e o histórico guardam.
+                // A posição na lista é o que as inscrições guardam.
                 self.drafts[id] = Draft::new(id, Some((collection, request)), &saved, window, cx);
             }
             None => self.drafts[id].removed = true,
         }
         cx.notify();
-    }
-
-    /// Reabre uma aba citada pelo histórico.
-    pub fn reopen(&mut self, id: usize, cx: &mut Context<Self>) {
-        if self.drafts[id].removed {
-            self.save_error = Some("Essa requisição não existe mais.".to_owned());
-            cx.notify();
-        } else {
-            self.select(id, cx);
-        }
     }
 
     /// Grava uma mudança na árvore e ajusta as abas. Devolve o item criado.

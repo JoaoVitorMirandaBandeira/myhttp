@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
 use myhttp_core::PreparedRequest;
+use myhttp_history::Outcome;
 use myhttp_transport::{
     CancelHandle, ErrorKind, HttpRuntime, TransportClient, TransportError, TransportOptions,
 };
@@ -9,22 +10,42 @@ use crate::demo::{Exchange, SendError};
 
 static HTTP: OnceLock<Result<(HttpRuntime, TransportClient), TransportError>> = OnceLock::new();
 
-pub async fn send(request: PreparedRequest, cancel: CancelHandle) -> Result<Exchange, SendError> {
-    let (runtime, client) = HTTP
+/// O resultado para a tela e o desfecho para o histórico, que precisa da categoria da falha.
+pub async fn send(
+    request: PreparedRequest,
+    cancel: CancelHandle,
+) -> (Outcome, Result<Exchange, SendError>) {
+    let client = HTTP
         .get_or_init(|| {
             Ok((
                 HttpRuntime::new()?,
                 TransportClient::new(TransportOptions::default())?,
             ))
         })
-        .as_ref()
-        .map_err(transport_error)?;
-    runtime
+        .as_ref();
+    let (runtime, client) = match client {
+        Ok(client) => client,
+        Err(error) => return failure(error),
+    };
+    let response = runtime
         .spawn_send(client.clone(), request, cancel)
         .recv_async()
-        .await
-        .map(Exchange::from_http)
-        .map_err(|error| transport_error(&error))
+        .await;
+    match response {
+        Ok(response) => {
+            let outcome = Outcome::Response {
+                status: response.status,
+                version: response.version,
+                size: response.body.len() as u64,
+            };
+            (outcome, Ok(Exchange::from_http(response)))
+        }
+        Err(error) => failure(&error),
+    }
+}
+
+fn failure(error: &TransportError) -> (Outcome, Result<Exchange, SendError>) {
+    (Outcome::Failure(error.kind()), Err(transport_error(error)))
 }
 
 fn transport_error(error: &TransportError) -> SendError {
