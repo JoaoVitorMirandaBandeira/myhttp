@@ -13,17 +13,24 @@ use std::{
 use http::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
 use myhttp_core::{
     AuthType, BodyType, Collection, Environment, PrepareError, PreparedRequest, Request, Scope,
-    Workspace,
+    Upload, UploadField, Workspace, read_pair_lines,
 };
+use myhttp_secrets::is_sensitive_variable_name;
 use regex::{Captures, Regex};
 
+#[cfg(test)]
+use super::vault::Prepared;
 use super::{
     Edit, EnvForm, NodeRef, ScopeForm, Store, apply_scope, collect_variables, drafts, env_form,
-    new_request, query_pairs, scope_target, scopes::Variables, variable_name_error,
+    new_request, query_pairs, scope_target,
+    scopes::Variables,
+    upload::{UploadPreview, build_upload_preview},
+    variable_name_error,
+    vault::{FROM_VAULT, Outgoing, from_vault},
 };
 use crate::{auth_response::known_scheme, demo::SendError};
 
-const PREVIEW_ID: &str = "previa";
+pub(super) const PREVIEW_ID: &str = "previa";
 pub const MASK: &str = "••••";
 
 /// O que está na tela e ainda pode não estar no arquivo.
@@ -37,32 +44,11 @@ pub struct Screen {
     pub scopes: Vec<(NodeRef, ScopeForm)>,
 }
 
-// Mesmos nomes e prefixo de `myhttp-secrets`, que o desktop não pode incluir: ele liga o
-// `oo7` com tokio e o GPUI usa async-io.
-pub(super) const SECRET_REF_PREFIX: &str = "myhttp-secret://";
-const SENSITIVE_PARTS: [&str; 16] = [
-    "token",
-    "secret",
-    "segredo",
-    "password",
-    "senha",
-    "passwd",
-    "api_key",
-    "api-key",
-    "apikey",
-    "auth",
-    "credential",
-    "private_key",
-    "client_secret",
-    "access_key",
-    "bearer",
-    "cookie",
-];
-
 /// Nome de variável, cabeçalho ou parâmetro cujo valor costuma ser credencial.
 pub fn sensitive_name(name: &str) -> bool {
-    let name = name.trim().to_ascii_lowercase();
-    SENSITIVE_PARTS.iter().any(|part| name.contains(part))
+    // A regra do cofre é para variáveis: cabeçalhos usam hífen e há também os cookies.
+    let name = name.to_ascii_lowercase().replace('-', "_");
+    is_sensitive_variable_name(&name) || name.contains("cookie")
 }
 
 /// A mesma expressão do núcleo.
@@ -76,6 +62,14 @@ pub fn sensitive_header<'a>(name: &str, value: impl Fn(&str) -> Option<&'a str>)
         value(capture[1].trim()).map_or_else(|| capture[0].to_owned(), str::to_owned)
     });
     resolved.contains("{{") || sensitive_name(&resolved)
+}
+
+/// Linhas ativas e a posição de cada uma; as desativadas não são resolvidas no envio.
+fn active_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    // O separador não muda o que está desativado.
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| read_pair_lines(line, '=').any(|pair| pair.enabled))
 }
 
 /// Nomes referenciados num texto.
@@ -103,12 +97,8 @@ pub struct EffectiveAuth {
     pub origin: String,
     /// Pasta ou coleção que a define.
     pub node: Option<NodeRef>,
-}
-
-pub struct PreparedSend {
-    pub request: PreparedRequest,
-    pub auth: EffectiveAuth,
-    pub credentials: Vec<String>,
+    /// Um texto da regra é uma referência escrita direto nele.
+    pub from_vault: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -117,13 +107,14 @@ pub struct Inspected {
     /// Referências ausentes ou circulares, com campo e variável.
     pub errors: Vec<String>,
     pub auth: EffectiveAuth,
+    pub upload: Option<UploadPreview>,
 }
 
 /// Os escopos de uma requisição, como estão na tela.
 #[derive(Clone)]
 pub struct Scopes {
     /// Uma coleção sem requisições e o ambiente ativo.
-    workspace: Workspace,
+    pub(super) workspace: Workspace,
     /// Pasta e variáveis próprias da requisição.
     request: Request,
     secrets: HashSet<String>,
@@ -259,7 +250,11 @@ impl Store {
     }
 
     /// A requisição que a aba gravaria, e os escopos dela.
-    fn edited_scopes(&self, edit: &Edit, screen: &Screen) -> Result<(Scopes, Request), String> {
+    pub(super) fn edited_scopes(
+        &self,
+        edit: &Edit,
+        screen: &Screen,
+    ) -> Result<(Scopes, Request), String> {
         let request = self.edited(edit)?;
         let scopes = self.scopes(
             edit.slot,
@@ -270,15 +265,40 @@ impl Store {
         Ok((scopes, request))
     }
 
-    /// Prepara o envio pelo núcleo. O que o formulário não representa não é enviado.
-    pub fn prepare(&self, edit: &Edit, screen: &Screen) -> Result<PreparedSend, SendError> {
+    /// Monta o que será enviado. O que o formulário não representa não é enviado.
+    pub fn outgoing(&self, edit: &Edit, screen: &Screen) -> Result<Outgoing, SendError> {
         let (scopes, request) = self
             .edited_scopes(edit, screen)
             .map_err(|detail| SendError {
                 title: "Requisição não enviada",
                 detail,
             })?;
-        scopes.prepare(request)
+        let (auth, auth_name, auth_value) = scopes.auth(&request);
+        let workspace = scopes.with(request);
+        if let Some(detail) = scopes.invalid_used(&workspace) {
+            return Err(SendError {
+                title: "Requisição não enviada",
+                detail,
+            });
+        }
+        Ok(Outgoing {
+            workspace,
+            auth,
+            auth_name,
+            auth_value,
+            rows: edit.form.multipart.clone(),
+        })
+    }
+
+    /// Prepara com um cofre falso e vazio: nenhum teste toca o cofre real.
+    #[cfg(test)]
+    pub fn prepare(&self, edit: &Edit, screen: &Screen) -> Result<Prepared, SendError> {
+        use myhttp_secrets::{MapEnv, MemorySecretStore, SecretResolver};
+
+        let vault =
+            SecretResolver::new(Box::new(MemorySecretStore::new()), Box::<MapEnv>::default());
+        self.outgoing(edit, screen)?
+            .prepare(|reference| vault.resolve(reference))
     }
 
     pub fn inspect(&self, edit: &Edit, screen: &Screen) -> Result<Inspected, String> {
@@ -287,19 +307,102 @@ impl Store {
     }
 }
 
-fn send_error(error: PrepareError) -> SendError {
+pub(super) fn send_error(error: PrepareError) -> SendError {
     let title = match &error {
         PrepareError::Undefined { .. } => "Variável não definida",
         PrepareError::VariableCycle { .. } => "Referência circular",
         PrepareError::Url => "URL inválida",
         PrepareError::Header => "Cabeçalho inválido",
-        PrepareError::Secret(_) => "Credencial não suportada",
+        PrepareError::Secret(_) => "Credencial indisponível",
         _ => "Requisição não enviada",
     };
     SendError {
         title,
         detail: error.to_string(),
     }
+}
+
+/// Os valores de credencial do que foi preparado, para o painel de 401 e 403 mascarar.
+/// Marca como sensíveis os cabeçalhos com nome de credencial.
+pub(super) fn collect_credentials(
+    outgoing: &Outgoing,
+    prepared: &mut PreparedRequest,
+    secret: &mut impl FnMut(&str) -> Result<Option<String>, PrepareError>,
+) -> Vec<String> {
+    let kind = outgoing.auth.kind;
+    let request = &outgoing.workspace.collections[0].requests[0];
+    let mut credentials = Vec::new();
+    let auth_query = match kind {
+        AuthType::Basic | AuthType::ApiQuery => {
+            let mut probe = blank(request);
+            probe.url = "http://localhost/".to_owned();
+            probe.body_type = BodyType::Text;
+            let mut workspace = outgoing.workspace.clone();
+            workspace.collections[0].requests = vec![probe];
+            let name = resolve_text(&mut workspace, outgoing.auth_name.clone(), &mut *secret);
+            if kind == AuthType::Basic {
+                credentials.extend(name);
+                let value = outgoing.auth_value.clone();
+                credentials.extend(resolve_text(&mut workspace, value, secret));
+                None
+            } else {
+                name
+            }
+        }
+        _ => None,
+    };
+    for (name, value) in &mut prepared.headers {
+        let api_key = kind == AuthType::ApiHeader && value.is_sensitive();
+        // O transporte não repassa os marcados a outra origem num redirecionamento.
+        if sensitive_name(name.as_str()) {
+            value.set_sensitive(true);
+        }
+        if !value.is_sensitive() {
+            continue;
+        }
+        let value = String::from_utf8_lossy(value.as_bytes());
+        if !api_key && (*name == AUTHORIZATION || *name == PROXY_AUTHORIZATION) {
+            let value = value.trim();
+            let parameter = match value.split_once(char::is_whitespace) {
+                Some((_, parameter)) => parameter,
+                // Só o esquema, com o token vazio: não há credencial.
+                None if known_scheme(value).is_some() => continue,
+                None => value,
+            };
+            credentials.push(parameter.trim().to_owned());
+        } else if !api_key && *name == COOKIE {
+            credentials.extend(value.split(';').filter_map(|pair| {
+                let (_, value) = pair.split_once('=')?;
+                Some(value.trim().trim_matches('"').to_owned())
+            }));
+        } else {
+            credentials.push(value.into_owned());
+        }
+    }
+    let mut collect_parameters = |encoded: &str, auth_param: Option<&str>| {
+        for (name, value, raw) in encoded.split('&').filter_map(|pair| {
+            let (_, raw) = pair.split_once('=')?;
+            let (name, value) = url::form_urlencoded::parse(pair.as_bytes()).next()?;
+            Some((name, value, raw))
+        }) {
+            if sensitive_name(&name) || Some(name.as_ref()) == auth_param {
+                if raw != value && value.trim().chars().count() >= 4 {
+                    credentials.push(raw.to_owned());
+                }
+                credentials.push(value.into_owned());
+            }
+        }
+    };
+    collect_parameters(
+        prepared.url.query().unwrap_or_default(),
+        auth_query.as_deref(),
+    );
+    if request.body_type == BodyType::Form
+        && let Some(body) = &prepared.body
+    {
+        collect_parameters(&String::from_utf8_lossy(body), None);
+    }
+    credentials
 }
 
 /// Uma requisição sem nenhum texto, na pasta e com as variáveis da original.
@@ -312,6 +415,7 @@ fn blank(request: &Request) -> Request {
         params: String::new(),
         body_type: BodyType::None,
         body: String::new(),
+        upload: None,
         auth_type: AuthType::None,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -354,104 +458,6 @@ impl Scopes {
         variable_name_error(&name).map(|error| format!("Ambiente \"{environment}\": {error}"))
     }
 
-    fn prepare(&self, request: Request) -> Result<PreparedSend, SendError> {
-        let (auth, auth_name, auth_value) = self.auth(&request);
-        let workspace = self.with(request);
-        if let Some(detail) = self.invalid_used(&workspace) {
-            return Err(SendError {
-                title: "Requisição não enviada",
-                detail,
-            });
-        }
-        let mut prepared = workspace
-            .prepare_with_secrets(PREVIEW_ID, |text| {
-                if text.contains(SECRET_REF_PREFIX) {
-                    // Sem o cofre, a referência seria enviada como texto.
-                    Err(PrepareError::Secret(
-                        "esta janela ainda não lê o cofre; envie pela linha de comando.".to_owned(),
-                    ))
-                } else {
-                    Ok(None)
-                }
-            })
-            .map_err(send_error)?;
-        let request = &workspace.collections[0].requests[0];
-        let mut credentials = Vec::new();
-        let auth_query = match auth.kind {
-            AuthType::Basic | AuthType::ApiQuery => {
-                let mut probe = blank(request);
-                probe.url = "http://localhost/".to_owned();
-                probe.body_type = BodyType::Text;
-                let mut probe = self.with(probe);
-                let name = resolve_text(&mut probe, auth_name);
-                if auth.kind == AuthType::Basic {
-                    credentials.extend(name);
-                    credentials.extend(resolve_text(&mut probe, auth_value));
-                    None
-                } else {
-                    name
-                }
-            }
-            _ => None,
-        };
-        for (name, value) in &mut prepared.headers {
-            let api_key = auth.kind == AuthType::ApiHeader && value.is_sensitive();
-            // O transporte não repassa os marcados a outra origem num redirecionamento.
-            if sensitive_name(name.as_str()) {
-                value.set_sensitive(true);
-            }
-            if !value.is_sensitive() {
-                continue;
-            }
-            let value = String::from_utf8_lossy(value.as_bytes());
-            if !api_key && (*name == AUTHORIZATION || *name == PROXY_AUTHORIZATION) {
-                let value = value.trim();
-                let parameter = match value.split_once(char::is_whitespace) {
-                    Some((_, parameter)) => parameter,
-                    // Só o esquema, com o token vazio: não há credencial.
-                    None if known_scheme(value).is_some() => continue,
-                    None => value,
-                };
-                credentials.push(parameter.trim().to_owned());
-            } else if !api_key && *name == COOKIE {
-                credentials.extend(value.split(';').filter_map(|pair| {
-                    let (_, value) = pair.split_once('=')?;
-                    Some(value.trim().trim_matches('"').to_owned())
-                }));
-            } else {
-                credentials.push(value.into_owned());
-            }
-        }
-        let mut collect_parameters = |encoded: &str, auth_param: Option<&str>| {
-            for (name, value, raw) in encoded.split('&').filter_map(|pair| {
-                let (_, raw) = pair.split_once('=')?;
-                let (name, value) = url::form_urlencoded::parse(pair.as_bytes()).next()?;
-                Some((name, value, raw))
-            }) {
-                if sensitive_name(&name) || Some(name.as_ref()) == auth_param {
-                    if raw != value && value.trim().chars().count() >= 4 {
-                        credentials.push(raw.to_owned());
-                    }
-                    credentials.push(value.into_owned());
-                }
-            }
-        };
-        collect_parameters(
-            prepared.url.query().unwrap_or_default(),
-            auth_query.as_deref(),
-        );
-        if request.body_type == BodyType::Form
-            && let Some(body) = &prepared.body
-        {
-            collect_parameters(&String::from_utf8_lossy(body), None);
-        }
-        Ok(PreparedSend {
-            request: prepared,
-            auth,
-            credentials,
-        })
-    }
-
     fn variable_maps(&mut self) -> impl Iterator<Item = &mut Variables> {
         let collection = &mut self.workspace.collections[0];
         std::iter::once(&mut self.request.variables)
@@ -492,11 +498,11 @@ impl Scopes {
 
     /// Variáveis marcadas como secretas, com nome de credencial ou usadas num campo
     /// sensível, e tudo o que elas referenciam.
-    fn sensitive(&self, request: Option<&Request>) -> HashSet<String> {
+    pub(super) fn sensitive(&self, request: Option<&Request>) -> HashSet<String> {
         let collection = &self.workspace.collections[0];
         let mut names = self.secrets.clone();
         for (name, value) in self.definitions() {
-            if sensitive_name(name) || value.contains(SECRET_REF_PREFIX) {
+            if sensitive_name(name) || from_vault(value) {
                 names.insert(name.clone());
             }
         }
@@ -526,8 +532,19 @@ impl Scopes {
                 .chain(query_pairs(&request.url));
             // Só resolve as variáveis se algum nome usar uma.
             let values = LazyCell::new(|| self.values(false, None));
+            let upload_pairs = match &request.upload {
+                Some(Upload::Multipart { fields }) => fields
+                    .iter()
+                    .filter_map(|field| match field {
+                        UploadField::Text { name, value } => Some((name.as_str(), value.as_str())),
+                        UploadField::File { .. } => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
             fields.extend(
                 pairs
+                    .chain(upload_pairs)
                     .filter(|(name, _)| {
                         sensitive_header(name, |variable| values.get(variable).map(String::as_str))
                     })
@@ -551,13 +568,18 @@ impl Scopes {
     /// Valor final de cada variável que resolve, para destacar e prever o texto na tela.
     pub fn values(&self, masked: bool, request: Option<&Request>) -> HashMap<String, String> {
         let mut scopes = self.clone();
-        if masked {
-            let sensitive = self.sensitive(request);
-            for variables in scopes.variable_maps() {
-                for (name, value) in variables {
-                    if sensitive.contains(name) {
-                        *value = MASK.to_owned();
-                    }
+        let sensitive = if masked {
+            self.sensitive(request)
+        } else {
+            HashSet::new()
+        };
+        for variables in scopes.variable_maps() {
+            for (name, value) in variables {
+                // A prévia nunca lê o cofre, nem quando mostra os valores.
+                if from_vault(value) {
+                    *value = FROM_VAULT.to_owned();
+                } else if sensitive.contains(name) {
+                    *value = MASK.to_owned();
                 }
             }
         }
@@ -570,7 +592,8 @@ impl Scopes {
         names
             .into_iter()
             .filter_map(|name| {
-                let value = resolve_text(&mut workspace, format!("{{{{{name}}}}}"))?;
+                let text = format!("{{{{{name}}}}}");
+                let value = resolve_text(&mut workspace, text, |_| Ok(None))?;
                 Some((name, value))
             })
             .collect()
@@ -612,6 +635,7 @@ impl Scopes {
             kind: AuthType::None,
             origin: "nenhum escopo define uma regra".to_owned(),
             node: None,
+            from_vault: false,
         };
         if let Ok(inspection) = workspace.inspect(PREVIEW_ID) {
             auth.kind = inspection.auth_type;
@@ -632,14 +656,23 @@ impl Scopes {
             _ => (&request.auth_name, &request.auth_value),
         };
         let (name, value) = (name.clone(), value.clone());
+        auth.from_vault = match auth.kind {
+            AuthType::None | AuthType::Inherit => false,
+            AuthType::Bearer => from_vault(&value),
+            _ => from_vault(&name) || from_vault(&value),
+        };
         (auth, name, value)
     }
 
     /// Regra em vigor quando a requisição usa o tipo dado, mesmo que o resto do
-    /// formulário não possa ser gravado.
-    pub fn rule(&self, kind: AuthType) -> EffectiveAuth {
+    /// formulário não possa ser gravado. Os textos da própria requisição são os de
+    /// `edited`; sem ela, ficam vazios, para não descrever o que já saiu da tela.
+    pub fn rule(&self, kind: AuthType, edited: Option<&Request>) -> EffectiveAuth {
         let mut request = self.request.clone();
         request.auth_type = kind;
+        (request.auth_name, request.auth_value) = edited.map_or_else(Default::default, |edited| {
+            (edited.auth_name.clone(), edited.auth_value.clone())
+        });
         self.auth(&request).0
     }
 
@@ -656,12 +689,12 @@ impl Scopes {
             }
         };
         field(&request.url, &|probe, reference| probe.url = reference);
-        for (index, line) in request.headers.lines().enumerate() {
+        for (index, line) in active_lines(&request.headers) {
             field(line, &|probe, reference| {
                 probe.headers = format!("{}h:{reference}", "\n".repeat(index));
             });
         }
-        for (index, line) in request.params.lines().enumerate() {
+        for (index, line) in active_lines(&request.params) {
             field(line, &|probe, reference| {
                 probe.params = format!("{}p={reference}", "\n".repeat(index));
             });
@@ -679,7 +712,7 @@ impl Scopes {
         match request.body_type {
             BodyType::None => {}
             BodyType::Form => {
-                for (index, line) in request.body.lines().enumerate() {
+                for (index, line) in active_lines(&request.body) {
                     field(line, &|probe, reference| {
                         probe.body_type = BodyType::Form;
                         probe.body = format!("{}k={reference}", "\n".repeat(index));
@@ -691,10 +724,123 @@ impl Scopes {
                 probe.body = reference;
             }),
         }
+        if let Some(upload) = &request.upload {
+            match upload {
+                Upload::File { path } => {
+                    field(path, &|probe, reference| {
+                        probe.body_type = BodyType::None;
+                        probe.upload = Some(Upload::File { path: reference });
+                    });
+                }
+                Upload::Multipart { fields } => {
+                    let pad = |index: usize, item: UploadField| {
+                        let mut padded = vec![
+                            UploadField::Text {
+                                name: String::new(),
+                                value: String::new(),
+                            };
+                            index
+                        ];
+                        padded.push(item);
+                        Upload::Multipart { fields: padded }
+                    };
+                    for (index, item) in fields.iter().enumerate() {
+                        match item {
+                            UploadField::Text { name, value } => {
+                                field(name, &|probe, reference| {
+                                    probe.body_type = BodyType::None;
+                                    probe.upload = Some(pad(
+                                        index,
+                                        UploadField::Text {
+                                            name: reference,
+                                            value: String::new(),
+                                        },
+                                    ));
+                                });
+                                field(value, &|probe, reference| {
+                                    probe.body_type = BodyType::None;
+                                    probe.upload = Some(pad(
+                                        index,
+                                        UploadField::Text {
+                                            name: String::new(),
+                                            value: reference,
+                                        },
+                                    ));
+                                });
+                            }
+                            UploadField::File {
+                                name,
+                                path,
+                                file_name,
+                                content_type,
+                            } => {
+                                let probe_file = |probe: &mut Request, item: UploadField| {
+                                    probe.body_type = BodyType::None;
+                                    probe.upload = Some(pad(index, item));
+                                };
+                                field(name, &|probe, reference| {
+                                    probe_file(
+                                        probe,
+                                        UploadField::File {
+                                            name: reference,
+                                            path: String::new(),
+                                            file_name: None,
+                                            content_type: None,
+                                        },
+                                    );
+                                });
+                                field(path, &|probe, reference| {
+                                    probe_file(
+                                        probe,
+                                        UploadField::File {
+                                            name: String::new(),
+                                            path: reference,
+                                            file_name: None,
+                                            content_type: None,
+                                        },
+                                    );
+                                });
+                                if let Some(file_name) = file_name {
+                                    field(file_name, &|probe, reference| {
+                                        probe_file(
+                                            probe,
+                                            UploadField::File {
+                                                name: String::new(),
+                                                path: String::new(),
+                                                file_name: Some(reference),
+                                                content_type: None,
+                                            },
+                                        );
+                                    });
+                                }
+                                if let Some(content_type) = content_type {
+                                    field(content_type, &|probe, reference| {
+                                        probe_file(
+                                            probe,
+                                            UploadField::File {
+                                                name: String::new(),
+                                                path: String::new(),
+                                                file_name: None,
+                                                content_type: Some(reference),
+                                            },
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let mut effective = request.clone();
         effective.auth_value.clone_from(&auth_value);
         let sensitive = self.sensitive(Some(&effective));
+        let upload = request.upload.as_ref().map(|upload| {
+            let values = self.values(false, None);
+            let masked = self.values(true, Some(&effective));
+            build_upload_preview(upload, &values, &masked)
+        });
         let mut variables = BTreeMap::new();
         let mut errors: Vec<String> = Vec::new();
         for probe in probes {
@@ -721,7 +867,9 @@ impl Scopes {
                             name.to_owned(),
                             UsedVariable {
                                 name: name.to_owned(),
-                                value: if secret {
+                                value: if value.is_some_and(|value| from_vault(value)) {
+                                    FROM_VAULT.to_owned()
+                                } else if secret {
                                     MASK.to_owned()
                                 } else {
                                     value.cloned().unwrap_or_default()
@@ -748,12 +896,20 @@ impl Scopes {
             variables: variables.into_values().collect(),
             errors,
             auth,
+            upload,
         }
     }
 }
 
-fn resolve_text(workspace: &mut Workspace, text: String) -> Option<String> {
+fn resolve_text(
+    workspace: &mut Workspace,
+    text: String,
+    secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
+) -> Option<String> {
     workspace.collections[0].requests[0].body = text;
-    let body = workspace.prepare(PREVIEW_ID).ok()?.body?;
+    let body = workspace
+        .prepare_with_secrets(PREVIEW_ID, secret)
+        .ok()?
+        .body?;
     String::from_utf8(body).ok()
 }

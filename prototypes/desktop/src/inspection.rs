@@ -7,8 +7,9 @@ use gpui_kit::{prelude::*, *};
 use crate::{
     Workbench, action,
     pairs::{flexible_cell, header_cell, table, table_header, table_row},
-    store::{EffectiveAuth, Inspected, Screen, auth_label},
+    store::{EffectiveAuth, FROM_VAULT, Inspected, Screen, auth_label},
     theme::*,
+    upload::render_upload_preview,
 };
 
 impl Workbench {
@@ -60,8 +61,12 @@ impl Workbench {
             draft.base.as_ref(),
             &self.screen(cx),
         );
+        let edited = draft
+            .edit(cx)
+            .ok()
+            .and_then(|edit| self.store.edited(&edit).ok());
         match scopes {
-            Ok(scopes) => rule_line(scopes.rule(draft.auth.kind), cx),
+            Ok(scopes) => rule_line(scopes.rule(draft.auth.kind, edited.as_ref()), cx),
             Err(error) => div().text_color(rgb(DANGER)).child(error),
         }
     }
@@ -81,12 +86,17 @@ impl Workbench {
                     .child(div().text_color(rgb(DANGER)).child(error));
             }
         };
-        let content = content.child(rule_line(inspected.auth, cx)).children(
-            inspected
-                .errors
-                .into_iter()
-                .map(|error| div().text_color(rgb(DANGER)).child(error)),
-        );
+        let content = content
+            .child(rule_line(inspected.auth, cx))
+            .when_some(inspected.upload.as_ref(), |panel, upload| {
+                panel.child(render_upload_preview(upload))
+            })
+            .children(
+                inspected
+                    .errors
+                    .into_iter()
+                    .map(|error| div().text_color(rgb(DANGER)).child(error)),
+            );
         if inspected.variables.is_empty() {
             return content.child(
                 div()
@@ -139,11 +149,14 @@ impl Workbench {
 
 /// A regra, a origem e o botão que leva até a pasta ou coleção que a define.
 fn rule_line(rule: EffectiveAuth, cx: &Context<Workbench>) -> Div {
-    let text = format!(
+    let mut text = format!(
         "Regra efetiva: {} · origem: {}",
         auth_label(rule.kind),
         rule.origin
     );
+    if rule.from_vault {
+        text = format!("{text} · valor: {FROM_VAULT}");
+    }
     div()
         .flex()
         .items_center()

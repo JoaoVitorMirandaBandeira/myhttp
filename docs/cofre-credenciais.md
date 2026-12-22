@@ -2,6 +2,8 @@
 
 A crate `myhttp-secrets` oferece referências a credenciais, migração seletiva e exportação sanitizada. O motor Rust usa essas referências nos comandos `check` e `send`.
 
+A janela Rust resolve as mesmas referências no envio em "HTTP real", com as regras do `send`. A prévia e o modo de simulação não leem o cofre. A janela ainda não cria nem edita segredos, por isso `session/` não tem de onde vir nela. A resposta do servidor aparece como foi recebida, mesmo que devolva a credencial; só o painel de 401 e 403 a mascara, quando tem 4 caracteres ou mais.
+
 ## Formato das referências
 
 Em vez de gravar tokens, senhas ou chaves em texto claro, o workspace persiste referências no formato:
@@ -30,11 +32,34 @@ O fluxo em duas etapas evita sobrescrever credenciais sem revisão prévia:
    - Identifica, em `headers` de requisições e rascunhos, os cabeçalhos sensíveis da lista abaixo e os nomeados por regras "API key no header", inclusive em linhas desativadas com `#`. O valor inteiro vai para o cofre (em `Authorization: Bearer xyz`, `Bearer xyz`) e a referência ocupa o lugar dele no próprio cabeçalho.
    - Não propõe valores que tenham qualquer `{{variável}}`, como `{{prefixo}}-{{token}}`: o envio precisa continuar expandindo o texto, e quem deve ser migrado são as variáveis que o formam. Só são propostas as que têm nome sensível, e a parte literal de um valor como `abc{{x}}` continua no arquivo.
    - Exibe uma prévia mascarada (sem nenhum trecho do valor nos cabeçalhos) e uma referência ilustrativa;
-   - Detecta arquivos de backup adjacentes (`.v1.bak` e `.bak`) e emite `BackupGuidance` explicando que backups antigos preservam valores em texto claro e orientando validação e limpeza segura após a migração.
-2. **`apply_workspace_migration`**:
+   - Detecta arquivos de backup adjacentes (`.v1.bak`, `.bak` e `.N.bak`) e emite `BackupGuidance` explicando que backups antigos preservam valores em texto claro e orientando validação e limpeza segura após a migração.
+2. **`apply_workspace_migration`** (`myhttp-engine --workspace <arquivo> secrets apply`):
    - Adquire o lock exclusivo `workspace.json.lock` (`0600`);
    - Gera um identificador novo para cada credencial aprovada e grava o valor no `SecretStore` **antes** de reescrever o arquivo; se o cofre falhar, o workspace permanece inalterado;
-   - Substitui apenas os itens selecionados pelas respectivas referências e publica o novo arquivo atomicamente.
+   - Guarda o arquivo anterior em um backup novo (`0600`): `workspace.json.bak`, depois `workspace.json.2.bak`, `.3.bak` etc., sem sobrescrever os existentes;
+   - Substitui apenas os itens selecionados pelas respectivas referências e publica o novo arquivo atomicamente. Se a troca falhar, remove o backup novo e tenta apagar do cofre os itens recém-gravados.
+
+### Como aplicar
+
+```sh
+myhttp-engine --workspace workspace.json secrets plan
+myhttp-engine --workspace workspace.json secrets apply req:login:auth env:dev:token
+myhttp-engine --workspace workspace.json secrets apply --all
+```
+
+Feche o aplicativo antes, para que um salvamento dele não regrave os valores antigos. Os IDs são os do plano; use aspas nos que têm espaços. Sem IDs nem `--all`, o comando só mostra o plano. Um ID fora do plano (inclusive um já migrado) interrompe tudo antes de gravar. Com o cofre bloqueado ou indisponível, o comando termina com erro e não altera o workspace.
+
+A janela ainda não lê o cofre: requisições que dependem das referências precisam ser enviadas pela linha de comando.
+
+### Backups antigos
+
+O backup criado pelo comando e os anteriores (`.v1.bak`, `.bak`, `.N.bak`) **ainda têm os valores em claro**:
+
+1. Valide as requisições principais com `check` e `send`.
+2. Depois, apague os backups e as cópias deles em outros lugares (sincronização, backup do sistema). Apagar o arquivo não garante a remoção física do disco.
+3. Se algum foi compartilhado ou saiu da máquina, troque (rotacione) os tokens.
+
+Para reverter antes disso, feche o aplicativo e copie o backup desejado sobre o workspace.
 
 ## Proteção contra vazamento
 
