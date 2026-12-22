@@ -1,13 +1,15 @@
 //! O que o painel de resposta mostra, calculado fora da thread da interface.
 
-use std::{collections::BTreeSet, ops::Range};
+use std::{collections::BTreeSet, ops::Range, sync::LazyLock};
 
 use myhttp_transport::inspect::{HexPreview, JsonLabel, hex_preview, json_tree};
+use regex::Regex;
 use serde_json::Value;
 
 use crate::{
     demo::Exchange,
     redaction::{Redactor, SentRequest},
+    theme::{ACCENT_TEXT, DANGER, SUCCESS, WARNING},
 };
 
 /// Linhas de texto desenhadas de uma vez.
@@ -50,6 +52,57 @@ pub fn text_rows(text: &str) -> Vec<TextRow> {
         start += line.len();
     }
     rows
+}
+
+/// Cores da sintaxe JSON no texto inteiro, sem depender de como as linhas são cortadas.
+pub fn json_colors(text: &str) -> Vec<(Range<usize>, u32)> {
+    static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"("(?:[^"\\]|\\.)*")(\s*:)?|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|\b(true|false|null)\b"#).unwrap()
+    });
+    TOKENS
+        .captures_iter(text)
+        .map(|capture| {
+            if let Some(string) = capture.get(1) {
+                (
+                    string.range(),
+                    if capture.get(2).is_some() {
+                        ACCENT_TEXT
+                    } else {
+                        SUCCESS
+                    },
+                )
+            } else if let Some(number) = capture.get(3) {
+                (number.range(), WARNING)
+            } else {
+                (capture.get(4).unwrap().range(), DANGER)
+            }
+        })
+        .collect()
+}
+
+/// Cores já relativas a cada linha, recortadas do cálculo único sobre o texto inteiro.
+fn row_colors(text: &str, rows: &[TextRow]) -> Vec<Vec<(Range<usize>, u32)>> {
+    let colors = json_colors(text);
+    let mut at = 0;
+    rows.iter()
+        .map(|row| {
+            while at < colors.len() && colors[at].0.end <= row.range.start {
+                at += 1;
+            }
+            let mut result = Vec::new();
+            let mut index = at;
+            while index < colors.len() && colors[index].0.start < row.range.end {
+                let (range, color) = &colors[index];
+                let start = range.start.max(row.range.start);
+                let end = range.end.min(row.range.end);
+                if start < end {
+                    result.push((start - row.range.start..end - row.range.start, *color));
+                }
+                index += 1;
+            }
+            result
+        })
+        .collect()
 }
 
 /// Linha que contém o byte `offset`.
@@ -161,6 +214,9 @@ pub fn tree_rows(value: &Value, collapsed: &BTreeSet<String>) -> Tree {
 pub struct Prepared {
     pub original_rows: Vec<TextRow>,
     pub formatted_rows: Vec<TextRow>,
+    /// Cores JSON de cada linha, relativas ao início dela.
+    pub original_colors: Vec<Vec<(Range<usize>, u32)>>,
+    pub formatted_colors: Vec<Vec<(Range<usize>, u32)>>,
     /// Só quando o corpo inteiro é um JSON que cabe na prévia.
     pub json: Option<Value>,
     pub tree: Tree,
@@ -186,9 +242,24 @@ impl Prepared {
             hex_preview(&[], 0)
         };
         let transport = exchange.transport.as_ref();
+        let original_rows = text_rows(&exchange.original);
+        let formatted_rows = text_rows(&exchange.formatted);
+        let (original_colors, formatted_colors) = if exchange.is_json {
+            (
+                row_colors(&exchange.original, &original_rows),
+                row_colors(&exchange.formatted, &formatted_rows),
+            )
+        } else {
+            (
+                vec![Vec::new(); original_rows.len()],
+                vec![Vec::new(); formatted_rows.len()],
+            )
+        };
         Self {
-            original_rows: text_rows(&exchange.original),
-            formatted_rows: text_rows(&exchange.formatted),
+            original_rows,
+            formatted_rows,
+            original_colors,
+            formatted_colors,
             json,
             tree,
             hex,
@@ -297,6 +368,55 @@ mod tests {
         assert_eq!(tree.rows[2].label, "[0]");
         let collapsed = BTreeSet::from([tree.rows[1].pointer.clone()]);
         assert_eq!(tree_rows(&value, &collapsed).rows.len(), 2);
+    }
+
+    #[test]
+    fn json_colors_cross_long_line_cuts_without_changing() {
+        // Linha minificada com mais de 3000 bytes: o corte em 1000 cai no meio de um escape
+        // `\"` e o `:` de `"chave"` fica no pedaço seguinte ao da chave.
+        let mut text = String::from("{\"a\":\"");
+        text.push_str(&"x".repeat(993));
+        text.push_str("\\\"");
+        text.push_str(&"y".repeat(990));
+        text.push_str("\",\"chave\":\"valor\",\"idade\":42,\"ok\":true,\"resto\":\"");
+        text.push_str(&"z".repeat(2000));
+        text.push_str("\"}");
+        assert!(text.len() > 3000);
+
+        let rows = text_rows(&text);
+        let colors = row_colors(&text, &rows);
+        let full = json_colors(&text);
+
+        let mut expected = vec![None; text.len()];
+        for (range, color) in &full {
+            expected[range.clone()].fill(Some(*color));
+        }
+        let mut painted = vec![None; text.len()];
+        for (row, row_colors) in rows.iter().zip(&colors) {
+            for (range, color) in row_colors {
+                let start = row.range.start + range.start;
+                let end = row.range.start + range.end;
+                painted[start..end].fill(Some(*color));
+            }
+        }
+        assert_eq!(painted, expected);
+
+        let color_at = |offset: usize| {
+            let index = row_of(&rows, offset);
+            let local = offset - rows[index].range.start;
+            colors[index]
+                .iter()
+                .find(|(range, _)| range.contains(&local))
+                .map(|(_, color)| *color)
+        };
+        let chave = text.find("\"chave\"").unwrap();
+        assert_eq!(color_at(chave), Some(ACCENT_TEXT));
+        assert_eq!(color_at(chave + 6), Some(ACCENT_TEXT));
+        assert_ne!(row_of(&rows, chave + 6), row_of(&rows, chave + 7));
+        let idade = text.find("\"idade\"").unwrap();
+        assert_eq!(color_at(idade), Some(ACCENT_TEXT));
+        assert_eq!(color_at(text.find("42").unwrap()), Some(WARNING));
+        assert_eq!(color_at(text.find("true").unwrap()), Some(DANGER));
     }
 
     #[test]

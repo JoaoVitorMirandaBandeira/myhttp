@@ -1,15 +1,10 @@
 //! Corpo e detalhes de uma resposta: busca, árvore JSON, hexadecimal e exportação.
 
-use std::{
-    collections::BTreeSet,
-    ops::Range,
-    sync::{Arc, LazyLock},
-};
+use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{base::ToggleGroup, prelude::*, *};
 use myhttp_transport::inspect::{HexRow, search_text};
-use regex::Regex;
 use serde_json::Value;
 
 use crate::{
@@ -517,11 +512,22 @@ impl Workbench {
                     inspection.search.as_ref().map_or((&[][..], 0), |search| {
                         (search.matches.as_slice(), search.current)
                     });
+                let colors = if view == ResponseView::Original {
+                    &inspection.data.original_colors
+                } else {
+                    &inspection.data.formatted_colors
+                };
                 content.children(
                     rows.iter()
+                        .enumerate()
                         .skip(block * ROWS_PER_BLOCK)
                         .take(ROWS_PER_BLOCK)
-                        .map(|row| text_line(text, row, json, wrap, matches, current)),
+                        .map(|(index, row)| {
+                            let row_colors = colors
+                                .get(index)
+                                .map_or(&[][..], |colors| colors.as_slice());
+                            text_line(text, row, json, row_colors, wrap, matches, current)
+                        }),
                 )
             };
 
@@ -892,14 +898,14 @@ fn text_line(
     text: &str,
     row: &TextRow,
     json: bool,
+    colors: &[(Range<usize>, u32)],
     wrap: bool,
     matches: &[Range<usize>],
     current: usize,
 ) -> Div {
     let line = &text[row.range.clone()];
-    let colors = if json { json_colors(line) } else { Vec::new() };
     let highlights: Vec<(Range<usize>, HighlightStyle)> =
-        row_highlights(&row.range, &colors, matches, current)
+        row_highlights(&row.range, colors, matches, current)
             .into_iter()
             .map(|(range, color, mark)| {
                 let (color, background) = match mark {
@@ -942,31 +948,6 @@ fn text_line(
         )
 }
 
-fn json_colors(line: &str) -> Vec<(Range<usize>, u32)> {
-    static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"("(?:[^"\\]|\\.)*")(\s*:)?|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|\b(true|false|null)\b"#).unwrap()
-    });
-    TOKENS
-        .captures_iter(line)
-        .map(|capture| {
-            if let Some(string) = capture.get(1) {
-                (
-                    string.range(),
-                    if capture.get(2).is_some() {
-                        ACCENT_TEXT
-                    } else {
-                        SUCCESS
-                    },
-                )
-            } else if let Some(number) = capture.get(3) {
-                (number.range(), WARNING)
-            } else {
-                (capture.get(4).unwrap().range(), DANGER)
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::Inspection;
@@ -993,6 +974,8 @@ mod tests {
         Inspection::new(Prepared {
             original_rows: Vec::new(),
             formatted_rows: Vec::new(),
+            original_colors: Vec::new(),
+            formatted_colors: Vec::new(),
             json: None,
             tree: Default::default(),
             hex: hex_preview(&[], 0),
