@@ -8,11 +8,9 @@ use gpui_kit::{component::spinner::Spinner, prelude::*, *};
 use myhttp_transport::CancelHandle;
 
 use crate::{
-    RequestTab, TabKey, Workbench, action,
-    auth_response::{AuthContext, contextualize, describe_auth},
+    Workbench,
     body::size_label,
     demo::{Exchange, SendError, simulate_prepared},
-    environments::EnvironmentPopup,
     live_http,
     redaction::{Redactor, SentRequest},
     response_model,
@@ -39,12 +37,7 @@ pub enum ResponseView {
 pub enum ResponseState {
     Idle,
     Sending(PendingSend),
-    /// Em 401 e 403, o contexto e o ambiente usado no envio.
-    Complete(
-        Arc<Exchange>,
-        Option<(Box<AuthContext>, Option<usize>)>,
-        Box<Inspection>,
-    ),
+    Complete(Arc<Exchange>, Box<Inspection>),
     Error(SendError),
     Cancelled,
 }
@@ -89,7 +82,6 @@ impl Workbench {
             _ => None,
         };
         let outgoing = edit.and_then(|edit| self.store.outgoing(&edit, &screen));
-        let environment_id = self.active_environment;
         let cancel = CancelHandle::new();
         let request_cancel = cancel.clone();
         let task = cx.spawn(async move |view, cx| {
@@ -104,7 +96,6 @@ impl Workbench {
                 let Prepared {
                     request,
                     upload,
-                    auth,
                     credentials,
                     secrets,
                     redactor,
@@ -125,7 +116,6 @@ impl Workbench {
                         }
                         error
                     })?;
-                let authorization = describe_auth(&request, &auth, &redactor);
                 // O retrato mascarado sai antes de a requisição ser movida para o envio.
                 let with_upload = upload.is_some();
                 let (request, sent, masker, credentials) = cx
@@ -173,14 +163,11 @@ impl Workbench {
                 } else {
                     simulate_prepared(&request)?
                 };
-                let environment = environment_name.clone();
                 let response = cx
                     .background_executor()
                     .spawn(async move {
-                        let context =
-                            contextualize(&exchange, &authorization, &environment, &credentials);
                         let prepared = response_model::Prepared::new(&exchange, sent, &masker);
-                        (Arc::new(exchange), context.map(Box::new), prepared)
+                        (Arc::new(exchange), prepared)
                     })
                     .await;
                 Ok::<_, SendError>(response)
@@ -191,11 +178,9 @@ impl Workbench {
                 draft.response_tab = ResponseTab::Body;
                 draft.response_view = ResponseView::Pretty;
                 draft.response = match outcome {
-                    Ok((exchange, context, prepared)) => ResponseState::Complete(
-                        exchange,
-                        context.map(|context| (context, environment_id)),
-                        Box::new(Inspection::new(prepared)),
-                    ),
+                    Ok((exchange, prepared)) => {
+                        ResponseState::Complete(exchange, Box::new(Inspection::new(prepared)))
+                    }
                     Err(error) => ResponseState::Error(error),
                 };
                 cx.notify();
@@ -283,7 +268,7 @@ impl Workbench {
                 )
                 .h(px(0.)),
             );
-        if let ResponseState::Complete(exchange, auth, inspection) = &draft.response {
+        if let ResponseState::Complete(exchange, inspection) = &draft.response {
             heading = heading
                 .child(
                     tab_button(
@@ -363,9 +348,6 @@ impl Workbench {
                         .child(size_label(exchange.body_len() as u64)),
                 );
             panel = panel.child(heading);
-            if let Some((auth, environment)) = auth {
-                panel = panel.child(auth_banner(auth, *environment, cx));
-            }
             return panel.child(match draft.response_tab {
                 ResponseTab::Body => self
                     .response_body(exchange, inspection, cx)
@@ -456,80 +438,6 @@ fn reveal_offset_y(
         return None;
     }
     Some((offset_y + viewport.top() - response_top).clamp(-max_offset, px(0.)))
-}
-
-fn auth_banner(
-    auth: &AuthContext,
-    environment: Option<usize>,
-    cx: &Context<Workbench>,
-) -> Stateful<Div> {
-    let btn = |id, label| {
-        action(id)
-            .h(px(28.))
-            .px_3()
-            .flex_none()
-            .border_1()
-            .border_color(rgb(DANGER_BANNER_BORDER))
-            .text_color(rgb(DANGER_BANNER_TEXT))
-            .child(label)
-    };
-    div()
-        .id("response-auth-context")
-        .flex()
-        .flex_col()
-        .gap_1()
-        .mx_5()
-        .mt_3()
-        .px_3()
-        .py_2()
-        .flex_none()
-        .max_h(relative(0.35))
-        .overflow_y_scroll()
-        .rounded(px(8.))
-        .bg(rgb(DANGER_BANNER_BG))
-        .border_1()
-        .border_color(rgb(DANGER_BANNER_BORDER))
-        .text_color(rgb(DANGER_BANNER_TEXT))
-        .text_size(px(12.))
-        .when_some(auth.message.as_ref(), |panel, message| {
-            panel.child(div().child(format!("Mensagem do servidor: {message}")))
-        })
-        .child(div().child(format!(
-            "Regra de autenticação: {} · Ambiente: {}",
-            auth.authorization, auth.environment
-        )))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_3()
-                .flex_none()
-                .child(
-                    btn("open-sent-environment", "Abrir ambiente").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let Some(id) = environment {
-                                this.open_tab(TabKey::Environment(id), cx);
-                            } else {
-                                this.environment_popup = Some(EnvironmentPopup::Menu);
-                                cx.notify();
-                            }
-                        },
-                    )),
-                )
-                .child(
-                    btn("show-sent-auth", "Ver autorização").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.draft_mut().request_tab = RequestTab::Auth;
-                            cx.notify();
-                        },
-                    )),
-                ),
-        )
-        .children(
-            auth.challenges
-                .iter()
-                .map(|challenge| div().child(format!("WWW-Authenticate: {challenge}"))),
-        )
 }
 
 fn response_message(

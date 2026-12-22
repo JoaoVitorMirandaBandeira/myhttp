@@ -14,14 +14,11 @@ use std::{
 use myhttp_core::{
     PreparedField, PreparedRequest, PreparedUpload, Upload, UploadField, export_insomnia,
 };
-use myhttp_transport::{
-    CancelHandle, HttpResponse, HttpRuntime, HttpVersion, ResponseTiming, TransportOptions,
-};
+use myhttp_transport::{CancelHandle, HttpRuntime, TransportOptions};
 
 use super::*;
 use crate::{
-    auth_response::contextualize,
-    demo::Exchange,
+    auth_response::masker,
     live_http,
     store::{
         MultipartRow, UploadPreview, UploadPreviewField, inspect_path, preview::MASK,
@@ -624,7 +621,7 @@ fn missing_file_line_number_counts_blank_rows() {
 }
 
 #[test]
-fn the_denial_panel_masks_sensitive_multipart_fields() {
+fn sensitive_multipart_fields_are_listed_for_masking() {
     let dir = TempDir::new();
     write(&dir.file(), &document());
     let store = open(&dir.file());
@@ -637,37 +634,16 @@ fn the_denial_panel_masks_sensitive_multipart_fields() {
     ];
     let prepared = store.prepare(&tab, &Screen::default()).ok().unwrap();
 
-    for status in [401, 403] {
-        let response = Exchange::from_http(HttpResponse {
-            status,
-            reason: None,
-            version: HttpVersion::Http11,
-            final_url: "http://localhost/".parse().unwrap(),
-            redirects: Vec::new(),
-            headers: vec![(
-                "www-authenticate".into(),
-                "Basic realm=\"chave-do-formulario\"".into(),
-            )],
-            body: br#"{"message":"conta-visivel enviou chave-do-formulario"}"#.to_vec(),
-            content_type: None,
-            timing: ResponseTiming {
-                ttfb: Duration::ZERO,
-                total: Duration::ZERO,
-            },
-        });
-        let context = contextualize(
-            &response,
-            "Sem autenticação",
-            "Local",
-            &prepared.credentials,
-        )
-        .expect("contexto de recusa");
-        assert_eq!(
-            context.message.as_deref(),
-            Some("conta-visivel enviou ••••")
-        );
-        assert_eq!(context.challenges, ["Basic realm=\"••••\""]);
-    }
+    // O histórico e a tela Detalhes mascaram com as credenciais do envio, inclusive o campo sensível.
+    let mask = masker(&prepared.credentials);
+    assert_eq!(
+        mask(r#"{"message":"conta-visivel enviou chave-do-formulario"}"#),
+        r#"{"message":"conta-visivel enviou ••••"}"#
+    );
+    assert_eq!(
+        mask("Basic realm=\"chave-do-formulario\""),
+        "Basic realm=\"••••\""
+    );
 }
 
 #[test]

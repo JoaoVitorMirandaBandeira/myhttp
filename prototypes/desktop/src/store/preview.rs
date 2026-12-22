@@ -326,7 +326,7 @@ pub(super) fn send_error(error: PrepareError) -> SendError {
     }
 }
 
-/// Os valores de credencial do que foi preparado, para o painel de 401 e 403 mascarar.
+/// Os valores de credencial do que foi preparado, para o histórico e a tela Detalhes mascararem.
 /// Marca como sensíveis os cabeçalhos com nome de credencial.
 pub(super) fn collect_credentials(
     outgoing: &Outgoing,

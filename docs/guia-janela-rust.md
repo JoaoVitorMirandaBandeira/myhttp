@@ -37,7 +37,6 @@ Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python ne
 - **Cofre.** Em HTTP real, uma referência `myhttp-secret://…` é lida do cofre do sistema. Ela pode ser o valor inteiro, vir depois de `Bearer ` ou `Basic `, ou estar numa variável. Dentro de outro texto, o envio é recusado. Se o cofre falhar, o erro é **Credencial indisponível**. A simulação e a **Prévia** não leem o cofre; a prévia mostra **•••• (do cofre)**.
 - **Guardar no cofre** aparece abaixo do campo secreto (token, senha ou chave) na autorização de requisições, coleções e pastas, e na coluna **Secreto** de variáveis marcadas como secretas em ambientes. Não aparece com campo vazio, com `{{variável}}` ou com referência. Ele grava o valor no cofre e troca o campo pela referência; o valor literal sai do arquivo só ao **Salvar**.
 - Se **Guardar no cofre** falhar com o cofre bloqueado ou indisponível, aparece **Usar só nesta sessão**, que guarda o valor em memória. O rótulo **só nesta sessão** fica no lugar do botão, e ao reabrir é preciso informar de novo.
-- Com regra, o painel de 401 e 403 mostra a regra e a origem, como **Bearer token (origem: Pasta Contas)**. Se o token veio do cofre, mostra **Bearer •••• (do cofre) (origem: …)**. Sem regra, mas com o cabeçalho escrito à mão, mostra **Bearer informado na requisição** ou, se o esquema não for conhecido, **Cabeçalho Authorization informado na requisição**.
 - **OAuth 2…** (botão na aba **Autorização**) abre a tela **OAuth 2**, no lugar das abas. **Voltar (Esc)** fecha.
   - Fluxos: **Authorization Code com PKCE** e **Client Credentials**. No primeiro, **Obter token** prepara a espera e mostra **Abrir navegador** e **Copiar endereço**: o navegador não abre sozinho. O endereço de retorno (porta e caminho) aparece na tela e precisa ser cadastrado no provedor.
   - Ações: **Salvar configuração**, **Obter token**, **Renovar**, **Cancelar** (encerra a espera), **Esquecer tokens** (apaga só do cofre local; o provedor não é avisado), **Remover segredo** e **Usar na requisição atual** (põe `Bearer` com a referência do token na aba).
@@ -53,7 +52,7 @@ Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python ne
 - Fechar a aba de um ambiente com alterações pergunta **Salvar**, **Descartar** ou **Cancelar**. **Descartar** volta ao que está no arquivo. Um ambiente novo, nunca salvo, sai da lista.
 - **Fechar a janela** tenta gravar os rascunhos. Se ainda sobrar alteração sem rascunho (requisição, pasta, coleção, ambiente ou troca de ambiente ativo), a janela avisa uma vez, listando o que se perderia, e fecha no segundo pedido. Editar ou salvar algo no meio faz o aviso voltar. A aba **Rede** e a tela **OAuth 2** ficam fora desse aviso (veja **Limites**).
 - Rascunho de requisição: 2 s depois da última digitação, a aba guarda um rascunho no mesmo arquivo e volta ao reabrir. Salvar a requisição remove o rascunho. Coleções e pastas não têm rascunho.
-- Token, senha ou cabeçalho de autorização digitado e ainda não salvo não entra no rascunho: a aba avisa, e é preciso informar de novo. O que já está salvo, `{{variável}}` e referência do cofre ficam. Ao salvar a aba recuperada sem informá-lo, o valor que já estava no arquivo é mantido; para apagá-lo, mude o tipo de autenticação ou remova o cabeçalho.
+- Token, senha ou cabeçalho de autorização digitado e ainda não salvo entra no rascunho como foi digitado, inclusive em linha desativada, e volta ao reabrir. Rascunho gravado por versão anterior, que não guardava esse valor, volta sem ele; ao salvar a aba recuperada sem informá-lo, o valor que já estava no arquivo é mantido. Para apagá-lo, mude o tipo de autenticação ou remova o cabeçalho.
 - O que é salvo sem **Guardar no cofre** fica em texto claro no arquivo (tokens, senhas, valores de ambiente), exceto o valor de **Usar só nesta sessão**, que fica só na memória. Marcar uma variável como secreta só esconde na tela.
 - O arquivo é JSON v2, gravado de forma atômica, com permissão `0600` e um `.lock` ao lado. Um arquivo v1 vira v2 no primeiro salvamento, e o original fica como `<arquivo>.v1.bak`. A janela recusa gravar se o arquivo mudou no disco depois de aberto.
 
@@ -76,7 +75,6 @@ Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python ne
 - Quando o texto está cortado, a tela avisa. Em JSON, o Formatado é que é cortado: use **Original** para o texto inteiro. Em texto, a busca cobre só a prévia: use **Salvar corpo…**.
 - **Copiar corpo** copia o texto inteiro do modo escolhido, com todos os blocos; em **Árvore**, copia o Formatado. Fica desligado em corpo binário. **Salvar corpo…** grava a resposta inteira, como foi recebida, com nome sugerido `resposta.json`, `resposta.txt` ou `resposta.bin`.
 - **Detalhes** mostra status, tamanho, versão HTTP e tempos. Em HTTP real, mostra também a URL final. Os cabeçalhos repetidos aparecem sempre. A **Requisição enviada** vem com segredos mascarados e JSON formatado. O que o transporte acrescenta (Host, Content-Length, cookies, proxy) não aparece.
-- Em 401 e 403, um painel aparece acima do corpo: a regra em vigor, com origem, o ambiente usado, as linhas `WWW-Authenticate` e a mensagem do servidor, de até 240 caracteres. Credenciais reconhecidas viram `••••`. **Abrir ambiente** leva ao ambiente usado (ou ao menu de ambientes, se ele foi descartado ou não havia ambiente), e **Ver autorização** leva à origem.
 
 ## Rede
 
@@ -119,7 +117,7 @@ Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python ne
 - Fechar a janela avisa só sobre requisições, pastas, coleções, ambientes e troca de ambiente ativo. A aba **Rede** e a tela **OAuth 2** não avisam: o que não foi salvo nelas se perde. Na tela **OAuth 2**, trocar de configuração também perde o que foi digitado.
 - Depois do primeiro aviso, o segundo pedido fecha sem perguntar de novo, se nada for editado ou salvo no meio.
 - Fora da tela OAuth 2, segredos novos no cofre só são criados por **Guardar no cofre**, inclusive na simulação.
-- Respostas mostram credenciais como vieram; só o painel de 401 e 403 as mascara.
+- Respostas mostram credenciais como vieram, sem mascarar.
 - Não há exportação de coleções. Corpos GraphQL, raw XML, HTML e JavaScript não são salvos nem enviados.
 - Mover o workspace deixa as preferências de rede para trás. Com duas janelas no mesmo workspace, a última gravação dessas preferências vence.
 - Fechar a janela durante um pedido OAuth pode deixar um token no cofre cujos dados não foram gravados no arquivo.
