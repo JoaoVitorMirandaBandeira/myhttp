@@ -118,6 +118,8 @@ pub struct MigrationPlan {
 pub struct MigrationOutcome {
     pub migrated_count: usize,
     pub skipped_count: usize,
+    /// Cópia do workspace anterior, com os valores em claro. `None` se nada foi gravado.
+    pub backup: Option<PathBuf>,
     pub backup_guidance: BackupGuidance,
 }
 
@@ -162,6 +164,8 @@ pub fn plan_workspace_migration(
 }
 
 /// Grava os segredos aprovados no cofre e substitui os valores por referências de forma atômica.
+///
+/// Antes de substituir o arquivo, guarda os bytes originais num backup privado ao lado dele.
 pub fn apply_workspace_migration(
     workspace_path: &Path,
     selected_ids: Option<&BTreeSet<String>>,
@@ -190,6 +194,7 @@ pub fn apply_workspace_migration(
     let (found, _) = scan_workspace(&document)?;
 
     let mut written = Vec::new();
+    let mut backup = None;
     let update = (|| {
         let mut skipped = 0;
         for item in found {
@@ -222,6 +227,8 @@ pub fn apply_workspace_migration(
                 .map_err(|err| SecretError::Backend(err.to_string()))?;
             temp.write_all(b"\n")?;
             temp.as_file().sync_all()?;
+            backup = Some(write_backup(&canonical, directory, &original)?);
+            File::open(directory)?.sync_all()?;
             if fs::read(&canonical)? != original {
                 return Err(SecretError::WorkspaceChanged);
             }
@@ -235,6 +242,10 @@ pub fn apply_workspace_migration(
             for id in &written {
                 let _ = store.delete(id);
             }
+            // O workspace não mudou: a cópia só deixaria mais um arquivo com os valores em claro.
+            if let Some(path) = &backup {
+                let _ = fs::remove_file(path);
+            }
             return Err(error);
         }
     };
@@ -246,8 +257,68 @@ pub fn apply_workspace_migration(
     Ok(MigrationOutcome {
         migrated_count,
         skipped_count,
+        backup,
         backup_guidance: build_backup_guidance(Some(&canonical)),
     })
+}
+
+/// Caminho do backup de número `number`: `.bak`, depois `.2.bak`, `.3.bak`...
+fn backup_path(workspace: &Path, number: u32) -> PathBuf {
+    if number == 1 {
+        adjacent_path(workspace, ".bak")
+    } else {
+        adjacent_path(workspace, &format!(".{number}.bak"))
+    }
+}
+
+/// Grava os bytes originais em um arquivo `0600` novo, sem sobrescrever backups anteriores.
+fn write_backup(workspace: &Path, directory: &Path, original: &[u8]) -> io::Result<PathBuf> {
+    let mut temp = NamedTempFile::new_in(directory)?;
+    temp.write_all(original)?;
+    temp.as_file().sync_all()?;
+    let mut number = 1;
+    loop {
+        let path = backup_path(workspace, number);
+        match temp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                temp = error.file;
+                number += 1;
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
+}
+
+/// Backups `.N.bak` existentes, em ordem, mesmo que os anteriores já tenham sido apagados.
+fn numbered_backups(workspace: &Path) -> Vec<PathBuf> {
+    let Some(name) = workspace.file_name().and_then(|name| name.to_str()) else {
+        return Vec::new();
+    };
+    let directory = workspace
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut numbers: Vec<u32> = fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name();
+            let digits = file
+                .to_str()?
+                .strip_prefix(name)?
+                .strip_prefix('.')?
+                .strip_suffix(".bak")?;
+            let number: u32 = digits.parse().ok()?;
+            (number >= 2 && number.to_string() == digits).then_some(number)
+        })
+        .collect();
+    numbers.sort_unstable();
+    numbers
+        .into_iter()
+        .map(|number| backup_path(workspace, number))
+        .collect()
 }
 
 fn new_keyring_id() -> io::Result<String> {
@@ -642,6 +713,7 @@ fn build_backup_guidance(workspace_path: Option<&Path>) -> BackupGuidance {
                 legacy_backups.push(candidate);
             }
         }
+        legacy_backups.extend(numbered_backups(path));
     }
     let summary = if legacy_backups.is_empty() {
         "Backups antigos (como workspace.json.v1.bak) preservam valores em texto claro se existirem.".to_owned()
@@ -654,7 +726,7 @@ fn build_backup_guidance(workspace_path: Option<&Path>) -> BackupGuidance {
     let steps = vec![
         "1. Revise as referências propostas e confirme que o cofre do sistema está disponível antes de gravar.".to_owned(),
         "2. Após migrar, valide o envio das requisições principais antes de descartar qualquer backup.".to_owned(),
-        "3. Remova com segurança arquivos `.v1.bak` antigos se não precisar mais reverter para a versão anterior, pois eles mantêm valores antigos em texto claro.".to_owned(),
+        "3. Remova com segurança os arquivos `.v1.bak`, `.bak` e `.N.bak` se não precisar mais reverter, pois eles mantêm valores em texto claro.".to_owned(),
         "4. Se algum backup antigo tiver sido compartilhado ou copiado para fora da máquina, considere rotacionar os tokens envolvidos.".to_owned(),
     ];
     BackupGuidance {

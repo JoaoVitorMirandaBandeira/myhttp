@@ -323,6 +323,71 @@ fn reviewable_migration_plans_applies_selectively_and_preserves_on_vault_failure
     assert_eq!(third.migrated_count, 0);
 }
 
+/// Cofre que falha a partir da segunda gravação ou, se `edit` existir, altera esse arquivo.
+#[derive(Default)]
+struct FailingStore {
+    inner: MemorySecretStore,
+    ids: std::sync::Mutex<Vec<String>>,
+    edit: Option<std::path::PathBuf>,
+}
+
+impl SecretStore for FailingStore {
+    fn status(&self) -> VaultStatus {
+        self.inner.status()
+    }
+
+    fn get(&self, id: &str) -> Result<Option<SecretValue>, SecretError> {
+        self.inner.get(id)
+    }
+
+    fn set(&self, id: &str, label: &str, value: &SecretValue) -> Result<(), SecretError> {
+        let mut ids = self.ids.lock().unwrap();
+        match &self.edit {
+            Some(path) => std::fs::write(path, b"{}").unwrap(),
+            None if !ids.is_empty() => return Err(SecretError::Backend("falha".into())),
+            None => {}
+        }
+        ids.push(id.to_owned());
+        self.inner.set(id, label, value)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), SecretError> {
+        self.inner.delete(id)
+    }
+}
+
+#[test]
+fn failed_migration_removes_vault_items_and_leaves_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let bytes = serde_json::to_vec(&json!({
+        "version": 2,
+        "environments": [{"id": "e", "variables": {"token": "sintetico-um", "senha": "sintetico-dois"}}]
+    }))
+    .unwrap();
+
+    for edit in [None, Some(path.clone())] {
+        std::fs::write(&path, &bytes).unwrap();
+        let store = FailingStore {
+            edit: edit.clone(),
+            ..FailingStore::default()
+        };
+        let error = apply_workspace_migration(&path, None, &store).unwrap_err();
+        let expected = if edit.is_some() {
+            assert!(matches!(error, SecretError::WorkspaceChanged));
+            b"{}".to_vec()
+        } else {
+            assert!(matches!(error, SecretError::Backend(_)));
+            bytes.clone()
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        let ids = store.ids.lock().unwrap();
+        assert!(!ids.is_empty());
+        assert!(ids.iter().all(|id| store.get(id).unwrap().is_none()));
+        assert!(!dir.path().join("workspace.json.bak").exists());
+    }
+}
+
 #[test]
 fn migration_gives_repeated_ids_distinct_and_stable_candidates() {
     let dir = tempfile::tempdir().unwrap();
