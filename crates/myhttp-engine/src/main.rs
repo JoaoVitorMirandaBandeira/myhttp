@@ -492,8 +492,9 @@ fn run_import_insomnia(source: &Path, destination: &Path) -> Result<(), String> 
             ImportedItem::Environment(environment) => workspace.environments.push(environment),
         }
     }
-    // Com vários ambientes, a escolha fica com quem usa.
-    if let [environment] = workspace.environments.as_slice() {
+    // Com vários ambientes, a escolha fica com quem usa. Com várias coleções,
+    // o ambiente de uma valeria nas outras e poderia enviar a credencial dela.
+    if let ([environment], [_]) = (&workspace.environments[..], &workspace.collections[..]) {
         workspace.active_environment = environment.id.clone();
     }
     let summary = format!(

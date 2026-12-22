@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use myhttp_core::{AuthType, Workspace};
+use serde_json::{Value, json};
 
 const FIXTURE: &[u8] = include_bytes!("../../myhttp-core/tests/fixtures/insomnia-v4.json");
 
@@ -90,6 +91,34 @@ fn export_command_strips_credentials_and_can_be_imported_again() {
     assert_eq!(collection.folders[1].auth_name, "usuario-literal");
     assert_eq!(collection.folders[1].auth_value, "");
     assert_eq!(again.environments.len(), 2);
+}
+
+#[test]
+fn single_environment_is_activated_only_with_a_single_collection() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut resources = vec![
+        json!({"_id": "w1", "_type": "workspace", "name": "A"}),
+        json!({"_id": "b1", "_type": "environment", "parentId": "w1", "data": {}}),
+        json!({"_id": "s1", "_type": "environment", "parentId": "b1", "name": "Dev",
+               "data": {"token": "SEGREDO"}}),
+    ];
+    let load = |name: &str, resources: &[Value]| {
+        let source = directory.path().join(format!("{name}.insomnia.json"));
+        let destination = directory.path().join(format!("{name}.json"));
+        let data = json!({"_type": "export", "__export_format": 4, "resources": resources});
+        fs::write(&source, data.to_string()).unwrap();
+        assert!(import(&source, &destination).status.success());
+        Workspace::load(&destination).unwrap()
+    };
+
+    let single = load("uma", &resources);
+    assert_eq!(single.active_environment, single.environments[0].id);
+
+    resources.push(json!({"_id": "w2", "_type": "workspace", "name": "B"}));
+    let both = load("duas", &resources);
+    assert_eq!(both.collections.len(), 2);
+    assert_eq!(both.environments.len(), 1);
+    assert_eq!(both.active_environment, "");
 }
 
 #[test]
