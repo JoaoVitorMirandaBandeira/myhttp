@@ -1,0 +1,135 @@
+{
+  "info": {
+    "name": "Loja sintética",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [{"key": "token", "value": "SEGREDO-colecao"}]
+  },
+  "variable": [
+    {"key": "host", "value": "http://localhost:8080"},
+    {"key": "antiga", "value": "SEGREDO-variavel-desativada", "disabled": true}
+  ],
+  "event": [{"listen": "prerequest", "script": {"exec": ["SCRIPT-colecao()"]}}],
+  "item": [
+    {
+      "name": "Pedidos",
+      "auth": {
+        "type": "basic",
+        "basic": [
+          {"key": "username", "value": "ana"},
+          {"key": "password", "value": "SEGREDO-pasta"}
+        ]
+      },
+      "variable": [{"key": "versao", "value": "v2"}],
+      "event": [{"listen": "test", "script": {"exec": ["SCRIPT-pasta()"]}}],
+      "item": [
+        {
+          "name": "Listar",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{host}}/{{versao}}/pedidos?pagina=1&chave=SEGREDO-parametro",
+              "query": [
+                {"key": "pagina", "value": "1"},
+                {"key": "chave", "value": "SEGREDO-parametro", "disabled": true}
+              ]
+            },
+            "header": [
+              {"key": "Accept", "value": "application/json"},
+              {"key": "X-Antigo", "value": "SEGREDO-cabecalho", "disabled": true}
+            ]
+          },
+          "response": [{"name": "Exemplo", "code": 200, "body": "EXEMPLO-resposta"}]
+        },
+        {
+          "name": "Público",
+          "event": [{"listen": "test", "script": {"exec": ["SCRIPT-requisicao()"]}}],
+          "request": {"url": "{{host}}/publico", "auth": {"type": "noauth"}}
+        },
+        {
+          "name": "Criar",
+          "request": {
+            "method": "POST",
+            "url": "{{host}}/pedidos",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"item\": 1}",
+              "options": {"raw": {"language": "json"}}
+            }
+          }
+        },
+        {
+          "name": "Nota XML",
+          "request": {
+            "method": "POST",
+            "url": "{{host}}/notas",
+            "body": {"mode": "raw", "raw": "<nota/>", "options": {"raw": {"language": "xml"}}}
+          }
+        },
+        {
+          "name": "Formulário",
+          "request": {
+            "method": "POST",
+            "url": "{{host}}/formulario",
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                {"key": "a", "value": "1"},
+                {"key": "senha", "value": "SEGREDO-campo", "disabled": true}
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Arquivos",
+      "auth": {
+        "type": "oauth2",
+        "oauth2": [{"key": "accessToken", "value": "SEGREDO-oauth"}]
+      },
+      "item": [
+        {
+          "name": "Enviar",
+          "request": {
+            "method": "POST",
+            "url": "{{host}}/enviar",
+            "body": {
+              "mode": "formdata",
+              "formdata": [{"key": "arquivo", "type": "file", "src": "/tmp/SEGREDO-caminho"}]
+            }
+          }
+        },
+        {
+          "name": "Binário",
+          "request": {
+            "method": "PUT",
+            "url": "{{host}}/binario",
+            "body": {"mode": "file", "file": {"src": "/tmp/SEGREDO-binario"}}
+          }
+        },
+        {
+          "name": "Consulta",
+          "request": {
+            "method": "POST",
+            "url": "{{host}}/graphql",
+            "auth": {
+              "type": "SEGREDO-tipo",
+              "SEGREDO-tipo": [{"key": "x", "value": "SEGREDO-x"}]
+            },
+            "body": {"mode": "graphql", "graphql": {"query": "{ a }"}}
+          }
+        },
+        {
+          "name": "https://ana:SEGREDO-usuario@exemplo.invalid/a?token=SEGREDO-nome",
+          "request": {
+            "url": "{{host}}/nomeada",
+            "body": {"mode": "raw", "raw": "SEGREDO-corpo-desativado", "disabled": true}
+          }
+        }
+      ]
+    }
+  ]
+}

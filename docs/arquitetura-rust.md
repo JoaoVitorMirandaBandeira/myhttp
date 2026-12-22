@@ -51,3 +51,9 @@ A autenticação substitui todos os cabeçalhos de mesmo nome, sem distinguir ma
 ## Limite da separação de credenciais
 
 A migração para o cofre e a exportação sanitizada não alteram o corpo da requisição, porque não há como distinguir credencial de dado. Uma credencial escrita no corpo continua no workspace e no arquivo exportado. Os demais limites estão em [Separação de credenciais](cofre-credenciais.md#limites).
+
+## Importação e reimportação do Postman
+
+Como o caminho textual identifica a pasta, o importador renomeia irmãs homônimas com um sufixo `(2)` e junta com `/` os nomes que conteriam `" / "`. Sem isso, uma pasta herdaria a autenticação e as variáveis de outra. `PostmanImport.notes` é o relatório por item.
+
+Antes de aplicar uma reimportação, `Workspace::find_duplicates` lista requisições com mesmo método, URL, pasta e nome (ou ambientes de mesmo nome) sem alterar o workspace. `Workspace::apply_import` acrescenta só os IDs escolhidos, com IDs novos. As requisições vão para uma coleção nova, que conserva a autenticação e as variáveis importadas; coleções existentes não são mescladas. Pastas vazias não são levadas.
