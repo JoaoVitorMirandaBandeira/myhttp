@@ -17,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "prototypes/desktop/Cargo.toml"
 ICON = "prototypes/desktop/assets/myhttp.png"
 GUIDE = "docs/instalacao-linux.md"
+LICENSE_FILE = "LICENSE"
+LICENSE_DOCUMENT = "licencas.md"
+LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT")
 PACKAGE = "myhttp-desktop"
 CRATE_BINARY = "myhttp-desktop-prototype"
 # Precisa ser igual ao app_id da janela para o menu reconhecer o aplicativo aberto.
@@ -24,8 +27,9 @@ APP_ID = "io.github.myhttp.Prototype"
 EM_X86_64 = 62
 ARCHITECTURE = "amd64"
 TRIPLE = "x86_64-unknown-linux-gnu"
-# Pendência: o dono do projeto ainda não escolheu o responsável por lançamentos.
-MAINTAINER = "Responsável a definir <a-definir@myhttp.invalid>"
+MAINTAINER = (
+    "JoaoVitorMirandaBandeira <JoaoVitorMirandaBandeira@users.noreply.github.com>"
+)
 
 # Bibliotecas do Ubuntu 24.04 e os pacotes que as fornecem.
 SONAMES = {
@@ -86,13 +90,17 @@ Categories=Development;
 StartupWMClass={APP_ID}
 """
 
-COPYRIGHT = """myhttp
+def copyright_text(license_text):
+    return f"""myhttp
 
-Licença do projeto: ainda não definida. A escolha é uma pendência do dono do projeto.
+Licença do projeto: MIT.
+
+{license_text.strip()}
 
 As dependências Rust compiladas no executável têm licenças próprias. O arquivo
-dependencias.md lista os identificadores declarados por elas. Ele não reproduz os textos
-das licenças, que a redistribuição pode exigir.
+dependencias.md lista os identificadores declarados por elas. O arquivo licencas.md
+reproduz os textos encontrados nas pastas dos crates e lista os crates sem arquivo
+de texto, com a licença declarada.
 """
 
 
@@ -206,8 +214,15 @@ def unlisted_libraries(binary):
     )
 
 
-def inventory(metadata):
-    """Lista (nome, versão, licença) do que é alcançado a partir do crate empacotado."""
+def declared_license(package):
+    license_name = package.get("license")
+    if not license_name and package.get("license_file"):
+        license_name = f"arquivo {Path(package['license_file']).name} do crate"
+    return license_name or "não declarada"
+
+
+def reachable_packages(metadata):
+    """Crates alcançados a partir do crate empacotado, sem dependências só de teste."""
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     root = metadata["resolve"]["root"]
@@ -221,15 +236,139 @@ def inventory(metadata):
             if dependency["pkg"] not in seen:
                 seen.add(dependency["pkg"])
                 pending.append(dependency["pkg"])
+    return sorted(
+        (packages[identifier] for identifier in seen - {root}),
+        key=lambda package: (package["name"], package["version"]),
+    )
 
-    entries = []
-    for identifier in seen - {root}:
-        package = packages[identifier]
-        license_name = package.get("license")
-        if not license_name and package.get("license_file"):
-            license_name = f"arquivo {Path(package['license_file']).name} do crate"
-        entries.append((package["name"], package["version"], license_name or "não declarada"))
-    return sorted(entries)
+
+def inventory(metadata):
+    """Lista (nome, versão, licença) do que é alcançado a partir do crate empacotado."""
+    return [
+        (package["name"], package["version"], declared_license(package))
+        for package in reachable_packages(metadata)
+    ]
+
+
+def _license_files(package):
+    """Arquivos de licença na pasta do crate, em ordem estável."""
+    manifest = package.get("manifest_path")
+    if not manifest:
+        return []
+    directory = Path(manifest).parent
+    if not directory.is_dir():
+        return []
+    root = directory.resolve()
+    found = {}
+
+    def add(path):
+        try:
+            resolved = path.resolve()
+            relative = resolved.relative_to(root)
+        except (OSError, ValueError):
+            return
+        if resolved.is_file():
+            found.setdefault(relative, path)
+
+    for path in directory.iterdir():
+        if path.name.upper().startswith(LICENSE_PREFIXES):
+            add(path)
+    license_file = package.get("license_file")
+    if license_file:
+        add(directory / license_file)
+    for folder_name in ("LICENSES", "licenses"):
+        folder = directory / folder_name
+        if folder.is_dir():
+            for path in folder.rglob("*"):
+                if path.is_file():
+                    add(path)
+    return [found[key] for key in sorted(found)]
+
+
+def _normalize_license_text(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _source_url(package):
+    return (
+        package.get("repository")
+        or f"https://crates.io/crates/{package['name']}/{package['version']}"
+    )
+
+
+def _needs_source(package):
+    return "MPL" in (package.get("license") or "").upper()
+
+
+def _source_note(package):
+    if not _needs_source(package):
+        return ""
+    return f" — código-fonte: {_source_url(package)}"
+
+
+def render_license_texts(metadata):
+    """Monta os textos das licenças das dependências, sem repetir texto igual."""
+    groups = {}
+    missing = []
+    for package in reachable_packages(metadata):
+        files = _license_files(package)
+        if not files:
+            if package.get("source") is None:
+                continue
+            missing.append(package)
+            continue
+        for path in files:
+            try:
+                text = _normalize_license_text(path.read_text(encoding="utf-8"))
+            except UnicodeDecodeError as error:
+                raise ValueError(
+                    f"texto de licença não é UTF-8 no crate {package['name']} "
+                    f"{package['version']}, arquivo {path.name}"
+                ) from error
+            refs = groups.setdefault(text, {})
+            key = (package["name"], package["version"])
+            entry = refs.setdefault(key, {"package": package, "files": set()})
+            entry["files"].add(path.name)
+
+    ordered_groups = sorted(
+        groups.items(),
+        key=lambda item: (min(item[1]), item[0]),
+    )
+    lines = [
+        "# Textos das licenças das dependências",
+        "",
+        "Dependências normais e de compilação para Linux x86-64, segundo o `cargo metadata`.",
+        "Cada texto aparece uma vez, agrupado pelos crates que o usam.",
+        "",
+        "## Textos das licenças",
+        "",
+    ]
+    if not ordered_groups:
+        lines += ["Nenhum crate traz arquivo de texto de licença.", ""]
+    for index, (text, refs) in enumerate(ordered_groups, start=1):
+        lines += [f"### Texto {index}", "", "Aplica-se a:", ""]
+        for (name, version), entry in sorted(refs.items()):
+            files = ", ".join(f"`{file_name}`" for file_name in sorted(entry["files"]))
+            lines.append(
+                f"- `{name}` {version} ({files}){_source_note(entry['package'])}"
+            )
+        lines += ["", "````text", text, "````", ""]
+
+    lines += ["## Crates sem arquivo de texto", ""]
+    if missing:
+        lines += [
+            "A licença indicada é apenas a declarada no `cargo metadata`; o texto não é",
+            "reproduzido aqui.",
+            "",
+        ]
+        for package in missing:
+            lines.append(
+                f"- `{package['name']}` {package['version']} — licença declarada: "
+                f"{declared_license(package)}{_source_note(package)}"
+            )
+    else:
+        lines.append("Nenhum crate ficou sem arquivo de texto de licença.")
+    return "\n".join(lines) + "\n"
 
 
 def render_inventory(entries, depends):
@@ -271,15 +410,17 @@ Description: cliente HTTP de desktop (protótipo em Rust)
 """
 
 
-def package_files(binary, version, depends, inventory_text, root):
+def package_files(binary, version, depends, inventory_text, license_document, root):
     """Monta o conteúdo do pacote como {caminho: (bytes, permissão)}."""
     documents = f"usr/share/doc/{PACKAGE}"
+    copyright = copyright_text((root / LICENSE_FILE).read_text(encoding="utf-8"))
     files = {
         f"usr/bin/{PACKAGE}": (binary, 0o755),
         f"usr/share/applications/{PACKAGE}.desktop": (DESKTOP_ENTRY.encode("utf-8"), 0o644),
         f"usr/share/pixmaps/{PACKAGE}.png": ((root / ICON).read_bytes(), 0o644),
-        f"{documents}/copyright": (COPYRIGHT.encode("utf-8"), 0o644),
+        f"{documents}/copyright": (copyright.encode("utf-8"), 0o644),
         f"{documents}/dependencias.md": (inventory_text.encode("utf-8"), 0o644),
+        f"{documents}/{LICENSE_DOCUMENT}": (license_document.encode("utf-8"), 0o644),
         f"{documents}/instalacao-linux.md": ((root / GUIDE).read_bytes(), 0o644),
     }
     checksums = "".join(
@@ -324,7 +465,8 @@ def build_package(binary, version, metadata, epoch, output_dir, root=ROOT):
     version = debian_version(version)
     depends = system_dependencies(binary, needed)
     inventory_text = render_inventory(inventory(metadata), depends)
-    files = package_files(binary, version, depends, inventory_text, root)
+    license_document = render_license_texts(metadata)
+    files = package_files(binary, version, depends, inventory_text, license_document, root)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{PACKAGE}_{version}_{ARCHITECTURE}"
