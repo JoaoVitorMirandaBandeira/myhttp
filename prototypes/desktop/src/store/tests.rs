@@ -6,6 +6,9 @@ use std::{
 
 use super::*;
 
+mod curl;
+mod disabled;
+mod history;
 mod import;
 mod organize;
 mod preview;
@@ -388,31 +391,23 @@ fn params_are_shown_in_the_url_without_changing_what_is_sent() {
 fn content_that_the_file_cannot_represent_is_refused() {
     let original = new_request();
     let base = form_from_request(&original);
-    let disabled = Row {
-        enabled: false,
-        ..Row::new("a", "1")
-    };
-    let refused: [fn(&mut Form, Row); 7] = [
-        |form, disabled| form.headers = vec![disabled],
-        |form, disabled| form.params = vec![disabled],
-        |form, disabled| {
-            form.body_kind = BodyKind::UrlEncoded;
-            form.urlencoded = vec![disabled];
-        },
-        |form, _| form.headers = vec![Row::new("", "sem nome")],
-        |form, _| {
+    let refused: [fn(&mut Form); 5] = [
+        |form| form.headers = vec![Row::new("", "sem nome")],
+        // Seria lido de volta como desativado.
+        |form| form.headers = vec![Row::new("# a", "1")],
+        |form| {
             form.body_kind = BodyKind::FormData;
             form.multipart = vec![MultipartRow::text("", "sem nome")];
         },
-        |form, _| form.body_kind = BodyKind::GraphQl,
-        |form, _| {
+        |form| form.body_kind = BodyKind::GraphQl,
+        |form| {
             form.body_kind = BodyKind::Raw;
             form.raw_format = 2;
         },
     ];
     for change in refused {
         let mut form = base.clone();
-        change(&mut form, disabled.clone());
+        change(&mut form);
         assert!(apply_form(&original, &form).is_err(), "{form:?}");
     }
 
@@ -462,7 +457,13 @@ fn malformed_lines_from_a_file_are_kept_as_they_are() {
     original.params = "solto".into();
     let mut form = form_from_request(&original);
     assert_eq!(form.headers[0], Row::new("", "linha solta"));
-    assert_eq!(form.headers[1], Row::new("# X", "y"));
+    assert_eq!(
+        form.headers[1],
+        Row {
+            enabled: false,
+            ..Row::new("X", "y")
+        }
+    );
     form.name = "Outro".into();
     let saved = apply_form(&original, &form).unwrap();
     assert_eq!(saved.method, original.method);

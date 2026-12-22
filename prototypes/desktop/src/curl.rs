@@ -1,0 +1,407 @@
+//! Colar um comando cURL no campo de URL e copiar a requisição como cURL. Na colagem, a
+//! análise é do núcleo, que não executa nada nem lê arquivos; aqui se decide qual aba recebe
+//! a requisição e o que aparece dos avisos.
+
+use gpui_kit::{prelude::*, *};
+use myhttp_core::{CurlError, CurlImport, Request, import_curl};
+
+use crate::{
+    Draft, Workbench, action,
+    response::ResponseState,
+    store::{self, Form, Row, form_from_request, new_request},
+    theme::*,
+};
+
+/// `None` quando o texto não é um comando cURL e a colagem segue normal.
+fn read(text: &str) -> Option<Result<CurlImport, CurlError>> {
+    text.trim_start()
+        .strip_prefix("curl")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        .then(|| import_curl(text))
+}
+
+/// O formulário não tem nada além do que uma requisição nova já traz. O nome não conta,
+/// porque é mantido.
+fn is_blank(form: &Form) -> bool {
+    let start = form_from_request(&new_request());
+    let empty = |rows: &[Row]| {
+        rows.iter()
+            .all(|row| row.key.is_empty() && row.value.is_empty() && row.description.is_empty())
+    };
+    form.method == start.method
+        && (form.url.is_empty() || form.url == start.url)
+        && empty(&form.params)
+        && empty(&form.headers)
+        && empty(&form.urlencoded)
+        && form.body_kind == start.body_kind
+        && form.raw.is_empty()
+        && form.auth == start.auth
+        && form.token == start.token
+        && form.auth_name.is_empty()
+        && form.auth_value.is_empty()
+}
+
+/// O que o comando traz, sobre a identidade da requisição que o recebe. Um nome escolhido
+/// pelo usuário fica.
+fn fill(current: Request, name: &str, imported: Request) -> Request {
+    Request {
+        id: current.id,
+        name: if name.trim().is_empty() || name == new_request().name {
+            imported.name
+        } else {
+            name.to_owned()
+        },
+        folder: current.folder,
+        variables: current.variables,
+        extra: current.extra,
+        ..imported
+    }
+}
+
+impl Workbench {
+    /// Devolve `true` quando a colagem foi um comando cURL, importado ou recusado. O texto
+    /// dele não chega ao campo.
+    pub fn paste_curl(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(result) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .and_then(|text| read(&text))
+        else {
+            return false;
+        };
+        match result {
+            Ok(imported) => {
+                self.drafts[id].curl_notice.clear();
+                self.receive_curl(id, imported, window, cx);
+            }
+            Err(error) => {
+                self.drafts[id].curl_notice = vec![format!("Comando cURL não importado. {error}")];
+                cx.notify();
+            }
+        }
+        true
+    }
+
+    /// O nome na tela, se a aba pode receber o comando sem apagar nada.
+    fn name_if_blank(&self, id: usize, cx: &App) -> Option<String> {
+        let draft = &self.drafts[id];
+        if !matches!(draft.response, ResponseState::Idle)
+            || draft.editing_custom_method
+            || draft.body.has_hidden_content(cx)
+        {
+            return None;
+        }
+        // Uma requisição salva e esvaziada só na tela ainda tem conteúdo no arquivo.
+        if let Some((collection, request)) = draft.slot {
+            let saved = &self.store.workspace().collections[collection].requests[request];
+            if !is_blank(&form_from_request(saved)) {
+                return None;
+            }
+        }
+        let form = draft.form(cx).ok()?;
+        is_blank(&form).then_some(form.name)
+    }
+
+    /// Preenche a aba, ou uma nova se ela já tiver conteúdo. Nada é enviado nem salvo.
+    fn receive_curl(
+        &mut self,
+        id: usize,
+        imported: CurlImport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (target, slot, request) = match self.name_if_blank(id, cx) {
+            Some(name) => {
+                let draft = &self.drafts[id];
+                let current = draft
+                    .base
+                    .clone()
+                    .or_else(|| {
+                        let (collection, request) = draft.slot?;
+                        let collection = &self.store.workspace().collections[collection];
+                        Some(collection.requests[request].clone())
+                    })
+                    .unwrap_or_else(|| Request {
+                        id: draft.request_id.clone(),
+                        ..new_request()
+                    });
+                (id, draft.slot, fill(current, &name, imported.request))
+            }
+            None => {
+                let current = Request {
+                    id: store::new_id(),
+                    ..new_request()
+                };
+                let name = current.name.clone();
+                let request = fill(current, &name, imported.request);
+                (self.drafts.len(), None, request)
+            }
+        };
+
+        let mut draft = Draft::new(target, slot, &request, window, cx);
+        draft.request_id.clone_from(&request.id);
+        // O formulário é comparado com o que foi importado, e não com uma requisição nova.
+        draft.base = Some(request);
+        draft.curl_notice = imported.warnings;
+        match self.drafts.get_mut(target) {
+            Some(old) => {
+                draft.draft_id.clone_from(&old.draft_id);
+                draft.request_id.clone_from(&old.request_id);
+                draft.collection_id.clone_from(&old.collection_id);
+                draft.request_tab = old.request_tab;
+                *old = draft;
+            }
+            None => self.drafts.push(draft),
+        }
+        self.select(target, cx);
+        self.touch(target, cx);
+        let url = self.drafts[target].url.clone();
+        window.on_next_frame(move |window, cx| {
+            url.read(cx).focus_handle(cx).focus(window, cx);
+        });
+    }
+
+    /// Copia a requisição como está na tela, sempre com as credenciais mascaradas.
+    pub fn copy_curl(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // Sem isto, um "copiado" anterior continuaria na tela se esta cópia não acontecer.
+        self.drafts[id].curl_notice.clear();
+        // Como no envio: um verbo digitado vale, e um inválido impede a cópia.
+        self.confirm_custom_method(id, window, cx);
+        if self.drafts[id].editing_custom_method {
+            return;
+        }
+        let screen = self.screen(cx);
+        let copied = self.drafts[id]
+            .edit(cx)
+            .and_then(|edit| self.store.copy_curl(&edit, &screen));
+        self.drafts[id].curl_notice = match copied {
+            Ok(copied) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.command));
+                std::iter::once("Comando cURL copiado.".to_owned())
+                    .chain(copied.warnings)
+                    .collect()
+            }
+            Err(error) => vec![format!("Comando cURL não copiado. {error}")],
+        };
+        cx.notify();
+    }
+
+    /// Avisos e erro da última colagem ou cópia de cURL nesta aba, até serem dispensados.
+    pub fn curl_notice(&self, id: usize, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let lines = self.drafts[id].curl_notice.clone();
+        if lines.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .id("curl-notice")
+                .role(Role::Status)
+                .aria_label(lines.join(" "))
+                .flex()
+                .items_start()
+                .gap_3()
+                .mx_5()
+                .mb(px(10.))
+                .text_size(px(12.))
+                .text_color(rgb(WARNING))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(lines.into_iter().map(|line| div().child(line))),
+                )
+                .child(
+                    action("dismiss-curl-notice")
+                        .flex_none()
+                        .px_2()
+                        .child("×")
+                        .accessibility_label("Dispensar avisos do cURL")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.drafts[id].curl_notice.clear();
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use myhttp_core::{AuthType, BodyType, CurlError, Request};
+
+    use super::{fill, is_blank, read};
+    use crate::store::{Form, Row, apply_form, form_from_request, new_request};
+
+    fn import(command: &str) -> (Request, Vec<String>) {
+        let imported = read(command).expect(command).expect(command);
+        (imported.request, imported.warnings)
+    }
+
+    #[test]
+    fn only_a_curl_command_is_taken_from_the_paste() {
+        for command in [
+            "curl https://exemplo.test",
+            "  curl\t-I https://exemplo.test",
+            "\ncurl \\\n  https://exemplo.test",
+        ] {
+            assert!(read(command).is_some(), "{command:?}");
+        }
+        for text in [
+            "",
+            "curl",
+            "curly https://exemplo.test",
+            "curl.exemplo.test/caminho",
+            "https://curl.se",
+            "$ curl https://exemplo.test",
+        ] {
+            assert!(read(text).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn method_url_headers_and_data_keep_quotes_and_escapes() {
+        let (request, warnings) = import(concat!(
+            "curl -X PUT 'https://exemplo.test/a?b=1&c=2' \\\n",
+            "  -H 'X-Nome: O'\\''Neil' \\\n",
+            "  --header \"X-Frase: diz \\\"oi\\\" por \\$5\" \\\n",
+            "  -H \"Content-Type: application/json\" \\\n",
+            "  --data-raw $'{\"linha\":\"a\\nb\"}'",
+        ));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.url, "https://exemplo.test/a?b=1&c=2");
+        assert_eq!(request.body_type, BodyType::Json);
+        assert_eq!(request.body, "{\"linha\":\"a\nb\"}");
+        let form = form_from_request(&request);
+        let headers: Vec<_> = form
+            .headers
+            .iter()
+            .map(|row| (row.key.as_str(), row.value.as_str()))
+            .collect();
+        assert_eq!(
+            headers,
+            [("X-Nome", "O'Neil"), ("X-Frase", "diz \"oi\" por $5")]
+        );
+
+        let (request, _) = import("curl -u ana:'s 3' -d a=1 -d b=2 https://exemplo.test");
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.auth_type, AuthType::Basic);
+        assert_eq!(request.auth_name, "ana");
+        assert_eq!(request.auth_value, "s 3");
+        assert_eq!(request.body_type, BodyType::Form);
+        assert_eq!(request.body, "a=1\nb=2");
+    }
+
+    #[test]
+    fn unknown_flags_are_listed_and_nothing_is_run_or_read() {
+        let (request, warnings) =
+            import("curl --inventada --outra=valor -d @/etc/hostname https://exemplo.test");
+        assert!(request.body.is_empty(), "o arquivo não pode ser lido");
+        for flag in ["--inventada", "--outra", "-d"] {
+            assert!(
+                warnings.iter().any(|warning| warning.contains(flag)),
+                "{flag}: {warnings:?}"
+            );
+        }
+        assert!(matches!(
+            read("curl https://exemplo.test -H \"X: $(cat segredo)\""),
+            Some(Err(CurlError::Shell(_)))
+        ));
+        assert!(matches!(
+            read("curl https://exemplo.test; rm -rf ."),
+            Some(Err(CurlError::Shell(_)))
+        ));
+    }
+
+    /// A aba mostra o importado e o gravaria de volta sem mudar nada.
+    #[test]
+    fn the_tab_keeps_what_was_imported() {
+        for command in [
+            "curl 'https://exemplo.test/a?b=%20#c'",
+            "curl https://exemplo.test --url-query 'q={{termo}}' --url-query 'r=a b&c'",
+            "curl https://exemplo.test -H 'Authorization: Bearer abc' -H 'X-Vazio;'",
+            "curl -u ana:senha https://exemplo.test",
+            "curl --json '{\"a\":1}' https://exemplo.test",
+            "curl -d 'a=1&b=x+y' https://exemplo.test",
+            "curl --data-raw 'texto\r\nsolto' -H 'Content-Type: text/xml' https://exemplo.test",
+            "curl -X PROPFIND https://exemplo.test",
+            "curl -I https://exemplo.test",
+        ] {
+            let (imported, _) = import(command);
+            let request = fill(new_request(), &new_request().name, imported);
+            let saved = apply_form(&request, &form_from_request(&request));
+            assert_eq!(saved.as_ref(), Ok(&request), "{command}");
+        }
+    }
+
+    #[test]
+    fn filling_keeps_the_identity_and_the_chosen_name() {
+        let mut current = new_request();
+        current.id = "atual".to_owned();
+        current.folder = "Pasta".to_owned();
+        current
+            .variables
+            .insert("host".to_owned(), "exemplo.test".to_owned());
+        let (imported, _) = import("curl https://exemplo.test");
+
+        let request = fill(current.clone(), &current.name, imported.clone());
+        assert_eq!(request.id, "atual");
+        assert_eq!(request.folder, "Pasta");
+        assert_eq!(request.variables, current.variables);
+        assert_eq!(request.name, imported.name);
+        assert_eq!(request.url, "https://exemplo.test");
+
+        let blank = fill(current.clone(), "  ", imported.clone());
+        assert_eq!(blank.name, imported.name);
+        assert_eq!(fill(current, "Meu nome", imported).name, "Meu nome");
+    }
+
+    #[test]
+    fn the_tab_shows_the_query_and_the_credential() {
+        let (request, _) = import(
+            "curl -u ana:senha https://exemplo.test --url-query 'q={{termo}}' --url-query 'r=a b&c'",
+        );
+        let form = form_from_request(&request);
+        assert_eq!(form.url, "https://exemplo.test?q={{termo}}&r=a%20b%26c");
+        assert_eq!(form.auth, AuthType::Basic);
+        assert_eq!(form.auth_name, "ana");
+        assert_eq!(form.auth_value, "senha");
+    }
+
+    #[test]
+    fn a_tab_with_any_content_is_not_overwritten() {
+        let start = form_from_request(&new_request());
+        assert!(is_blank(&start));
+        assert!(is_blank(&Form {
+            name: "Meu nome".to_owned(),
+            url: String::new(),
+            headers: vec![Row::default()],
+            ..start.clone()
+        }));
+        let row = Row {
+            key: "a".to_owned(),
+            ..Row::default()
+        };
+        let note = Row {
+            description: "nota".to_owned(),
+            ..Row::default()
+        };
+        let changes: [fn(&mut Form, &Row); 8] = [
+            |form, _| form.method = "POST".to_owned(),
+            |form, _| form.url = "https://exemplo.test".to_owned(),
+            |form, row| form.headers = vec![row.clone()],
+            |form, row| form.params = vec![row.clone()],
+            |form, _| form.raw = "{}".to_owned(),
+            |form, _| form.auth = AuthType::Bearer,
+            |form, _| form.token = "abc".to_owned(),
+            |form, _| form.auth_value = "abc".to_owned(),
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            for row in [&row, &note] {
+                let mut form = start.clone();
+                change(&mut form, row);
+                assert!(!is_blank(&form), "mudança {index}");
+            }
+        }
+    }
+}
