@@ -6,6 +6,7 @@ mod error;
 mod proxy;
 mod response;
 mod runtime;
+mod upload;
 
 pub use client::TransportClient;
 pub use config::{
@@ -14,6 +15,7 @@ pub use config::{
     RedirectPolicy, TlsOptions, TransportOptions,
 };
 pub use cookies::{CookieInfo, CookieJar};
-pub use error::{ErrorKind, TransportError};
+pub use error::{ErrorKind, FileError, FileErrorReason, TransportError};
 pub use response::{HttpResponse, HttpVersion, RedirectHop, ResponsePreview, ResponseTiming};
 pub use runtime::{HttpRuntime, InFlightRequest};
+pub use upload::{MultipartField, UploadBody};

@@ -29,6 +29,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 use url::Url;
 
+#[path = "transport/upload.rs"]
+mod upload;
+
 type BoxedBody = BoxBody<Bytes, std::convert::Infallible>;
 
 fn full_body(bytes: impl Into<Bytes>) -> BoxedBody {

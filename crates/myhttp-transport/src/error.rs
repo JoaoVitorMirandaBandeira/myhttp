@@ -1,5 +1,6 @@
 use std::error::Error as StdError;
 use std::io;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use thiserror::Error;
@@ -46,12 +47,60 @@ impl std::fmt::Display for ErrorKind {
     }
 }
 
+/// Motivo de um arquivo do corpo não poder ser enviado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileErrorReason {
+    NotFound,
+    PermissionDenied,
+    /// Pasta, FIFO, dispositivo ou outro tipo que não é um arquivo regular.
+    NotRegularFile,
+    /// Encolheu ou cresceu depois de medido.
+    SizeChanged,
+    Unreadable,
+}
+
+/// Falha em um arquivo do corpo, identificando qual. Não contém o conteúdo dele.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{}: {}", self.description(), path.display())]
+pub struct FileError {
+    path: PathBuf,
+    reason: FileErrorReason,
+}
+
+impl FileError {
+    pub(crate) fn new(path: &Path, reason: FileErrorReason) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            reason,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn reason(&self) -> FileErrorReason {
+        self.reason
+    }
+
+    fn description(&self) -> &'static str {
+        match self.reason {
+            FileErrorReason::NotFound => "Arquivo não encontrado",
+            FileErrorReason::PermissionDenied => "Sem permissão para ler o arquivo",
+            FileErrorReason::NotRegularFile => "O caminho não é um arquivo regular",
+            FileErrorReason::SizeChanged => "O arquivo mudou de tamanho durante o envio",
+            FileErrorReason::Unreadable => "Não foi possível ler o arquivo",
+        }
+    }
+}
+
 /// Erro seguro para UI e CLI, preservando a categoria da falha sem expor credenciais.
 #[derive(Debug, Error)]
 #[error("{message}")]
 pub struct TransportError {
     kind: ErrorKind,
     message: String,
+    file: Option<FileError>,
 }
 
 impl TransportError {
@@ -59,6 +108,19 @@ impl TransportError {
         Self {
             kind,
             message: message.into(),
+            file: None,
+        }
+    }
+
+    /// Arquivo do corpo que causou a falha; a categoria é [`ErrorKind::InvalidRequest`].
+    pub fn file_error(&self) -> Option<&FileError> {
+        self.file.as_ref()
+    }
+
+    pub(crate) fn file(error: FileError) -> Self {
+        Self {
+            file: Some(error.clone()),
+            ..Self::new(ErrorKind::InvalidRequest, error.to_string())
         }
     }
 

@@ -74,6 +74,25 @@ Motivações principais:
 - Não há limite de quantidade nem de tamanho de cookies no jar.
 - `HttpResponse` preserva os cabeçalhos recebidos, então seu `Debug` ainda mostra os valores de `Set-Cookie`, com ou sem jar.
 
+## Envio de arquivo e multipart (`#17`)
+
+### O que existe no transporte
+- **API**: `TransportClient::send_upload` recebe a requisição preparada (com `body` igual a `None`) e um `UploadBody`; `HttpRuntime::spawn_send_upload` e `send_upload_blocking` são os equivalentes. `send` não mudou.
+- **Origens**: `UploadBody::File` envia o conteúdo de um arquivo, com o `Content-Type` dos cabeçalhos da requisição (nenhum é acrescentado). `UploadBody::Multipart` envia campos de texto e de arquivo na ordem dada, com nomes repetidos.
+- **Multipart**: o nome do arquivo é o informado ou o do caminho, e o MIME é o informado ou `application/octet-stream`. MIME que não siga `tipo/subtipo[; nome=valor]` é recusado. Aspas, CR e LF em nomes viram `%22`, `%0D` e `%0A`. O delimitador tem 128 bits aleatórios e é gerado de novo se aparecer em um texto do formulário. O `Content-Type` gerado substitui o manual.
+- **Arquivos**: abertos e medidos antes da conexão e lidos em blocos de 64 KiB. `Content-Length` e `Transfer-Encoding` manuais são substituídos pelo tamanho medido.
+- **Erros de arquivo**: `TransportError::file_error()` devolve o caminho e o motivo (`NotFound`, `PermissionDenied`, `NotRegularFile`, `SizeChanged`, `Unreadable`), com `ErrorKind::InvalidRequest`. Só arquivos regulares são aceitos (ligações simbólicas são seguidas). Se o arquivo encolher ou crescer durante o envio, a requisição falha com `SizeChanged`.
+- **Cancelamento e tempo limite**: os arquivos são fechados ao fim de cada salto, inclusive quando o servidor parou de ler. O tempo limite total (30 s por padrão) inclui o envio.
+- **Redirecionamentos**: quando o corpo é preservado (`307`, `308` e `301`/`302` de métodos que não são `POST`), os arquivos são reabertos e medidos de novo só na mesma origem; para outra, a resposta 3xx é devolvida sem seguir. Quando vira `GET`, o corpo é descartado e as regras entre origens são as mesmas de `send`.
+- **Resposta antecipada**: se a resposta chegar inteira antes do fim do envio, o restante é abandonado.
+
+### Limites atuais
+- Alteração de conteúdo que mantenha o tamanho não é detectada.
+- Todos os arquivos de um formulário ficam abertos ao mesmo tempo, sujeitos ao limite de descritores do processo.
+- A conexão com um servidor que parou de ler pode permanecer aberta, com o que já estava em buffer, até ele voltar a ler ou fechar. No HTTP/2 ela pode continuar no pool, e um novo envio ao mesmo host pode esperar pela janela dela até o tempo limite (não verificado).
+- Um servidor HTTP/1.1 que responde (por exemplo, `413`) e fecha a conexão sem ler o resto pode produzir erro de conexão no lugar da resposta (não verificado).
+- Não há compressão, retomada, progresso de envio, `Expect: 100-continue` nem formato de workspace, exportação, CLI ou interface para estes corpos.
+
 ## Cobertura de verificação
 
 A suíte de integração em `crates/myhttp-transport/tests/transport.rs` e `crates/myhttp-engine/tests/check.rs` valida contra servidores locais em loopback (`127.0.0.1`):
@@ -88,5 +107,6 @@ A suíte de integração em `crates/myhttp-transport/tests/transport.rs` e `crat
 - Redirecionamentos desativados por padrão, seguimento com registro de saltos, conversão `POST` → `GET` em `303`, remoção de `Authorization` em cross-origin e detecção de loop (`ErrorKind::RedirectLimit`);
 - Timeout (`ErrorKind::Timeout`), cancelamento prévio e em voo (`ErrorKind::Cancelled`) sem bloquear a thread chamadora;
 - Limite de corpo por `Content-Length` e por streaming chunked (`ErrorKind::BodyTooLarge`), além de `HEAD` sem corpo;
+- Envio de arquivo e multipart (`tests/transport/upload.rs`): bytes exatos, campos repetidos, nomes com acento, aspas e quebra de linha, MIME, arquivo vazio e maior que o bloco, HTTP/1.1, HTTP/2, proxy em forma absoluta e `CONNECT`, reabertura em `307`/`308`, arquivo inutilizável antes de conectar, mudança de tamanho, cancelamento, tempo limite e resposta antecipada;
 - Respostas `401`/`403` preservadas como `HttpResponse` inspecionável separadas de falhas `Connect`, `Dns` e `Proxy`;
 - Execução ponta a ponta do comando `myhttp-engine send --json` sem expor segredos no `stdout`/`stderr`.

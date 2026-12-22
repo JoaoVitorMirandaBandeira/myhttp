@@ -6,6 +6,7 @@ use crate::client::TransportClient;
 use crate::config::CancelHandle;
 use crate::error::TransportError;
 use crate::response::HttpResponse;
+use crate::upload::UploadBody;
 
 /// Runtime compartilhado para executar envios HTTP fora da thread da interface.
 pub struct HttpRuntime {
@@ -50,6 +51,39 @@ impl HttpRuntime {
             receiver,
             finished: false,
         }
+    }
+
+    /// Como [`Self::spawn_send`], para corpo lido de arquivos.
+    pub fn spawn_send_upload(
+        &self,
+        client: TransportClient,
+        request: PreparedRequest,
+        upload: UploadBody,
+        cancel: CancelHandle,
+    ) -> InFlightRequest {
+        let (sender, receiver) = oneshot::channel();
+        let cancel_clone = cancel.clone();
+        self.runtime.spawn(async move {
+            let result = client.send_upload(&request, &upload, cancel_clone).await;
+            let _ = sender.send(result);
+        });
+        InFlightRequest {
+            cancel,
+            receiver,
+            finished: false,
+        }
+    }
+
+    /// Como [`Self::send_blocking`], para corpo lido de arquivos.
+    pub fn send_upload_blocking(
+        &self,
+        client: &TransportClient,
+        request: &PreparedRequest,
+        upload: &UploadBody,
+        cancel: CancelHandle,
+    ) -> Result<HttpResponse, TransportError> {
+        self.runtime
+            .block_on(client.send_upload(request, upload, cancel))
     }
 
     /// Executa o envio de forma síncrona até a conclusão (uso em CLI e testes).
