@@ -1,15 +1,22 @@
 use std::sync::OnceLock;
 
-use myhttp_core::PreparedRequest;
+use myhttp_core::{PreparedRequest, PreparedUpload};
 use myhttp_transport::{
     CancelHandle, ErrorKind, HttpRuntime, TransportClient, TransportError, TransportOptions,
 };
 
-use crate::demo::{Exchange, SendError};
+use crate::{
+    demo::{Exchange, SendError},
+    upload::to_upload_body,
+};
 
 static HTTP: OnceLock<Result<(HttpRuntime, TransportClient), TransportError>> = OnceLock::new();
 
-pub async fn send(request: PreparedRequest, cancel: CancelHandle) -> Result<Exchange, SendError> {
+pub async fn send(
+    request: PreparedRequest,
+    upload: Option<PreparedUpload>,
+    cancel: CancelHandle,
+) -> Result<Exchange, SendError> {
     let (runtime, client) = HTTP
         .get_or_init(|| {
             Ok((
@@ -19,8 +26,13 @@ pub async fn send(request: PreparedRequest, cancel: CancelHandle) -> Result<Exch
         })
         .as_ref()
         .map_err(transport_error)?;
-    runtime
-        .spawn_send(client.clone(), request, cancel)
+    let in_flight = match upload.map(to_upload_body) {
+        Some(upload_body) => {
+            runtime.spawn_send_upload(client.clone(), request, upload_body, cancel)
+        }
+        None => runtime.spawn_send(client.clone(), request, cancel),
+    };
+    in_flight
         .recv_async()
         .await
         .map(Exchange::from_http)
