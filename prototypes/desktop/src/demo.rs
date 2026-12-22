@@ -1,3 +1,4 @@
+use myhttp_core::PreparedRequest;
 use myhttp_transport::{DEFAULT_PREVIEW_BYTES, HttpResponse};
 use serde_json::{Value, json};
 
@@ -83,22 +84,57 @@ pub enum Payload {
 pub struct SimulatedRequest<'a> {
     pub method: &'a str,
     pub url: &'a str,
-    pub missing_url_variable: Option<&'a str>,
-    pub environment: &'a str,
     pub headers: &'a [(String, String)],
     pub payload: Payload,
 }
 
-pub fn simulate(request: SimulatedRequest<'_>) -> Result<Exchange, SendError> {
-    if let Some(variable) = request.missing_url_variable {
-        return Err(SendError {
-            title: "Variável não definida",
-            detail: format!(
-                "{variable} não existe em \"{}\". Defina a variável no ambiente ou troque de ambiente.",
-                request.environment
-            ),
+/// Entrega à API demo o que o núcleo preparou; o `Content-Type` diz como ler o corpo.
+pub fn simulate_prepared(request: &PreparedRequest) -> Result<Exchange, SendError> {
+    let headers: Vec<(String, String)> = request
+        .headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let content_type = headers
+        .iter()
+        .find(|(name, _)| name == "content-type")
+        .map_or("", |(_, value)| {
+            value.split(';').next().unwrap_or_default().trim()
         });
-    }
+    let body = request.body.as_deref().unwrap_or_default();
+    let json = || {
+        if body.is_empty() {
+            Ok(json!({}))
+        } else {
+            serde_json::from_slice(body).map_err(|_| "JSON inválido".to_owned())
+        }
+    };
+    let payload = match content_type {
+        _ if request.body.is_none() => Payload::Object(Ok(json!({}))),
+        "application/json" => Payload::Object(json()),
+        "application/graphql" => Payload::GraphQl(json()),
+        "application/octet-stream" => Payload::Binary,
+        "application/x-www-form-urlencoded" => Payload::Object(Ok(Value::Object(
+            url::form_urlencoded::parse(body)
+                .map(|(name, value)| (name.into_owned(), Value::String(value.into_owned())))
+                .collect(),
+        ))),
+        other => Payload::Object(Err(format!("A API demo espera JSON, recebeu {other}"))),
+    };
+    simulate(SimulatedRequest {
+        method: request.method.as_str(),
+        url: request.url.as_str(),
+        headers: &headers,
+        payload,
+    })
+}
+
+pub fn simulate(request: SimulatedRequest<'_>) -> Result<Exchange, SendError> {
     let url = url::Url::parse(request.url)
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
@@ -112,7 +148,7 @@ pub fn simulate(request: SimulatedRequest<'_>) -> Result<Exchange, SendError> {
         name.eq_ignore_ascii_case("Authorization") && value == "Bearer demo-token"
     });
     let (status, body) = if path.starts_with("/contas") && !authorized {
-        (401, Some(json!({ "erro": "Token ausente ou inválido" })))
+        (401, Some(json!({ "error": "Token ausente ou inválido" })))
     } else if request.method == "GET" && has_id(path, "/contas/") {
         (
             200,
@@ -311,8 +347,6 @@ mod tests {
         simulate(SimulatedRequest {
             method,
             url: &format!("http://localhost:8080{path}"),
-            missing_url_variable: None,
-            environment: "Local",
             headers: &[("Authorization".into(), format!("Bearer {token}"))],
             payload,
         })
@@ -368,21 +402,41 @@ mod tests {
     }
 
     #[test]
-    fn deletion_has_no_body_and_missing_url_variables_have_no_http_status() {
+    fn deletion_has_no_body() {
         let deleted = send("DELETE", "/usuarios/7", "", Payload::Object(Ok(json!({}))));
         assert_eq!(deleted.status, 204);
         assert!(deleted.original.is_empty());
-        let error = simulate(SimulatedRequest {
-            method: "GET",
-            url: "{{baseUrl}}/contas/42",
-            missing_url_variable: Some("{{baseUrl}}"),
-            environment: "Sem ambiente",
-            headers: &[],
-            payload: Payload::Object(Ok(json!({}))),
-        })
-        .err()
-        .unwrap();
-        assert_eq!(error.title, "Variável não definida");
-        assert!(error.detail.contains("\"Sem ambiente\""));
+    }
+
+    #[test]
+    fn prepared_bodies_reach_the_demo_according_to_their_content_type() {
+        let send = |content_type: &'static str, body: &str| {
+            let request = PreparedRequest {
+                method: http::Method::POST,
+                url: "http://localhost/contas".parse().unwrap(),
+                headers: vec![
+                    (
+                        http::header::AUTHORIZATION,
+                        http::HeaderValue::from_static("Bearer demo-token"),
+                    ),
+                    (
+                        http::header::CONTENT_TYPE,
+                        http::HeaderValue::from_static(content_type),
+                    ),
+                ],
+                body: Some(body.into()),
+            };
+            simulate_prepared(&request).ok().unwrap()
+        };
+        for (content_type, body) in [
+            ("application/json", r#"{"titular":"Ana"}"#),
+            ("application/x-www-form-urlencoded", "titular=Ana"),
+        ] {
+            let created = send(content_type, body);
+            assert_eq!(created.status, 201, "{content_type}");
+            assert!(created.original.contains("\"titular\":\"Ana\""));
+        }
+        assert_eq!(send("text/plain; charset=utf-8", "Ana").status, 400);
+        assert_eq!(send("application/json", "{").status, 400);
     }
 }

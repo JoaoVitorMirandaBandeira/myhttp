@@ -443,7 +443,7 @@ fn renaming_in_the_tree_is_not_undone_by_a_recovered_draft() {
 fn a_recovered_draft_can_return_to_the_authentication_of_the_file() {
     let (_dir, mut store) = opened();
     let mut tab = changed(&store, (0, 1));
-    tab.form.auth = AuthChoice::Bearer;
+    tab.form.auth = AuthType::Bearer;
     store.store_drafts(std::slice::from_ref(&tab)).unwrap();
     let recovered = store.recover_drafts().0.remove(0);
 
@@ -451,8 +451,11 @@ fn a_recovered_draft_can_return_to_the_authentication_of_the_file() {
     next.collections[0].requests[1].auth_type = AuthType::Basic;
     next.collections[0].requests[1].auth_value = "segredo".into();
     store.write(next).unwrap();
+    // A aba recuperada parte do rascunho e recebe o que o arquivo tem.
+    tab.form = form_from_request(&recovered.request);
+    recall_auth(&mut tab.form, &store.workspace().collections[0].requests[1]);
     tab.base = Some(recovered.request);
-    tab.form.auth = AuthChoice::Keep;
+    tab.form.auth = AuthType::Basic;
     store.save_edit(&tab, Active::Keep).unwrap();
     let saved = &store.workspace().collections[0].requests[1];
     assert_eq!(saved.auth_type, AuthType::Basic);
