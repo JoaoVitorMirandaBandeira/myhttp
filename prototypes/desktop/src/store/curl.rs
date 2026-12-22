@@ -75,11 +75,9 @@ impl CurlOutgoing {
     ) -> Result<Copied, String> {
         let prepared = self.outgoing.prepare(vault).map_err(error_text)?;
         let copied = copy_as_curl(&prepared.request).map_err(|error| error.to_string())?;
-        let mut warnings = self.warnings;
-        warnings.extend(copied.notes);
         Ok(Copied {
             command: copied.command,
-            warnings,
+            warnings: self.warnings,
         })
     }
 }

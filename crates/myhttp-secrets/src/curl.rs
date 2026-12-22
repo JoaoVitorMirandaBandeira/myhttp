@@ -9,17 +9,12 @@ use thiserror::Error;
 #[derive(Clone, PartialEq, Eq)]
 pub struct CurlCopy {
     pub command: String,
-    /// Trechos que não puderam entrar no comando, sem os valores.
-    pub notes: Vec<String>,
 }
 
 impl fmt::Debug for CurlCopy {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         // O comando contém as credenciais reais.
-        formatter
-            .debug_struct("CurlCopy")
-            .field("notes", &self.notes)
-            .finish_non_exhaustive()
+        formatter.debug_struct("CurlCopy").finish_non_exhaustive()
     }
 }
 
@@ -33,8 +28,6 @@ pub enum CurlCopyError {
     HeadBody,
     #[error("Há um cabeçalho que não pode ser copiado no comando.")]
     Header,
-    #[error("Informe um nome válido para a API key.")]
-    ApiKey,
     #[error("A requisição contém um caractere nulo, que não cabe em um comando.")]
     Nul,
     #[error("O corpo da requisição não está em texto UTF-8.")]
@@ -104,10 +97,7 @@ pub fn copy_as_curl(request: &PreparedRequest) -> Result<CurlCopy, CurlCopyError
         let _ = write!(command, " \\\n  {flag} {}", quote(&value));
     }
 
-    Ok(CurlCopy {
-        command,
-        notes: Vec::new(),
-    })
+    Ok(CurlCopy { command })
 }
 
 /// Recusa o que faria o cURL ler um arquivo ou usar outro protocolo.

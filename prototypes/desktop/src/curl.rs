@@ -8,7 +8,7 @@ use myhttp_core::{CurlError, CurlImport, Request, import_curl};
 use crate::{
     Draft, Workbench, action,
     response::ResponseState,
-    store::{self, Form, Row, form_from_request, new_request, simulated_vault, system_vault},
+    store::{self, Form, Row, form_from_request, new_request, system_vault},
     theme::*,
 };
 
@@ -192,17 +192,10 @@ impl Workbench {
                 return;
             }
         };
-        let live_http = self.live_http;
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    if live_http {
-                        outgoing.copy(system_vault())
-                    } else {
-                        outgoing.copy(simulated_vault)
-                    }
-                })
+                .spawn(async move { outgoing.copy(system_vault()) })
                 .await;
             let _ = view.update(cx, |this, cx| {
                 match result {

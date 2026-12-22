@@ -91,7 +91,6 @@ fn linhas_desativadas_ficam_fora_do_comando() {
     original.body_type = BodyType::Form;
     original.body = format!("# senha={SECRET}\nb=2\n# outra");
     let copied = copy(&prepare(original.clone()));
-    assert!(copied.notes.is_empty(), "{:?}", copied.notes);
     assert!(!copied.command.contains(SECRET), "{}", copied.command);
     assert!(!copied.command.contains('#'), "{}", copied.command);
     round_trip(&original);
@@ -103,8 +102,6 @@ fn round_trip_preserva_os_campos() {
     plain.url = "{{base}}/itens?x=1#parte".into();
     plain.headers = "Accept: application/json\nX-Vazio:\nX-Aspas: a'b \"c\" \\d".into();
     plain.params = "q={{token}}\nnome com espaço=a b&c=d\n+x=@arquivo".into();
-    let copied = copy(&prepare(plain.clone()));
-    assert!(copied.notes.is_empty());
     let imported = round_trip(&plain);
     assert_eq!(imported.method, plain.method);
 
@@ -164,13 +161,16 @@ fn credenciais_e_variaveis_saem_resolvidas_no_comando() {
         let copied = copy(&prepared);
         assert!(!copied.command.contains("cabecalho-antigo"));
         assert!(!copied.command.contains("{{"), "{}", copied.command);
+        let credential = match auth_type {
+            AuthType::Bearer => "authorization: Bearer a b&c=d",
+            AuthType::Basic => "authorization: Basic w6kgKyAlOmEgYiZjPWQ=",
+            AuthType::ApiHeader => "x-chave: a b&c=d",
+            AuthType::ApiQuery => "chave=a+b%26c%3Dd",
+            AuthType::None | AuthType::Inherit => unreachable!("tipo sem credencial"),
+        };
         assert!(
-            copied.command.contains("a b&c=d")
-                || copied.command.contains("a+b%26c%3Dd")
-                || copied.command.contains("Y QmMmYz1k")
-                || copied.command.contains("é + %")
-                || copied.command.contains("%C3%A9+%2B+%25"),
-            "{}",
+            copied.command.contains(credential),
+            "{auth_type:?}: esperado {credential:?} em {}",
             copied.command
         );
         // Só a API key na URL remove o parâmetro; nos demais casos ele continua.

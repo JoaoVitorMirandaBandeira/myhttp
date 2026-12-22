@@ -156,6 +156,29 @@ fn credentials_and_vault_references_are_resolved_without_logging_them() {
 }
 
 #[test]
+fn the_injected_vault_value_goes_into_the_command() {
+    let (_dir, store) = plain();
+    let mut form = form_at(&store, 0, 0);
+    form.auth = AuthType::Bearer;
+    form.token = "myhttp-secret://keyring/chave".into();
+    let copied = store
+        .curl_outgoing(&edit(Some((0, 0)), form), &screen(&store))
+        .expect("preparo")
+        .copy(|reference| {
+            assert_eq!(reference.to_string(), "myhttp-secret://keyring/chave");
+            Ok(SecretValue::new("valor-injetado"))
+        })
+        .expect("cópia");
+    assert!(
+        copied
+            .command
+            .contains("authorization: Bearer valor-injetado"),
+        "{}",
+        copied.command
+    );
+}
+
+#[test]
 fn missing_variable_or_unavailable_vault_fails_with_the_reason() {
     let (_dir, store) = plain();
     let mut form = form_at(&store, 0, 0);
