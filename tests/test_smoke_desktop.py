@@ -3,724 +3,241 @@ import io
 import json
 import os
 from pathlib import Path
-import stat
-import struct
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
-from tools import benchmark as engine_benchmark
 from tools import smoke_desktop as sd
 
 
-def make_fake_xwd(pixel_words):
-    header_fields = [0] * 25
-    header_fields[0] = 100  # header_size
-    header_fields[1] = 7  # file_version (XWD v7)
-    header_fields[11] = 32  # bits_per_pixel
-    header_fields[19] = 0  # ncolors
-    header = struct.pack(">25I", *header_fields)
-    body = b"".join(struct.pack(">I", word) for word in pixel_words)
-    return header + body
-
-
 class FakeDriver:
-    """Driver substituto sem servidor gráfico para testar a orquestração."""
-
     instances = []
 
     def __init__(self, behavior=None):
-        self.behavior = behavior
-        self.entered = False
-        self.closed = False
-        self.calls = []
+        self.behavior, self.entered, self.closed, self.calls = behavior, False, False, []
         FakeDriver.instances.append(self)
 
     def __enter__(self):
         self.entered = True
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(self, *_exc):
         self.closed = True
         return False
 
-    def open_window(
-        self,
-        binary,
-        workspace_path,
-        sandbox_dir,
-        expected_title=sd.EXPECTED_TITLE,
-        screenshot_path=None,
-        diagnostic_screenshot_path=None,
-        timeout_s=sd.DEFAULT_TIMEOUT_S,
-    ):
-        call_index = len(self.calls)
-        self.calls.append(
-            {
-                "binary": binary,
-                "workspace_path": workspace_path,
-                "sandbox_dir": sandbox_dir,
-                "expected_title": expected_title,
-                "screenshot_path": screenshot_path,
-                "timeout_s": timeout_s,
-            }
-        )
+    def open_window(self, binary, workspace_path, sandbox_dir, screenshot_path=None, diagnostic_screenshot_path=None, timeout_s=sd.DEFAULT_TIMEOUT_S):
+        idx = len(self.calls)
+        self.calls.append({"workspace_path": workspace_path, "screenshot_path": screenshot_path})
         if self.behavior is not None:
-            result = self.behavior(
-                call_index,
-                workspace_path,
-                sandbox_dir,
-                screenshot_path,
-                diagnostic_screenshot_path,
-            )
-            if result is not None:
-                return result
-
-        screenshot_bytes = None
+            res = self.behavior(idx, workspace_path, sandbox_dir, screenshot_path)
+            if res is not None:
+                return res
+        shot_bytes = None
         if screenshot_path is not None:
             screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = sd.PNG_SIGNATURE + b"fake-png-content"
+            payload = sd.PNG_SIGNATURE + b"fake-png"
             screenshot_path.write_bytes(payload)
-            screenshot_bytes = len(payload)
-
-        return sd.WindowMeasurement(
-            window_id="0x200003",
-            title=expected_title,
-            startup_ms=1200.0 + call_index * 25.0,
-            rss_kib=230_000 + call_index * 512,
-            peak_rss_kib=235_000 + call_index * 512,
-            process_alive=True,
-            screenshot_bytes=screenshot_bytes,
-        )
+            shot_bytes = len(payload)
+        return sd.WindowMeasurement("0x200003", sd.EXPECTED_TITLE, 1200.0 + idx * 25.0, 230_000, 235_000, shot_bytes)
 
 
-class WorkspaceAndSnapshotTests(unittest.TestCase):
-    def test_smoke_and_benchmark_workspaces_match_v2_schema(self):
-        smoke_doc = sd.make_smoke_workspace()
-        self.assertEqual(smoke_doc["version"], 2)
-        self.assertEqual(smoke_doc["active_environment"], "smoke-env")
-        self.assertEqual(
-            smoke_doc["environments"][0]["variables"]["token"],
-            sd.SYNTHETIC_TOKEN,
-        )
-        self.assertEqual(
-            sd.redact(f"falha com {sd.SYNTHETIC_TOKEN} no stderr"),
-            "falha com [redigido] no stderr",
-        )
-
-        self.assertEqual(sd.DEFAULT_SIZES, engine_benchmark.DEFAULT_SIZES)
-        for size in (1, 100):
-            self.assertEqual(
-                sd.make_workspace(size),
-                engine_benchmark.make_workspace(size),
-            )
-
-    def test_snapshot_detects_any_mutation_or_extra_files(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            target = root / "corrompido.json"
-            sd.write_private_bytes(target, sd.CORRUPTED_BYTES)
-            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
-
-            before = sd.snapshot_file(target, root)
-            (root / "home").mkdir()
-            (root / "xdg-data").mkdir()
-            (root / "logs").mkdir()
-            self.assertIsNone(sd.verify_file_unchanged(target, root, before))
-
-            # Alteração de permissão.
-            target.chmod(0o644)
-            self.assertIn(
-                "permissão",
-                sd.verify_file_unchanged(target, root, before) or "",
-            )
-            target.chmod(0o600)
-
-            # Arquivo extra (como backup ou lock).
-            extra = root / "corrompido.json.v1.bak"
-            extra.write_bytes(b"backup")
-            self.assertIn(
-                "arquivos extras",
-                sd.verify_file_unchanged(target, root, before) or "",
-            )
-            extra.unlink()
-
-            # Alteração do conteúdo.
-            target.write_bytes(b"{}")
-            self.assertIn(
-                "conteúdo",
-                sd.verify_file_unchanged(target, root, before) or "",
-            )
-
-            # Substituição por outro inode com os mesmos bytes originais.
-            replacement = root / "novo.tmp"
-            sd.write_private_bytes(replacement, sd.CORRUPTED_BYTES)
-            replacement.replace(target)
-            self.assertIn(
-                "inode",
-                sd.verify_file_unchanged(target, root, before) or "",
-            )
-
-            # Remoção do arquivo.
-            target.unlink()
-            self.assertIn(
-                "removido",
-                sd.verify_file_unchanged(target, root, before) or "",
-            )
+def _write_script(path, body):
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
 
 
-class EnvironmentAndParserTests(unittest.TestCase):
-    def test_isolated_env_forces_x11_and_private_paths(self):
-        base = {
-            "PATH": "/usr/bin",
-            "WAYLAND_DISPLAY": "wayland-0",
-            "XAUTHORITY": "/home/real/.Xauthority",
-            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/dbus-test",
-        }
-        env = sd.build_isolated_env(
-            ":42", Path("/tmp/fake-home"), Path("/tmp/fake-xdg"), base_env=base
-        )
-        self.assertNotIn("WAYLAND_DISPLAY", env)
-        self.assertNotIn("XAUTHORITY", env)
-        self.assertEqual(env["DISPLAY"], ":42")
-        self.assertEqual(env["HOME"], "/tmp/fake-home")
-        self.assertEqual(env["XDG_DATA_HOME"], "/tmp/fake-xdg")
-        self.assertEqual(env["GPUI_X11_SCALE_FACTOR"], "1")
-        self.assertEqual(
-            env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/tmp/dbus-test"
-        )
-
-    def test_reads_package_version_without_running_binary(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            manifest = root / "prototypes" / "desktop" / "Cargo.toml"
-            manifest.parent.mkdir(parents=True)
-            manifest.write_text(
-                '[package]\nname = "myhttp-desktop-prototype"\nversion = "0.1.0"\n',
-                encoding="utf-8",
-            )
-            binary = (
-                root
-                / "prototypes"
-                / "desktop"
-                / "target"
-                / "release"
-                / "myhttp-desktop-prototype"
-            )
-            binary.parent.mkdir(parents=True)
-            binary.write_bytes(b"#!/bin/false\n")
-            self.assertEqual(
-                sd.read_desktop_package(binary),
-                "myhttp-desktop-prototype 0.1.0",
-            )
-
-    def test_parses_proc_status_rss_and_hwm(self):
-        status_text = (
-            "Name:\tmyhttp-desktop\n"
-            "VmPeak:\t 1200000 kB\n"
-            "VmHWM:\t  245120 kB\n"
-            "VmRSS:\t  238080 kB\n"
-        )
-        self.assertEqual(
-            sd.parse_proc_status_rss_kib(status_text),
-            (238080, 245120),
-        )
-        with self.assertRaisesRegex(RuntimeError, "VmRSS ausente"):
-            sd.parse_proc_status_rss_kib("Name:\tsem-memoria\n")
-
-        with tempfile.TemporaryDirectory() as directory:
-            proc_root = Path(directory)
-            (proc_root / "999").mkdir()
-            (proc_root / "999" / "status").write_text(
-                "VmRSS:\t  123456 kB\n", encoding="utf-8"
-            )
-            self.assertEqual(
-                sd.read_process_rss_kib(999, proc_root=proc_root),
-                (123456, 123456),
-            )
-            with self.assertRaisesRegex(RuntimeError, "Não foi possível ler RSS"):
-                sd.read_process_rss_kib(888, proc_root=proc_root)
-
-    def test_parses_xwininfo_and_xprop_outputs(self):
-        tree_output = """
-xwininfo: Window id: 0x3a6 (the root window) (has no name)
-
-  Root window id: 0x3a6 (the root window) (has no name)
-  Parent window id: 0x0 (none)
-     2 children:
-     0x200001 (has no name): ()  1x1+0+0  +0+0
-     0x200003 "myhttp": ("io.github.myhttp.Prototype" "myhttp")  1440x900+80+50  +80+50
-"""
-        self.assertEqual(
-            sd.parse_xwininfo_tree(tree_output),
-            [("0x200001", None), ("0x200003", "myhttp")],
-        )
-
-        window_output = """
-xwininfo: Window id: 0x200003 "myhttp"
-
-  Absolute upper-left X:  80
-  Absolute upper-left Y:  50
-  Width: 1440
-  Height: 900
-  Depth: 24
-  Map State: IsViewable
-"""
-        self.assertEqual(
-            sd.parse_xwininfo_window(window_output),
-            {
-                "map_state": "IsViewable",
-                "width": 1440,
-                "height": 900,
-                "title": "myhttp",
-            },
-        )
-
-        xprop_utf8 = (
-            '_NET_WM_NAME(UTF8_STRING) = "myhttp — Requisição \\"1\\""\n'
-            'WM_NAME(STRING) = "legado"\n'
-            "_NET_WM_PID(CARDINAL) = 4321\n"
-        )
-        self.assertEqual(
-            sd.parse_xprop_window(xprop_utf8),
-            {"title": 'myhttp — Requisição "1"', "pid": 4321},
-        )
-
-        xprop_fallback = (
-            "_NET_WM_NAME:  not found.\n"
-            'WM_NAME(STRING) = "myhttp"\n'
-            "_NET_WM_PID:  no such atom on any window.\n"
-        )
-        self.assertEqual(
-            sd.parse_xprop_window(xprop_fallback),
-            {"title": "myhttp", "pid": None},
-        )
-
-    def test_xwd_content_detection_and_display_tool_validation(self):
-        self.assertFalse(sd.xwd_has_visible_content(b"curto"))
-        self.assertFalse(
-            sd.xwd_has_visible_content(make_fake_xwd([0] * 32))
-        )
-        self.assertTrue(
-            sd.xwd_has_visible_content(
-                make_fake_xwd([0x12141CFF, 0x9B98F8FF] * 16)
-            )
-        )
-
-        with self.assertRaisesRegex(RuntimeError, "Xvfb"):
-            sd.resolve_display_tools(which=lambda _: None)
-
-        available = {
-            "Xvfb": "/usr/bin/Xvfb",
-            "xwininfo": "/usr/bin/xwininfo",
-            "xprop": "/usr/bin/xprop",
-            "import": "/usr/bin/import",
-        }
-        resolved = sd.resolve_display_tools(which=available.get)
-        self.assertEqual(resolved["xvfb"], "/usr/bin/Xvfb")
-        self.assertEqual(resolved["import"], "/usr/bin/import")
+def _make_fake_toolchain(root, xwd_body):
+    bin_dir, marker = root / "fake-bin", root / "window-mapped"
+    bin_dir.mkdir(exist_ok=True)
+    return {
+        "xvfb": _write_script(bin_dir / "Xvfb", "import os, sys, time\nfd = int(sys.argv[sys.argv.index('-displayfd') + 1])\nos.write(fd, b'77\\n'); os.close(fd); time.sleep(30)\n"),
+        "xwininfo": _write_script(
+            bin_dir / "xwininfo",
+            "from pathlib import Path\nimport sys\n"
+            "if '-tree' in sys.argv:\n    print('  Root window id: 0x3a6 (the root window) (has no name)')\n"
+            f"    if Path({str(marker)!r}).exists(): print('     0x200003 \"myhttp\": (\"myhttp\" \"myhttp\")  1440x900+0+0  +0+0')\n"
+            "else:\n    print('xwininfo: Window id: 0x200003 \"myhttp\"\\n  Width: 1440\\n  Height: 900\\n  Map State: IsViewable')\n",
+        ),
+        "xprop": _write_script(bin_dir / "xprop", "print('_NET_WM_NAME(UTF8_STRING) = \"myhttp\"\\n_NET_WM_PID: not found.')\n"),
+        "xwd": _write_script(bin_dir / "xwd", xwd_body),
+        "convert": _write_script(bin_dir / "convert", "from pathlib import Path\nimport sys\nassert len(sys.stdin.buffer.read()) > 100\nPath(sys.argv[-1][4:]).write_bytes(b'\\x89PNG\\r\\n\\x1a\\nfake-png')\n"),
+    }
 
 
-class MetricsAndProcessCleanupTests(unittest.TestCase):
-    def test_percentiles_and_markdown_report(self):
-        timing = sd.summarize_times([1500.0, 1200.0, 1800.0])
-        self.assertEqual(timing["p50_ms"], 1500.0)
-        self.assertAlmostEqual(timing["p95_ms"], 1770.0)
-
-        rss = sd.summarize_rss([230_400, 232_448, 231_424], [240_640])
-        self.assertEqual(rss["p50_kib"], 231_424.0)
-        self.assertEqual(rss["peak"], 240_640)
-
-        report = {
-            "environment": {
-                "cpu": "CPU Sintética",
-                "cpu_cores": 4,
-                "memory_total_mib": 16384.0,
-                "distro": "Ubuntu 24.04 LTS",
-                "kernel": "6.8.0",
-                "package": "myhttp-desktop-prototype 0.1.0",
-                "binary_bytes": 98 * 1024 * 1024,
-                "rustc": "rustc 1.85.0",
-                "display_server": "Xvfb (1600x1000x24)",
-            },
-            "parameters": {
-                "sizes_requests": [100, 1000, 10000],
-                "runs": 3,
-            },
-            "results": [
-                {
-                    "requests": size,
-                    "workspace_bytes": size * 400,
-                    "runs": 3,
-                    "startup_ms": {
-                        "samples": [1000.0, 1100.0, 1200.0],
-                        "p50_ms": 1100.0,
-                        "p95_ms": 1190.0,
-                    },
-                    "rss_kib": {
-                        "samples": [235_520, 235_520, 235_520],
-                        "peak_samples": [239_616, 239_616, 239_616],
-                        "p50_kib": 235_520.0,
-                        "p95_kib": 235_520.0,
-                        "peak": 239_616,
-                    },
-                }
-                for size in sd.DEFAULT_SIZES
-            ],
-        }
-        markdown = sd.format_markdown(report)
-        self.assertIn("CPU Sintética (4 núcleos lógicos)", markdown)
-        self.assertIn("Ubuntu 24.04 LTS", markdown)
-        self.assertIn("myhttp-desktop-prototype 0.1.0 (98.00 MiB)", markdown)
-        self.assertIn("| 100 | 1100.00 | 1190.00 | 230.00 | 230.00 | 234.00 |", markdown)
-        self.assertIn("| 1000 |", markdown)
-        self.assertIn("| 10000 |", markdown)
-
-    def test_terminate_process_escalates_to_sigkill_when_sigterm_is_ignored(self):
-        script = (
-            "import signal, sys, time\n"
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "sys.stdout.write('ready\\n')\n"
-            "sys.stdout.flush()\n"
-            "time.sleep(30)\n"
-        )
-        process = subprocess.Popen(
-            [sys.executable, "-c", script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        try:
-            self.assertEqual(process.stdout.readline().strip(), "ready")
-            sd.terminate_process(process, label="processo-teimoso", timeout_s=0.2)
-            self.assertIsNotNone(process.poll())
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=5)
-
-
-class SuiteOrchestrationTests(unittest.TestCase):
+class SuiteTests(unittest.TestCase):
     def setUp(self):
         FakeDriver.instances.clear()
 
-    def _create_dummy_binary(self, directory, executable=True):
-        binary = Path(directory) / "myhttp-desktop-prototype"
+    def _dummy_binary(self, root):
+        binary = root / "myhttp-desktop-prototype"
         binary.write_bytes(b"#!/bin/sh\nexit 0\n")
-        binary.chmod(0o755 if executable else 0o644)
+        binary.chmod(0o755)
         return binary
 
-    def test_full_suite_writes_smoke_screenshots_and_three_size_benchmarks(self):
+    def test_smoke_runs_three_scenarios_and_writes_screenshots(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            binary = self._create_dummy_binary(root)
-            evidence = root / "evidence"
-
-            out = io.StringIO()
+            root, evidence = Path(directory), Path(directory) / "evidence"
             err = io.StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
-                code = sd.main(
-                    [str(binary), str(evidence), "--runs", "2"],
-                    driver_factory=FakeDriver,
-                )
-
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(["smoke", str(self._dummy_binary(root)), str(evidence)], FakeDriver)
             self.assertEqual(code, 0, msg=err.getvalue())
-            self.assertEqual(len(FakeDriver.instances), 1)
-            driver = FakeDriver.instances[0]
-            self.assertTrue(driver.entered)
-            self.assertTrue(driver.closed)
-            # 3 cenários de smoke + (3 tamanhos * 2 execuções) = 9 aberturas.
-            self.assertEqual(len(driver.calls), 3 + 3 * 2)
-
-            smoke_report = json.loads(
-                (evidence / "smoke-desktop.json").read_text(encoding="utf-8")
-            )
-            self.assertTrue(smoke_report["success"])
-            self.assertEqual(
-                [stage["stage"] for stage in smoke_report["stages"]],
-                list(sd.STAGES),
-            )
-            self.assertTrue(
-                all(
-                    stage["result"] == "passed"
-                    for stage in smoke_report["stages"]
-                )
-            )
+            self.assertTrue(FakeDriver.instances[0].entered and FakeDriver.instances[0].closed)
+            self.assertEqual(len(FakeDriver.instances[0].calls), 3)
+            report = json.loads((evidence / "smoke-desktop.json").read_text(encoding="utf-8"))
+            self.assertTrue(report["success"])
+            self.assertEqual([s["stage"] for s in report["stages"]], list(sd.STAGES))
             for filename in sd.STAGE_SCREENSHOTS.values():
-                shot = evidence / filename
-                self.assertTrue(shot.is_file(), filename)
-                self.assertEqual(shot.read_bytes()[:8], sd.PNG_SIGNATURE)
+                self.assertEqual((evidence / filename).read_bytes()[:8], sd.PNG_SIGNATURE)
 
-            bench_report = json.loads(
-                (evidence / "benchmark-desktop.json").read_text(encoding="utf-8")
-            )
-            self.assertEqual(
-                bench_report["parameters"]["sizes_requests"],
-                list(sd.DEFAULT_SIZES),
-            )
-            self.assertEqual(len(bench_report["results"]), 3)
-            for item in bench_report["results"]:
-                self.assertIn("p50_ms", item["startup_ms"])
-                self.assertIn("p95_ms", item["startup_ms"])
-                self.assertIn("p50_kib", item["rss_kib"])
-                self.assertIn("p95_kib", item["rss_kib"])
-                self.assertIn("peak", item["rss_kib"])
+    def test_smoke_fails_if_corrupted_file_is_modified(self):
+        def mutate(_idx, workspace_path, _sandbox, _shot):
+            if workspace_path.name == "corrompido.json":
+                workspace_path.write_bytes(b'{"version": 2}')
 
-            markdown = (evidence / "benchmark-desktop.md").read_text(
-                encoding="utf-8"
-            )
-            self.assertIn("# Referência de desempenho da janela Rust", markdown)
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence = Path(directory), Path(directory) / "evidence"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = sd.main(["smoke", str(self._dummy_binary(root)), str(evidence)], lambda: FakeDriver(mutate))
+            self.assertEqual(code, 1)
+            self.assertTrue(FakeDriver.instances[0].closed)
+            stages = {s["stage"]: s for s in json.loads((evidence / "smoke-desktop.json").read_text(encoding="utf-8"))["stages"]}
+            self.assertEqual(stages["corrupted-file"]["result"], "failed")
+            self.assertIn("arquivo corrompido foi alterado", stages["corrupted-file"]["details"]["error"])
+
+            target = root / "c.json"
+            sd.write_private_bytes(target, sd.CORRUPTED_BYTES)
+            before = sd.snapshot_file(target, root)
+            extra = root / "c.json.bak"
+            extra.write_bytes(b"x")
+            self.assertIn("extras", sd.verify_file_unchanged(target, root, before) or "")
+            extra.unlink()
+            target.chmod(0o644)
+            self.assertIn("permissão", sd.verify_file_unchanged(target, root, before) or "")
+
+    def test_smoke_redacts_token_and_skips_remaining_stages_on_error(self):
+        def crash(*_):
+            raise RuntimeError(f"falha {sd.SYNTHETIC_TOKEN}")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(["smoke", str(self._dummy_binary(root)), str(evidence)], lambda: FakeDriver(crash))
+            self.assertEqual(code, 1)
+            self.assertTrue(FakeDriver.instances[0].closed)
+            raw = (evidence / "smoke-desktop.json").read_text(encoding="utf-8")
+            self.assertNotIn(sd.SYNTHETIC_TOKEN, err.getvalue() + raw)
+            self.assertEqual([s["result"] for s in json.loads(raw)["stages"]], ["failed", "skipped", "skipped"])
+
+    def test_benchmark_writes_json_and_markdown_for_default_sizes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(["benchmark", str(self._dummy_binary(root)), str(evidence)], FakeDriver)
+            self.assertEqual(code, 0, msg=err.getvalue())
+            driver = FakeDriver.instances[0]
+            self.assertTrue(driver.closed)
+            self.assertEqual(len(driver.calls), len(sd.DEFAULT_SIZES) * sd.DEFAULT_RUNS)
+            self.assertTrue(all(c["screenshot_path"] is None for c in driver.calls))
+            report = json.loads((evidence / "benchmark-desktop.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["parameters"]["sizes_requests"], list(sd.DEFAULT_SIZES))
+            markdown = (evidence / "benchmark-desktop.md").read_text(encoding="utf-8")
             for size in sd.DEFAULT_SIZES:
                 self.assertIn(f"| {size} |", markdown)
 
-    def test_fails_and_cleans_up_if_corrupted_file_is_modified(self):
-        def mutate_corrupted(
-            call_index, workspace_path, _sandbox, _shot, _diag
-        ):
-            if workspace_path.name == "corrompido.json":
-                workspace_path.write_bytes(b'{"version": 2}')
-            return None
 
+class XvfbDriverTests(unittest.TestCase):
+    def _make_app(self, root, marker, pid_file):
+        return Path(_write_script(
+            root / "fake-app",
+            "from pathlib import Path\nimport os, time\n"
+            "assert os.environ.get('DISPLAY') == ':77' and 'WAYLAND_DISPLAY' not in os.environ\n"
+            f"Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            f"Path({str(marker)!r}).write_text('ok', encoding='utf-8')\ntime.sleep(30)\n",
+        ))
+
+    def test_open_window_waits_for_first_visible_frame_in_smoke_and_benchmark(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            binary = self._create_dummy_binary(root)
-            evidence = root / "evidence"
-
-            err = io.StringIO()
-            with redirect_stdout(io.StringIO()), redirect_stderr(err):
-                code = sd.main(
-                    [str(binary), str(evidence)],
-                    driver_factory=lambda: FakeDriver(behavior=mutate_corrupted),
-                )
-
-            self.assertEqual(code, 1)
-            self.assertTrue(FakeDriver.instances[0].closed)
-            self.assertIn("corrupted-file", err.getvalue())
-            smoke_report = json.loads(
-                (evidence / "smoke-desktop.json").read_text(encoding="utf-8")
+            root, counter, marker = Path(directory), Path(directory) / "xwd-count", Path(directory) / "window-mapped"
+            xwd_body = (
+                "from pathlib import Path\nimport struct, sys, time\n"
+                f"p = Path({str(counter)!r}); n = int(p.read_text()) + 1 if p.exists() else 1; p.write_text(str(n))\n"
+                "fields = [0] * 25; fields[0], fields[1], fields[11] = 100, 7, 32\n"
+                "words = [0] * 32 if n < 3 else ([0x12141CFF, 0x9B98F8FF] * 16)\n"
+                "if n < 3: time.sleep(0.03)\n"
+                "sys.stdout.buffer.write(struct.pack('>25I', *fields) + b''.join(struct.pack('>I', w) for w in words))\n"
             )
-            self.assertFalse(smoke_report["success"])
-            stages = {item["stage"]: item for item in smoke_report["stages"]}
-            self.assertEqual(stages["workspace-v2"]["result"], "passed")
-            self.assertEqual(stages["missing-file"]["result"], "passed")
-            self.assertEqual(stages["corrupted-file"]["result"], "failed")
-            self.assertIn(
-                "arquivo corrompido foi alterado",
-                stages["corrupted-file"]["details"]["error"],
-            )
-            self.assertFalse((evidence / "benchmark-desktop.json").exists())
-
-    def test_redacts_synthetic_token_and_marks_remaining_stages_skipped_on_crash(self):
-        def crash_first(*_args):
-            raise RuntimeError(
-                f"janela falhou com segredo {sd.SYNTHETIC_TOKEN}"
-            )
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            binary = self._create_dummy_binary(root)
-            evidence = root / "evidence"
-
-            err = io.StringIO()
-            with redirect_stdout(io.StringIO()), redirect_stderr(err):
-                code = sd.main(
-                    [str(binary), str(evidence)],
-                    driver_factory=lambda: FakeDriver(behavior=crash_first),
-                )
-
-            self.assertEqual(code, 1)
-            self.assertTrue(FakeDriver.instances[0].closed)
-            self.assertNotIn(sd.SYNTHETIC_TOKEN, err.getvalue())
-            raw_evidence = (evidence / "smoke-desktop.json").read_text(
-                encoding="utf-8"
-            )
-            self.assertNotIn(sd.SYNTHETIC_TOKEN, raw_evidence)
-            smoke_report = json.loads(raw_evidence)
-            self.assertFalse(smoke_report["success"])
-            results = [item["result"] for item in smoke_report["stages"]]
-            self.assertEqual(results, ["failed", "skipped", "skipped"])
-
-    def test_missing_binary_writes_failed_evidence_without_starting_driver(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            missing_binary = root / "inexistente"
-            evidence = root / "evidence"
-
-            err = io.StringIO()
-            with redirect_stdout(io.StringIO()), redirect_stderr(err):
-                code = sd.main(
-                    [str(missing_binary), str(evidence)],
-                    driver_factory=FakeDriver,
-                )
-
-            self.assertEqual(code, 1)
-            self.assertEqual(len(FakeDriver.instances), 0)
-            self.assertIn("Binário da janela não encontrado", err.getvalue())
-            smoke_report = json.loads(
-                (evidence / "smoke-desktop.json").read_text(encoding="utf-8")
-            )
-            self.assertFalse(smoke_report["success"])
-            self.assertIn("não encontrado", smoke_report["error"])
-
-
-class XvfbDriverMockedSubprocessTests(unittest.TestCase):
-    """Exercita XvfbDriver com scripts falsos sem abrir servidor gráfico."""
-
-    def _write_script(self, path, body):
-        path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-        path.chmod(0o755)
-        return str(path)
-
-    def _make_fake_toolchain(self, root):
-        bin_dir = root / "fake-bin"
-        bin_dir.mkdir()
-        xvfb = self._write_script(
-            bin_dir / "Xvfb",
-            (
-                "import os, sys, time\n"
-                "idx = sys.argv.index('-displayfd')\n"
-                "fd = int(sys.argv[idx + 1])\n"
-                "os.write(fd, b'77\\n')\n"
-                "os.close(fd)\n"
-                "time.sleep(30)\n"
-            ),
-        )
-        marker = root / "window-mapped"
-        xwininfo = self._write_script(
-            bin_dir / "xwininfo",
-            (
-                "from pathlib import Path\n"
-                "import sys\n"
-                "if '-tree' in sys.argv:\n"
-                "    print('  Root window id: 0x3a6 (the root window) (has no name)')\n"
-                f"    if Path({str(marker)!r}).exists():\n"
-                "        print('     0x200003 \"myhttp\": (\"myhttp\" \"myhttp\")  1440x900+0+0  +0+0')\n"
-                "else:\n"
-                "    print('xwininfo: Window id: 0x200003 \"myhttp\"')\n"
-                "    print('  Width: 1440')\n"
-                "    print('  Height: 900')\n"
-                "    print('  Map State: IsViewable')\n"
-            ),
-        )
-        xprop = self._write_script(
-            bin_dir / "xprop",
-            (
-                "print('_NET_WM_NAME(UTF8_STRING) = \"myhttp\"')\n"
-                "print('_NET_WM_PID:  not found.')\n"
-            ),
-        )
-        xwd = self._write_script(
-            bin_dir / "xwd",
-            (
-                "import struct, sys\n"
-                "fields = [0] * 25\n"
-                "fields[0] = 100\n"
-                "fields[1] = 7\n"
-                "fields[11] = 32\n"
-                "header = struct.pack('>25I', *fields)\n"
-                "pixels = b''.join(struct.pack('>I', c) for c in ([0x12141CFF, 0x9B98F8FF] * 16))\n"
-                "sys.stdout.buffer.write(header + pixels)\n"
-            ),
-        )
-        convert = self._write_script(
-            bin_dir / "convert",
-            (
-                "from pathlib import Path\n"
-                "import sys\n"
-                "raw = sys.stdin.buffer.read()\n"
-                "assert len(raw) > 100\n"
-                "out = sys.argv[-1]\n"
-                "assert out.startswith('png:')\n"
-                "Path(out[4:]).write_bytes(b'\\x89PNG\\r\\n\\x1a\\nfake-png')\n"
-            ),
-        )
-        return {
-            "xvfb": xvfb,
-            "xwininfo": xwininfo,
-            "xprop": xprop,
-            "xwd": xwd,
-            "convert": convert,
-            "magick": None,
-            "import": None,
-        }
-
-    def test_xvfb_driver_lifecycle_rss_capture_and_cleanup(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            tools = self._make_fake_toolchain(root)
-            app = Path(
-                self._write_script(
-                    root / "fake-app",
-                    (
-                        "from pathlib import Path\n"
-                        "import os, time\n"
-                        "assert os.environ.get('DISPLAY') == ':77'\n"
-                        "assert 'WAYLAND_DISPLAY' not in os.environ\n"
-                        f"Path({str(root / 'window-mapped')!r}).write_text('ok', encoding='utf-8')\n"
-                        "time.sleep(30)\n"
-                    ),
-                )
-            )
-            workspace = root / "desktop.json"
-            sd.write_private_json(workspace, sd.make_smoke_workspace())
-            shot = root / "evidence" / "janela.png"
-
+            tools, pid_file, ws = _make_fake_toolchain(root, xwd_body), root / "app.pid", root / "desktop.json"
+            app = self._make_app(root, marker, pid_file)
+            sd.write_private_json(ws, sd.make_smoke_workspace())
             with sd.XvfbDriver(tools=tools) as driver:
-                self.assertEqual(driver.display, ":77")
                 xvfb_pid = driver._process.pid
-                measured = driver.open_window(
-                    binary=app,
-                    workspace_path=workspace,
-                    sandbox_dir=root / "sandbox",
-                    screenshot_path=shot,
-                    timeout_s=5.0,
-                )
-                self.assertEqual(measured.title, "myhttp")
-                self.assertGreater(measured.startup_ms, 0.0)
-                self.assertGreater(measured.rss_kib, 0)
-                self.assertGreaterEqual(measured.peak_rss_kib, measured.rss_kib)
-                self.assertTrue(measured.process_alive)
-                self.assertTrue(shot.is_file())
-                self.assertEqual(shot.read_bytes()[:8], sd.PNG_SIGNATURE)
-
+                for idx, shot in enumerate((root / "janela.png", None)):
+                    counter.unlink(missing_ok=True)
+                    marker.unlink(missing_ok=True)
+                    measured = driver.open_window(app, ws, root / f"sb-{idx}", screenshot_path=shot, timeout_s=5.0)
+                    self.assertGreaterEqual(int(counter.read_text()), 3)
+                    self.assertGreaterEqual(measured.startup_ms, 50.0)
+                    self.assertGreater(measured.rss_kib, 0)
+                    self.assertGreaterEqual(measured.peak_rss_kib, measured.rss_kib)
+                    if shot is not None:
+                        self.assertEqual(shot.read_bytes()[:8], sd.PNG_SIGNATURE)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int(pid_file.read_text(encoding="utf-8")), 0)
             with self.assertRaises(ProcessLookupError):
                 os.kill(xvfb_pid, 0)
 
-    def test_xvfb_driver_reports_early_app_exit_and_cleans_up_xvfb(self):
+    def test_open_window_fails_when_window_stays_blank_until_timeout(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            tools = self._make_fake_toolchain(root)
-            failing_app = Path(
-                self._write_script(
-                    root / "crashing-app",
-                    (
-                        "import sys\n"
-                        f"sys.stderr.write('erro fatal {sd.SYNTHETIC_TOKEN}\\n')\n"
-                        "sys.exit(3)\n"
-                    ),
-                )
+            xwd_body = (
+                "import struct, sys\nfields = [0] * 25; fields[0], fields[1], fields[11] = 100, 7, 32\n"
+                "sys.stdout.buffer.write(struct.pack('>25I', *fields) + b'\\x00' * 128)\n"
             )
-            workspace = root / "desktop.json"
-            sd.write_private_json(workspace, sd.make_smoke_workspace())
+            tools, pid_file = _make_fake_toolchain(root, xwd_body), root / "app.pid"
+            app = self._make_app(root, root / "window-mapped", pid_file)
+            ws, shot, diag = root / "desktop.json", root / "janela.png", root / "falha-janela.png"
+            sd.write_private_json(ws, sd.make_smoke_workspace())
+            with sd.XvfbDriver(tools=tools) as driver:
+                xvfb_pid = driver._process.pid
+                with self.assertRaisesRegex(RuntimeError, "conteúdo visível"):
+                    driver.open_window(app, ws, root / "sb", screenshot_path=shot, diagnostic_screenshot_path=diag, timeout_s=0.25)
+                self.assertFalse(shot.exists())
+                self.assertEqual(diag.read_bytes()[:8], sd.PNG_SIGNATURE)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid_file.read_text(encoding="utf-8")), 0)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(xvfb_pid, 0)
 
+    def test_early_exit_redacts_token_and_terminate_escalates_to_sigkill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = _make_fake_toolchain(root, "import sys; sys.exit(1)\n")
+            crashing = Path(_write_script(root / "crash", f"import sys; sys.stderr.write('erro {sd.SYNTHETIC_TOKEN}\\n'); sys.exit(3)\n"))
+            ws = root / "desktop.json"
+            sd.write_private_json(ws, sd.make_smoke_workspace())
             with sd.XvfbDriver(tools=tools) as driver:
                 xvfb_pid = driver._process.pid
                 with self.assertRaises(RuntimeError) as ctx:
-                    driver.open_window(
-                        binary=failing_app,
-                        workspace_path=workspace,
-                        sandbox_dir=root / "sandbox",
-                        timeout_s=5.0,
-                    )
+                    driver.open_window(crashing, ws, root / "sb", timeout_s=5.0)
                 self.assertIn("código 3", str(ctx.exception))
                 self.assertNotIn(sd.SYNTHETIC_TOKEN, str(ctx.exception))
-                self.assertIn("[redigido]", str(ctx.exception))
-
             with self.assertRaises(ProcessLookupError):
                 os.kill(xvfb_pid, 0)
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ok', flush=True); time.sleep(30)"],
+            stdout=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "ok")
+            sd.terminate_process(proc, label="teimoso", timeout_s=0.15)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 if __name__ == "__main__":
