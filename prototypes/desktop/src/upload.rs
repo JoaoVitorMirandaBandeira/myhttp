@@ -493,7 +493,7 @@ pub fn render_upload_preview(upload: &UploadPreview) -> Div {
                             .child(header_cell("Conteúdo / Caminho", 2.2)),
                     )
                     .children(fields.iter().enumerate().map(|(row, field)| match field {
-                        UploadPreviewField::Text { name, value, .. } => {
+                        UploadPreviewField::Text { name, value } => {
                             let shown = if value.is_empty() {
                                 "(vazio)".to_owned()
                             } else {

@@ -234,6 +234,7 @@ impl Store {
             auth,
             auth_name,
             auth_value,
+            rows: edit.form.multipart.clone(),
         })
     }
 
@@ -759,7 +760,7 @@ impl Scopes {
         let upload = request.upload.as_ref().map(|upload| {
             let values = self.values(false, None);
             let masked = self.values(true, Some(&effective));
-            build_upload_preview(upload, &values, &masked, &sensitive)
+            build_upload_preview(upload, &values, &masked)
         });
         let mut variables = BTreeMap::new();
         let mut errors: Vec<String> = Vec::new();

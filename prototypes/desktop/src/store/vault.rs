@@ -9,7 +9,7 @@ use myhttp_secrets::{
 
 use super::{
     preview::{EffectiveAuth, PREVIEW_ID, collect_credentials, send_error, sensitive_name},
-    upload::validate_prepared_upload,
+    upload::{MultipartRow, validate_prepared_upload},
 };
 use crate::demo::SendError;
 
@@ -47,6 +47,8 @@ pub struct Outgoing {
     pub(super) auth: EffectiveAuth,
     pub(super) auth_name: String,
     pub(super) auth_value: String,
+    /// Linhas do multipart na tela, para o erro citar a linha certa.
+    pub(super) rows: Vec<MultipartRow>,
 }
 
 pub struct Prepared {
@@ -119,7 +121,7 @@ impl Outgoing {
         let redactor = Redactor::new(values());
         if let Some(upload) = &upload {
             // O caminho do arquivo também pode citar o cofre.
-            validate_prepared_upload(upload).map_err(|mut error| {
+            validate_prepared_upload(upload, &self.rows).map_err(|mut error| {
                 error.detail = redactor.redact_text(&error.detail);
                 error
             })?;
