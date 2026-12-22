@@ -10,6 +10,7 @@ use std::{
     sync::LazyLock,
 };
 
+use http::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
 use myhttp_core::{
     AuthType, BodyType, Collection, Environment, PrepareError, PreparedRequest, Request, Scope,
     Workspace,
@@ -20,7 +21,7 @@ use super::{
     Edit, EnvForm, NodeRef, ScopeForm, Store, apply_scope, collect_variables, drafts, new_request,
     query_pairs, scope_target, scopes::Variables,
 };
-use crate::demo::SendError;
+use crate::{auth_response::known_scheme, demo::SendError};
 
 const PREVIEW_ID: &str = "previa";
 pub const MASK: &str = "••••";
@@ -100,6 +101,12 @@ pub struct EffectiveAuth {
     pub origin: String,
     /// Pasta ou coleção que a define.
     pub node: Option<NodeRef>,
+}
+
+pub struct PreparedSend {
+    pub request: PreparedRequest,
+    pub auth: EffectiveAuth,
+    pub credentials: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -228,7 +235,7 @@ impl Store {
     }
 
     /// Prepara o envio pelo núcleo. O que o formulário não representa não é enviado.
-    pub fn prepare(&self, edit: &Edit, screen: &Screen) -> Result<PreparedRequest, SendError> {
+    pub fn prepare(&self, edit: &Edit, screen: &Screen) -> Result<PreparedSend, SendError> {
         let (scopes, request) = self
             .edited_scopes(edit, screen)
             .map_err(|detail| SendError {
@@ -284,9 +291,10 @@ impl Scopes {
         workspace
     }
 
-    fn prepare(&self, request: Request) -> Result<PreparedRequest, SendError> {
-        let mut prepared = self
-            .with(request)
+    fn prepare(&self, request: Request) -> Result<PreparedSend, SendError> {
+        let (auth, auth_name, auth_value) = self.auth(&request);
+        let workspace = self.with(request);
+        let mut prepared = workspace
             .prepare_with_secrets(PREVIEW_ID, |text| {
                 if text.contains(SECRET_REF_PREFIX) {
                     // Sem o cofre, a referência seria enviada como texto.
@@ -298,13 +306,81 @@ impl Scopes {
                 }
             })
             .map_err(send_error)?;
-        // O transporte não repassa os marcados a outra origem num redirecionamento.
+        let request = &workspace.collections[0].requests[0];
+        let mut credentials = Vec::new();
+        let auth_query = match auth.kind {
+            AuthType::Basic | AuthType::ApiQuery => {
+                let mut probe = blank(request);
+                probe.url = "http://localhost/".to_owned();
+                probe.body_type = BodyType::Text;
+                let mut probe = self.with(probe);
+                let name = resolve_text(&mut probe, auth_name);
+                if auth.kind == AuthType::Basic {
+                    credentials.extend(name);
+                    credentials.extend(resolve_text(&mut probe, auth_value));
+                    None
+                } else {
+                    name
+                }
+            }
+            _ => None,
+        };
         for (name, value) in &mut prepared.headers {
+            let api_key = auth.kind == AuthType::ApiHeader && value.is_sensitive();
+            // O transporte não repassa os marcados a outra origem num redirecionamento.
             if sensitive_name(name.as_str()) {
                 value.set_sensitive(true);
             }
+            if !value.is_sensitive() {
+                continue;
+            }
+            let value = String::from_utf8_lossy(value.as_bytes());
+            if !api_key && (*name == AUTHORIZATION || *name == PROXY_AUTHORIZATION) {
+                let value = value.trim();
+                let parameter = match value.split_once(char::is_whitespace) {
+                    Some((_, parameter)) => parameter,
+                    // Só o esquema, com o token vazio: não há credencial.
+                    None if known_scheme(value).is_some() => continue,
+                    None => value,
+                };
+                credentials.push(parameter.trim().to_owned());
+            } else if !api_key && *name == COOKIE {
+                credentials.extend(value.split(';').filter_map(|pair| {
+                    let (_, value) = pair.split_once('=')?;
+                    Some(value.trim().trim_matches('"').to_owned())
+                }));
+            } else {
+                credentials.push(value.into_owned());
+            }
         }
-        Ok(prepared)
+        let mut collect_parameters = |encoded: &str, auth_param: Option<&str>| {
+            for (name, value, raw) in encoded.split('&').filter_map(|pair| {
+                let (_, raw) = pair.split_once('=')?;
+                let (name, value) = url::form_urlencoded::parse(pair.as_bytes()).next()?;
+                Some((name, value, raw))
+            }) {
+                if sensitive_name(&name) || Some(name.as_ref()) == auth_param {
+                    if raw != value && value.trim().chars().count() >= 4 {
+                        credentials.push(raw.to_owned());
+                    }
+                    credentials.push(value.into_owned());
+                }
+            }
+        };
+        collect_parameters(
+            prepared.url.query().unwrap_or_default(),
+            auth_query.as_deref(),
+        );
+        if request.body_type == BodyType::Form
+            && let Some(body) = &prepared.body
+        {
+            collect_parameters(&String::from_utf8_lossy(body), None);
+        }
+        Ok(PreparedSend {
+            request: prepared,
+            auth,
+            credentials,
+        })
     }
 
     fn variable_maps(&mut self) -> impl Iterator<Item = &mut Variables> {
@@ -425,9 +501,8 @@ impl Scopes {
         names
             .into_iter()
             .filter_map(|name| {
-                workspace.collections[0].requests[0].body = format!("{{{{{name}}}}}");
-                let body = workspace.prepare(PREVIEW_ID).ok()?.body?;
-                Some((name, String::from_utf8(body).ok()?))
+                let value = resolve_text(&mut workspace, format!("{{{{{name}}}}}"))?;
+                Some((name, value))
             })
             .collect()
     }
@@ -601,4 +676,10 @@ impl Scopes {
             auth,
         }
     }
+}
+
+fn resolve_text(workspace: &mut Workspace, text: String) -> Option<String> {
+    workspace.collections[0].requests[0].body = text;
+    let body = workspace.prepare(PREVIEW_ID).ok()?.body?;
+    String::from_utf8(body).ok()
 }
