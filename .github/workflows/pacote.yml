@@ -33,8 +33,33 @@ jobs:
             --binary target/desktop-prototype/release/myhttp-desktop-prototype \
             --output-dir target/package-repeat
           diff -r target/package target/package-repeat
-      - name: Instalar, verificar e remover em um Ubuntu 24.04 limpo
+      - name: Gerar pacote de atualização com versão maior
         run: |
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+          import sys
+
+          sys.path.insert(0, "tools")
+          import package_deb as pacote
+
+          version = pacote.read_version(pacote.ROOT / pacote.MANIFEST)
+          base = version.split("-", 1)[0].split("+", 1)[0].split(".")
+          higher = f"{base[0]}.{base[1]}.{int(base[2]) + 1}"
+          binary = Path("target/desktop-prototype/release/myhttp-desktop-prototype").read_bytes()
+          package = pacote.build_package(
+              binary,
+              higher,
+              pacote.cargo_metadata(),
+              pacote.source_date_epoch(),
+              Path("target/package-update"),
+          )
+          print(f"pacote de atualização gerado com versão {higher}: {package}")
+          PY
+      - name: Instalar, verificar e usar em um Ubuntu 24.04 limpo
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/evidencia"
           cat > "$RUNNER_TEMP/validar.sh" <<'EOF'
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
@@ -62,8 +87,74 @@ jobs:
             grep -qF "$biblioteca" /tmp/bibliotecas.txt
           done
 
-          apt-get install -y --no-install-recommends desktop-file-utils
+          # Só depois do ldd e das bibliotecas: ferramentas de teste, captura, D-Bus,
+          # Python e o driver Vulkan de software (lavapipe).
+          apt-get install -y --no-install-recommends desktop-file-utils xvfb x11-utils x11-apps \
+            imagemagick xdotool xclip python3 dbus-daemon mesa-vulkan-drivers fonts-dejavu-core
           desktop-file-validate /usr/share/applications/myhttp-desktop.desktop
+
+          ICD=$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)
+          test -n "$ICD"
+          export VK_DRIVER_FILES="$ICD"
+          export VK_ICD_FILENAMES="$ICD"
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+
+          # Passo 1: abrir, buscar, editar, salvar e enviar pelo teclado.
+          dbus-run-session -- /usr/bin/python3 /repositorio/tools/smoke_desktop.py keyboard \
+            /usr/bin/myhttp-desktop /evidencia/teclado
+
+          # Passo 2: importar comando cURL colado pelo teclado, sem portal.
+          dbus-run-session -- /usr/bin/python3 /repositorio/tools/smoke_desktop.py import \
+            /usr/bin/myhttp-desktop /evidencia/importar
+
+          # Passo 3: atualizar por cima com o apt, preservando o workspace.
+          VERSION_ANTES=$(dpkg-query -W -f='${Version}' myhttp-desktop)
+          mkdir -p /tmp/atualizacao
+          cat > /tmp/atualizacao/desktop.json <<'JSON'
+          {
+            "version": 2,
+            "active_environment": "",
+            "environments": [],
+            "collections": [
+              {
+                "id": "atualizacao",
+                "name": "Atualização sintética",
+                "variables": {},
+                "requests": [
+                  {
+                    "id": "atualizacao-1",
+                    "name": "Preservar",
+                    "method": "GET",
+                    "url": "http://127.0.0.1:9/preservar",
+                    "headers": "",
+                    "params": "",
+                    "body_type": "Nenhum",
+                    "body": "",
+                    "auth_type": "Nenhuma",
+                    "auth_name": "",
+                    "auth_value": "",
+                    "folder": ""
+                  }
+                ]
+              }
+            ]
+          }
+          JSON
+          chmod 600 /tmp/atualizacao/desktop.json
+          cp /tmp/atualizacao/desktop.json /tmp/atualizacao-antes.json
+          apt-get install -y --no-install-recommends /atualizacao/*.deb
+          VERSION_DEPOIS=$(dpkg-query -W -f='${Version}' myhttp-desktop)
+          test "$VERSION_ANTES" != "$VERSION_DEPOIS"
+          dpkg --compare-versions "$VERSION_DEPOIS" gt "$VERSION_ANTES"
+          cmp /tmp/atualizacao-antes.json /tmp/atualizacao/desktop.json
+          dbus-run-session -- /usr/bin/python3 /repositorio/tools/smoke_desktop.py open \
+            /usr/bin/myhttp-desktop /evidencia/atualizar --workspace /tmp/atualizacao/desktop.json
+          cmp /tmp/atualizacao-antes.json /tmp/atualizacao/desktop.json
+
+          # Passo 4: abrir workspace v1, salvar como v2, restaurar o backup e abrir de novo.
+          dbus-run-session -- /usr/bin/python3 /repositorio/tools/smoke_desktop.py recover \
+            /usr/bin/myhttp-desktop /evidencia/recuperar
 
           mkdir -p /root/.local/share/myhttp
           echo '{"sentinela": true}' > /root/.local/share/myhttp/workspace.json
@@ -73,9 +164,19 @@ jobs:
           cmp /tmp/sentinela.json /root/.local/share/myhttp/workspace.json
           EOF
           docker run --rm \
+            -v "$PWD:/repositorio:ro" \
             -v "$PWD/target/package:/pacote:ro" \
+            -v "$PWD/target/package-update:/atualizacao:ro" \
+            -v "$RUNNER_TEMP/evidencia:/evidencia" \
             -v "$RUNNER_TEMP/validar.sh:/validar.sh:ro" \
-            ubuntu:24.04 bash /validar.sh
+            ubuntu:24.04 bash /validar.sh 2>&1 | tee "$RUNNER_TEMP/evidencia/validar.log"
+      - name: Guardar a evidência da validação limpa
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidencia-pacote-linux
+          path: ${{ runner.temp }}/evidencia
+          if-no-files-found: warn
       - name: Guardar o artefato
         uses: actions/upload-artifact@v4
         with:

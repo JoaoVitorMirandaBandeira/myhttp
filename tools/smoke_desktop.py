@@ -72,6 +72,24 @@ KEYBOARD_SAVE_TIMEOUT_S = 20.0
 KEYBOARD_DIFF_THRESHOLD = 2048
 KEYBOARD_CHANGE_THRESHOLD = 256
 KEYBOARD_STABLE_THRESHOLD = 512
+CLIPBOARD_TOOLS = ("xclip",)
+IMPORT_STAGES = ("janela", "busca", "aberta", "url", "colagem", "salvo")
+IMPORT_FILTER = "status"
+IMPORT_OPEN_REQUEST = "Requisição 2"
+IMPORT_COMMAND = (
+    "curl -X PUT 'http://127.0.0.1:9/importado?origem=curl' "
+    "-H 'X-Sintetico: sim' --json '{\"canal\":\"curl\"}'"
+)
+IMPORT_EXPECTED = {
+    "method": "PUT",
+    "url": "http://127.0.0.1:9/importado?origem=curl",
+    "headers": "X-Sintetico: sim\nAccept: application/json",
+    "body_type": "JSON",
+    "body": "{\"canal\":\"curl\"}",
+}
+IMPORT_FIELD_NAMES = ("method", "url", "headers", "body_type", "body")
+RECOVER_STAGES = ("v1-aberto", "salvo-v2", "restaurado-v1")
+OPEN_STAGES = ("janela",)
 
 WindowMeasurement = namedtuple(
     "WindowMeasurement", "window_id title startup_ms rss_kib peak_rss_kib screenshot_bytes", defaults=(None,)
@@ -113,6 +131,37 @@ def make_keyboard_workspace(base_url="http://127.0.0.1:9"):
     collection["requests"] = [first, second, third]
     doc["environments"][0]["variables"]["baseUrl"] = base_url
     return doc
+
+
+def make_v1_workspace():
+    return {
+        "version": 1,
+        "collections": [{
+            "id": "legacy-collection",
+            "name": "Catálogo v1",
+            "variables": {"baseUrl": "http://127.0.0.1:9"},
+            "requests": [{
+                "id": "legacy-request",
+                "name": "Requisição v1",
+                "method": "GET",
+                "url": "{{baseUrl}}/legado",
+                "headers": "Accept: application/json",
+                "params": "",
+                "body_type": "Nenhum",
+                "body": "",
+                "auth_type": "Nenhuma",
+                "auth_name": "",
+                "auth_value": "",
+                "folder": "",
+            }],
+        }],
+        "environments": [{
+            "id": "legacy-env",
+            "name": "Local v1",
+            "variables": {"baseUrl": "http://127.0.0.1:9"},
+        }],
+        "active_environment": "legacy-env",
+    }
 
 
 def write_private_bytes(path, content):
@@ -406,6 +455,7 @@ class XvfbDriver:
     def __init__(self, tools=None):
         self.tools = resolve_display_tools() if tools is None else tools
         self.display = self._process = self._temp_dir = self._log_path = None
+        self._clipboard_processes = []
 
     def __enter__(self):
         self._temp_dir = tempfile.TemporaryDirectory(prefix="myhttp-xvfb-")
@@ -453,12 +503,17 @@ class XvfbDriver:
 
     def close(self):
         try:
-            terminate_process(self._process, label="Xvfb")
+            for process in self._clipboard_processes:
+                terminate_process(process, label="xclip")
         finally:
-            self._process = self.display = None
-            if self._temp_dir is not None:
-                self._temp_dir.cleanup()
-                self._temp_dir = None
+            self._clipboard_processes.clear()
+            try:
+                terminate_process(self._process, label="Xvfb")
+            finally:
+                self._process = self.display = None
+                if self._temp_dir is not None:
+                    self._temp_dir.cleanup()
+                    self._temp_dir = None
 
     def _ensure_xvfb_alive(self):
         if self._process is None or self._process.poll() is not None:
@@ -482,6 +537,43 @@ class XvfbDriver:
                 raise RuntimeError(f"Ferramentas gráficas ausentes para o modo teclado: {', '.join(still_missing)}.")
             self.tools.update(resolved)
         return self.tools["xdotool"]
+
+    def require_clipboard(self):
+        missing = [cmd for cmd in CLIPBOARD_TOOLS if not self.tools.get(cmd.lower())]
+        if missing:
+            resolved = {cmd.lower(): shutil.which(cmd) for cmd in missing}
+            still_missing = [cmd for cmd in missing if not resolved[cmd.lower()]]
+            if still_missing:
+                raise RuntimeError(f"Ferramentas gráficas ausentes para colar texto: {', '.join(still_missing)}.")
+            self.tools.update(resolved)
+        return self.tools["xclip"]
+
+    def set_clipboard(self, text):
+        xclip = self.require_clipboard()
+        env = {k: v for k, v in os.environ.items() if k != "XAUTHORITY"}
+        env["DISPLAY"] = self.display
+        try:
+            process = subprocess.Popen(
+                [xclip, "-selection", "clipboard", "-quiet", "-loops", "1"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                env=env, start_new_session=True,
+            )
+        except OSError as error:
+            raise RuntimeError(f"Falha ao executar xclip: {error}") from error
+        self._clipboard_processes.append(process)
+        try:
+            process.stdin.write(text.encode("utf-8"))
+            process.stdin.close()
+        except OSError as error:
+            terminate_process(process, label="xclip")
+            raise RuntimeError(f"Falha ao enviar texto ao xclip: {error}") from error
+        time.sleep(0.1)
+        code = process.poll()
+        if code is not None and code != 0:
+            detail = (process.stderr.read().decode("utf-8", "replace") if process.stderr else "").strip()
+            suffix = f" {detail}" if detail else ""
+            raise RuntimeError(f"xclip falhou (código {code}).{suffix}")
+        return process
 
     def _run_xdotool(self, args, timeout=10):
         xdotool = self.require_keyboard()
@@ -1203,6 +1295,325 @@ def write_keyboard_evidence(evidence_dir, success, results, top_error=None):
     bench.write_output(evidence_dir / "teclado-desktop.json", json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
 
 
+def _write_stage_evidence(evidence_dir, filename, success, stages, expected_stages, top_error=None, extra=None):
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    done = {entry["stage"]: entry for entry in stages}
+    full = [
+        done.get(stage, {"stage": stage, "result": "skipped", "duration_ms": 0, "details": {}})
+        for stage in expected_stages
+    ]
+    doc = {"success": success, **(extra or {}), "stages": full}
+    if top_error is not None:
+        doc["error"] = redact(str(top_error))
+    bench.write_output(evidence_dir / filename, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+
+
+def write_import_evidence(evidence_dir, success, stages, top_error=None):
+    _write_stage_evidence(
+        evidence_dir, "importar-desktop.json", success, stages, IMPORT_STAGES, top_error,
+        extra={"command": IMPORT_COMMAND, "expected": IMPORT_EXPECTED},
+    )
+
+
+def write_recover_evidence(evidence_dir, success, stages, top_error=None):
+    _write_stage_evidence(evidence_dir, "recuperar-desktop.json", success, stages, RECOVER_STAGES, top_error)
+
+
+def write_open_evidence(evidence_dir, success, stages, top_error=None):
+    _write_stage_evidence(evidence_dir, "abertura-desktop.json", success, stages, OPEN_STAGES, top_error)
+
+
+def capture_stage(session, evidence_dir, stages, prefix, name, action):
+    started = time.perf_counter()
+    try:
+        extra = action() or {}
+        wait_for_screen_stable(session)
+        shot = evidence_dir / f"{prefix}-{name}.png"
+        shot_bytes = session.screenshot(shot)
+        session.check_alive(f"capturar a etapa {name}")
+    except RuntimeError as error:
+        details = {"error": redact(str(error))}
+        try:
+            session.screenshot(evidence_dir / f"falha-{prefix}-{name}.png")
+        except RuntimeError:
+            pass
+        stages.append({
+            "stage": name, "result": "failed",
+            "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+            "details": details,
+        })
+        raise
+    stages.append({
+        "stage": name, "result": "passed",
+        "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+        "details": {"screenshot": shot.name, "screenshot_bytes": shot_bytes, **extra},
+    })
+
+
+def run_import(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    require = getattr(driver, "require_keyboard", None)
+    if callable(require):
+        require()
+    require = getattr(driver, "require_clipboard", None)
+    if callable(require):
+        require()
+    stages = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="myhttp-importar-") as temp_dir:
+            root = Path(temp_dir)
+            ws_path = root / "desktop.json"
+            write_private_json(ws_path, make_keyboard_workspace())
+            with driver.open_keyboard_session(binary, ws_path, root, scale=1, timeout_s=timeout_s) as session:
+                def window_stage():
+                    session.focus_window()
+                    wait_for_screen_stable(session)
+                    return {}
+
+                capture_stage(session, evidence_dir, stages, "importar", "janela", window_stage)
+
+                def search_stage():
+                    session.press("ctrl+k")
+                    focused, _ = wait_for_screen_stable(session)
+                    session.type_text(IMPORT_FILTER)
+                    _, diff = wait_for_screen_change(session, focused, label="filtro da importação")
+                    return {"filter": IMPORT_FILTER, "search_frame_diff_bytes": diff}
+
+                capture_stage(session, evidence_dir, stages, "importar", "busca", search_stage)
+
+                def open_stage():
+                    before, _ = wait_for_screen_stable(session)
+                    session.press("Return")
+                    _, diff = wait_for_screen_change(session, before, label="abertura da requisição")
+                    return {"request": IMPORT_OPEN_REQUEST, "open_frame_diff_bytes": diff}
+
+                capture_stage(session, evidence_dir, stages, "importar", "aberta", open_stage)
+
+                def url_stage():
+                    for _ in range(KEYBOARD_HTTP_TOGGLE_TABS):
+                        session.press("Tab")
+                    before_toggle, _ = wait_for_screen_stable(session)
+                    session.press("space")
+                    _, toggle_diff = wait_for_screen_change(
+                        session, before_toggle, label="modo HTTP real pelo teclado"
+                    )
+                    for _ in range(KEYBOARD_URL_TABS - KEYBOARD_HTTP_TOGGLE_TABS):
+                        session.press("Tab")
+                    wait_for_screen_stable(session)
+                    return {
+                        "request": IMPORT_OPEN_REQUEST,
+                        "http_mode_toggle_diff_bytes": toggle_diff,
+                        "url_tabs": KEYBOARD_URL_TABS,
+                    }
+
+                capture_stage(session, evidence_dir, stages, "importar", "url", url_stage)
+
+                def paste_stage():
+                    baseline, _ = wait_for_screen_stable(session)
+                    driver.set_clipboard(IMPORT_COMMAND)
+                    session.press("ctrl+v")
+                    _, diff = wait_for_screen_change(session, baseline, label="colagem do comando cURL")
+                    return {"clipboard_command": IMPORT_COMMAND, "paste_frame_diff_bytes": diff}
+
+                capture_stage(session, evidence_dir, stages, "importar", "colagem", paste_stage)
+
+                def save_stage():
+                    wait_for_screen_stable(session)
+                    session.press("ctrl+s")
+                    deadline = time.perf_counter() + KEYBOARD_SAVE_TIMEOUT_S
+                    last = None
+                    while time.perf_counter() < deadline:
+                        try:
+                            document = json.loads(ws_path.read_text(encoding="utf-8"))
+                            matches = [
+                                request
+                                for collection in document.get("collections", [])
+                                for request in collection.get("requests", [])
+                                if request.get("url") == IMPORT_EXPECTED["url"]
+                            ]
+                            if len(matches) > 1:
+                                raise RuntimeError("O desktop.json ficou com mais de uma requisição importada.")
+                            if len(matches) == 1:
+                                request = matches[0]
+                                mismatches = {
+                                    field: request.get(field)
+                                    for field, expected in IMPORT_EXPECTED.items()
+                                    if request.get(field) != expected
+                                }
+                                if not mismatches:
+                                    return {
+                                        "imported": {field: request.get(field) for field in IMPORT_FIELD_NAMES},
+                                        "request_id": request.get("id"),
+                                        "request_count": sum(
+                                            len(collection.get("requests", []))
+                                            for collection in document.get("collections", [])
+                                        ),
+                                        "desktop_version": document.get("version"),
+                                    }
+                                last = mismatches
+                            else:
+                                last = "requisição importada ainda ausente"
+                        except (OSError, ValueError, KeyError, TypeError) as error:
+                            last = str(error)
+                        time.sleep(POLL_INTERVAL_S)
+                    raise RuntimeError(
+                        "O desktop.json não recebeu a requisição cURL esperada após Ctrl+S "
+                        f"(último estado: {last!r})."
+                    )
+
+                capture_stage(session, evidence_dir, stages, "importar", "salvo", save_stage)
+        return True, stages, None
+    except RuntimeError as error:
+        return False, stages, str(error)
+
+
+def run_open(driver, binary, workspace_path, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    stages = []
+    started = time.perf_counter()
+    shot = evidence_dir / "abertura-janela.png"
+    try:
+        if workspace_path is None or not Path(workspace_path).is_file():
+            raise RuntimeError(f"Workspace para abrir não encontrado: {workspace_path}")
+        workspace_path = Path(workspace_path)
+        before = snapshot_file(workspace_path, workspace_path.parent)
+        with tempfile.TemporaryDirectory(prefix="myhttp-abrir-") as temp_dir:
+            measured = driver.open_window(
+                binary, workspace_path, Path(temp_dir),
+                screenshot_path=shot,
+                diagnostic_screenshot_path=evidence_dir / "falha-abertura-janela.png",
+                timeout_s=timeout_s,
+            )
+        error = verify_file_unchanged(workspace_path, workspace_path.parent, before)
+        details = {
+            "screenshot": shot.name,
+            "screenshot_bytes": measured.screenshot_bytes,
+            "window_id": measured.window_id,
+            "title": measured.title,
+            "workspace_unchanged": error is None,
+        }
+        if error is not None:
+            details["error"] = error
+            stages.append({
+                "stage": "janela", "result": "failed",
+                "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                "details": details,
+            })
+            return False, stages, error
+        stages.append({
+            "stage": "janela", "result": "passed",
+            "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+            "details": details,
+        })
+        return True, stages, None
+    except RuntimeError as error:
+        stages.append({
+            "stage": "janela", "result": "failed",
+            "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+            "details": {"error": redact(str(error))},
+        })
+        return False, stages, str(error)
+
+
+def run_recover(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    require = getattr(driver, "require_keyboard", None)
+    if callable(require):
+        require()
+    stages = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="myhttp-recuperar-") as temp_dir:
+            root = Path(temp_dir)
+            ws_path = root / "workspace.json"
+            original = (json.dumps(make_v1_workspace(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            write_private_bytes(ws_path, original)
+            backup_path = Path(str(ws_path) + ".v1.bak")
+            with driver.open_keyboard_session(binary, ws_path, root, scale=1, timeout_s=timeout_s) as session:
+                def open_stage():
+                    session.focus_window()
+                    wait_for_screen_stable(session)
+                    return {"workspace_version_before": 1}
+
+                capture_stage(session, evidence_dir, stages, "recuperar", "v1-aberto", open_stage)
+
+                def save_stage():
+                    wait_for_screen_stable(session)
+                    session.press("ctrl+s")
+                    deadline = time.perf_counter() + KEYBOARD_SAVE_TIMEOUT_S
+                    last = None
+                    while time.perf_counter() < deadline:
+                        try:
+                            document = json.loads(ws_path.read_text(encoding="utf-8"))
+                            version = document.get("version")
+                            if version == 2 and backup_path.is_file():
+                                backup = backup_path.read_bytes()
+                                mode = stat.S_IMODE(backup_path.lstat().st_mode)
+                                if backup != original:
+                                    raise RuntimeError("O backup .v1.bak não é igual ao workspace v1 original.")
+                                if mode & 0o077:
+                                    raise RuntimeError(f"O backup .v1.bak tem permissão insegura {mode:04o}.")
+                                return {
+                                    "workspace_version_after": version,
+                                    "backup_file": backup_path.name,
+                                    "backup_equals_original": True,
+                                    "backup_mode": f"{mode:04o}",
+                                }
+                            last = f"versão={version!r}, backup={backup_path.is_file()}"
+                        except (OSError, ValueError, TypeError) as error:
+                            last = str(error)
+                        time.sleep(POLL_INTERVAL_S)
+                    raise RuntimeError(
+                        "O workspace v1 não virou v2 com backup .v1.bak após Ctrl+S "
+                        f"(último estado: {last!r})."
+                    )
+
+                capture_stage(session, evidence_dir, stages, "recuperar", "salvo-v2", save_stage)
+            backup = backup_path.read_bytes()
+            if backup != original:
+                raise RuntimeError("O backup .v1.bak não é igual ao workspace v1 original.")
+            write_private_bytes(ws_path, backup)
+            if ws_path.read_bytes() != original:
+                raise RuntimeError("A restauração do backup não devolveu o workspace v1 original.")
+            started = time.perf_counter()
+            shot = evidence_dir / "recuperar-restaurado-v1.png"
+            try:
+                measured = driver.open_window(
+                    binary, ws_path, root / "restaurado",
+                    screenshot_path=shot,
+                    diagnostic_screenshot_path=evidence_dir / "falha-recuperar-restaurado-v1.png",
+                    timeout_s=timeout_s,
+                )
+                after = ws_path.read_bytes()
+                if after != original:
+                    raise RuntimeError("O workspace v1 restaurado mudou ao apenas abrir a janela.")
+                restored = json.loads(after.decode("utf-8"))
+                if restored.get("version") != 1:
+                    raise RuntimeError("O workspace restaurado não continua no formato v1.")
+            except RuntimeError as error:
+                stages.append({
+                    "stage": "restaurado-v1", "result": "failed",
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                    "details": {"error": redact(str(error))},
+                })
+                raise
+            stages.append({
+                "stage": "restaurado-v1", "result": "passed",
+                "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                "details": {
+                    "screenshot": shot.name,
+                    "screenshot_bytes": measured.screenshot_bytes,
+                    "window_id": measured.window_id,
+                    "title": measured.title,
+                    "workspace_version": 1,
+                    "workspace_unchanged_after_open": True,
+                    "workspace_equals_backup": True,
+                },
+            })
+        return True, stages, None
+    except RuntimeError as error:
+        return False, stages, str(error)
+
+
 def run_benchmark(driver, binary, sizes=DEFAULT_SIZES, runs=DEFAULT_RUNS, timeout_s=DEFAULT_TIMEOUT_S):
     rustc = shutil.which("rustc")
     env = {
@@ -1266,10 +1677,16 @@ def format_markdown(report):
 
 def main(argv=None, driver_factory=XvfbDriver):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("smoke", "benchmark", "keyboard"), help="Modo: smoke, benchmark ou keyboard")
+    parser.add_argument(
+        "mode", choices=("smoke", "benchmark", "keyboard", "open", "import", "recover"),
+        help="Modo: smoke, benchmark, keyboard, open, import ou recover",
+    )
     parser.add_argument("binary", type=Path, help="Caminho do binário da janela")
     parser.add_argument("evidence", type=Path, help="Diretório de evidências")
+    parser.add_argument("--workspace", type=Path, help="Workspace existente para o modo open")
     args = parser.parse_args(argv)
+    if args.mode == "open" and args.workspace is None:
+        parser.error("o modo open exige --workspace CAMINHO")
 
     binary = args.binary.resolve()
     args.evidence.mkdir(parents=True, exist_ok=True)
@@ -1279,6 +1696,12 @@ def main(argv=None, driver_factory=XvfbDriver):
             write_smoke_evidence(args.evidence, False, [], top_error=message)
         elif args.mode == "keyboard":
             write_keyboard_evidence(args.evidence, False, [], top_error=message)
+        elif args.mode == "import":
+            write_import_evidence(args.evidence, False, [], top_error=message)
+        elif args.mode == "recover":
+            write_recover_evidence(args.evidence, False, [], top_error=message)
+        elif args.mode == "open":
+            write_open_evidence(args.evidence, False, [], top_error=message)
         print(message, file=sys.stderr)
         return 1
 
@@ -1313,6 +1736,30 @@ def main(argv=None, driver_factory=XvfbDriver):
                     return 1
                 print("Fluxo de teclado aprovado em 100% e 200%: URL salva e resposta exibida.")
                 return 0
+            if args.mode == "import":
+                passed, stages, error = run_import(driver, binary, args.evidence)
+                write_import_evidence(args.evidence, passed, stages, top_error=error)
+                if not passed:
+                    print(f"Falha na importação cURL: {error}", file=sys.stderr)
+                    return 1
+                print("Importação de comando cURL pelo teclado aprovada e gravada no desktop.json.")
+                return 0
+            if args.mode == "recover":
+                passed, stages, error = run_recover(driver, binary, args.evidence)
+                write_recover_evidence(args.evidence, passed, stages, top_error=error)
+                if not passed:
+                    print(f"Falha na recuperação do workspace v1: {error}", file=sys.stderr)
+                    return 1
+                print("Workspace v1 migrado para v2 com backup e restaurado para abrir de novo.")
+                return 0
+            if args.mode == "open":
+                passed, stages, error = run_open(driver, binary, args.workspace, args.evidence)
+                write_open_evidence(args.evidence, passed, stages, top_error=error)
+                if not passed:
+                    print(f"Falha ao abrir o workspace: {error}", file=sys.stderr)
+                    return 1
+                print("Janela aberta com o workspace existente sem alterar o arquivo.")
+                return 0
             report = run_benchmark(driver, binary)
             bench.write_output(args.evidence / "benchmark-desktop.json", json.dumps(report, ensure_ascii=False, indent=2) + "\n")
             bench.write_output(args.evidence / "benchmark-desktop.md", format_markdown(report))
@@ -1323,6 +1770,12 @@ def main(argv=None, driver_factory=XvfbDriver):
             write_smoke_evidence(args.evidence, False, stages, top_error=error)
         elif args.mode == "keyboard":
             write_keyboard_evidence(args.evidence, False, keyboard_scales, top_error=error)
+        elif args.mode == "import":
+            write_import_evidence(args.evidence, False, stages, top_error=error)
+        elif args.mode == "recover":
+            write_recover_evidence(args.evidence, False, stages, top_error=error)
+        elif args.mode == "open":
+            write_open_evidence(args.evidence, False, stages, top_error=error)
         print(f"Falha na execução da janela: {redact(str(error))}", file=sys.stderr)
         return 1
     finally:

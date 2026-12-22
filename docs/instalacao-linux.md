@@ -100,4 +100,4 @@ Com o mesmo binário, o mesmo repositório, as mesmas ferramentas e o mesmo `SOU
 - **Licença do projeto:** pendente de decisão do dono do projeto.
 - **Responsável por lançamentos:** pendente de decisão do dono do projeto. Até lá, o campo `Maintainer` do pacote tem um endereço inválido de propósito.
 
-Abrir a janela, importar, enviar, atualizar e recuperar um workspace em uma máquina limpa ainda não foram validados. O workflow confere apenas instalação, arquivos, entrada de menu, bibliotecas e remoção.
+Em um contêiner Ubuntu 24.04 limpo, o workflow confere instalação, arquivos, entrada de menu, bibliotecas e remoção, e valida no Xvfb com driver Vulkan de software e D-Bus próprio: abrir a janela, buscar, editar, salvar e enviar pelo teclado; importar um comando cURL colado no campo de URL; atualizar o pacote por cima com o apt preservando o workspace byte a byte; e salvar um workspace v1 como v2 com backup `.v1.bak`, restaurá-lo e abri-lo de novo. A escolha de arquivo pelo portal (`Importar…`) e o uso em uma sessão gráfica real com hardware continuam sem validação automatizada.
