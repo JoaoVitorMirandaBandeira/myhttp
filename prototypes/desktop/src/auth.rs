@@ -382,6 +382,7 @@ impl Workbench {
     }
 
     /// Troca o campo pela referência, se ele ainda tem o valor enviado; senão mantém o que está.
+    /// Se a aba foi recriada enquanto gravava, o campo já não é dela e nada muda.
     fn auth_vault_done(
         &mut self,
         target: TabKey,
@@ -394,6 +395,16 @@ impl Workbench {
         let Some(inputs) = self.auth_inputs_mut(target) else {
             return;
         };
+        match vault_done([&inputs.token, &inputs.value], inputs.secret(), &field) {
+            VaultDone::Ignore => return,
+            VaultDone::ClearSaving => {
+                // O tipo mudou durante a gravação: o botão não pode ficar preso em "Guardando…".
+                inputs.saving = false;
+                cx.notify();
+                return;
+            }
+            VaultDone::Apply => {}
+        }
         inputs.saving = false;
         let current = field.read(cx).value().to_string();
         match replace_saved(&current, &sent, saved) {
@@ -410,3 +421,52 @@ impl Workbench {
 
 /// Rótulo do item no cofre do sistema. Não traz o valor.
 const AUTH_LABEL: &str = "myhttp · autenticação";
+
+/// O que fazer quando a gravação no cofre termina.
+#[derive(Debug, PartialEq)]
+enum VaultDone {
+    /// O campo não é mais da aba (ela foi recriada enquanto gravava): nada muda.
+    Ignore,
+    /// O campo ainda é da aba, mas não é mais o secreto (o tipo mudou): só solta o botão.
+    ClearSaving,
+    /// O campo ainda é o secreto da aba: troca o valor pela referência.
+    Apply,
+}
+
+/// Decide a conclusão. `fields` são o token e o valor da aba, os dois campos que vão ao cofre,
+/// e `secret` o campo secreto do tipo atual.
+fn vault_done<T: PartialEq>(fields: [&T; 2], secret: Option<&T>, field: &T) -> VaultDone {
+    if !fields.contains(&field) {
+        VaultDone::Ignore
+    } else if secret != Some(field) {
+        VaultDone::ClearSaving
+    } else {
+        VaultDone::Apply
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VaultDone, vault_done};
+
+    // Campos simulados: o token é 1 e o valor é 3, os dois que podem ir ao cofre.
+    const FIELDS: [&u8; 2] = [&1, &3];
+
+    #[test]
+    fn applies_to_the_secret_field_of_the_tab() {
+        assert_eq!(vault_done(FIELDS, Some(&3), &3), VaultDone::Apply);
+        assert_eq!(vault_done(FIELDS, Some(&1), &1), VaultDone::Apply);
+    }
+
+    #[test]
+    fn ignores_field_of_recreated_tab() {
+        // Descartar recria os campos: o pedido antigo aponta para um campo que não é mais da aba.
+        assert_eq!(vault_done(FIELDS, Some(&3), &9), VaultDone::Ignore);
+    }
+
+    #[test]
+    fn only_clears_saving_when_auth_type_changed() {
+        assert_eq!(vault_done(FIELDS, Some(&1), &3), VaultDone::ClearSaving);
+        assert_eq!(vault_done(FIELDS, None, &3), VaultDone::ClearSaving);
+    }
+}

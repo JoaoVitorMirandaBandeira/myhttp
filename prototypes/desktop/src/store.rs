@@ -57,6 +57,8 @@ pub struct Row {
     pub enabled: bool,
     /// Chave ou valor digitados na tabela, e não na URL. Não é gravado.
     pub from_table: bool,
+    /// Escrito sem `=`, como `flag`. Vale só para parâmetros; `flag=` tem `=`, mesmo sem valor.
+    pub bare: bool,
 }
 
 /// A tabela é refeita quando o texto de origem muda. Um par que continua igual mantém a
@@ -71,6 +73,70 @@ pub fn keep_origins(previous: &[Row], next: &mut [Row], default: bool) {
     }
 }
 
+/// Para cada linha nova, a antiga que ela continua, como índice em `previous`. Antigas sem
+/// chave e sem valor ficam de fora, como ficam do texto do lote. Primeiro pareia o começo e
+/// o fim iguais, por chave e valor; no meio, a primeira antiga livre com a mesma chave.
+pub fn continued(previous: &[Row], next: &[Row]) -> Vec<Option<usize>> {
+    let same = |old: &Row, new: &Row| old.key == new.key && old.value == new.value;
+    let old: Vec<usize> = (0..previous.len())
+        .filter(|&at| !(previous[at].key.is_empty() && previous[at].value.is_empty()))
+        .collect();
+    let mut found = vec![None; next.len()];
+    let mut taken = vec![false; old.len()];
+    let start = old
+        .iter()
+        .zip(next)
+        .take_while(|&(&at, new)| same(&previous[at], new))
+        .count();
+    for (slot, &at) in found.iter_mut().zip(&old).take(start) {
+        *slot = Some(at);
+    }
+    taken.iter_mut().take(start).for_each(|flag| *flag = true);
+    let (mut old_end, mut next_end) = (old.len(), next.len());
+    while old_end > start
+        && next_end > start
+        && same(&previous[old[old_end - 1]], &next[next_end - 1])
+    {
+        old_end -= 1;
+        next_end -= 1;
+        found[next_end] = Some(old[old_end]);
+        taken[old_end] = true;
+    }
+    for (j, new) in next.iter().enumerate().take(next_end).skip(start) {
+        let free = (start..old_end).find(|&k| !taken[k] && previous[old[k]].key == new.key);
+        if let Some(k) = free {
+            taken[k] = true;
+            found[j] = Some(old[k]);
+        }
+    }
+    found
+}
+
+/// O texto da edição em lote não tem forma para `flag` sem `=`. Uma linha que continua
+/// a antiga e ainda não tem valor mantém o `bare` dela.
+pub fn carry_bare(previous: &[Row], next: &mut [Row]) {
+    let found = continued(previous, next);
+    for (row, at) in next.iter_mut().zip(found) {
+        row.bare = row.value.is_empty() && at.is_some_and(|at| previous[at].bare);
+    }
+}
+
+/// Query da URL para as linhas ativas com nome, na ordem da tabela. Uma linha sem `=`
+/// sai só com o nome; as outras saem `nome=`, mesmo sem valor.
+pub fn query_string(rows: &[Row]) -> String {
+    rows.iter()
+        .filter(|row| row.enabled && !row.key.is_empty())
+        .map(|row| {
+            if row.bare && row.value.is_empty() {
+                row.key.clone()
+            } else {
+                format!("{}={}", row.key, row.value)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 impl Row {
     fn new(key: &str, value: &str) -> Self {
         Self {
@@ -79,6 +145,7 @@ impl Row {
             description: String::new(),
             enabled: true,
             from_table: false,
+            bare: false,
         }
     }
 
@@ -123,12 +190,20 @@ impl Form {
 /// Parâmetros da query como a janela os lê: texto cru, sem decodificar. O fragmento,
 /// que não é enviado, fica de fora.
 pub fn query_pairs(url: &str) -> impl Iterator<Item = (&str, &str)> {
+    query_parts(url).map(|(key, value, _)| (key, value))
+}
+
+/// Como `query_pairs`, e se a parte tinha `=`: `flag` e `flag=` leem igual, mas não são iguais.
+pub fn query_parts(url: &str) -> impl Iterator<Item = (&str, &str, bool)> {
     let url = url.split_once('#').map_or(url, |(url, _)| url);
     url.split_once('?')
         .into_iter()
         .flat_map(|(_, query)| query.split('&'))
         .filter(|part| !part.is_empty())
-        .map(|part| part.split_once('=').unwrap_or((part, "")))
+        .map(|part| match part.split_once('=') {
+            Some((key, value)) => (key, value, true),
+            None => (part, "", false),
+        })
 }
 
 /// Troca a query da URL pela montada na tabela, mantendo o fragmento no fim. Um `#` vindo
@@ -149,6 +224,28 @@ fn lines_to_rows(text: &str, separator: char) -> Vec<Row> {
         .map(|line| Row {
             enabled: line.enabled,
             ..Row::new(line.name, line.value)
+        })
+        .collect()
+}
+
+/// As linhas de `params`, ativas e desativadas. Sem `=`, a linha é só o nome, que o núcleo
+/// lê sem nome; aqui ela volta a ser o nome, com `bare`.
+fn param_rows(text: &str) -> Vec<Row> {
+    text.lines()
+        .flat_map(|line| read_pair_lines(line, '=').map(move |pair| (line, pair)))
+        .map(|(line, pair)| {
+            if line.contains('=') {
+                Row {
+                    enabled: pair.enabled,
+                    ..Row::new(pair.name, pair.value)
+                }
+            } else {
+                Row {
+                    enabled: pair.enabled,
+                    bare: true,
+                    ..Row::new(pair.value.trim(), "")
+                }
+            }
         })
         .collect()
 }
@@ -197,7 +294,7 @@ fn encode_param(text: &str, key: bool) -> String {
 
 /// O núcleo codifica `params` e os acrescenta à query da URL. A janela mostra tudo na URL.
 fn merged_url(url: &str, params: &str) -> String {
-    let mut rows = lines_to_rows(params, '=');
+    let mut rows = param_rows(params);
     rows.retain(|row| row.enabled);
     if rows.is_empty() {
         return url.to_owned();
@@ -205,14 +302,11 @@ fn merged_url(url: &str, params: &str) -> String {
     let extra = rows
         .iter()
         .map(|row| {
-            let (key, value) = (
-                encode_param(&row.key, true),
-                encode_param(&row.value, false),
-            );
-            if value.is_empty() && !key.is_empty() {
+            let key = encode_param(&row.key, true);
+            if row.bare {
                 key
             } else {
-                format!("{key}={value}")
+                format!("{key}={}", encode_param(&row.value, false))
             }
         })
         .collect::<Vec<_>>()
@@ -281,7 +375,7 @@ fn split_params(
     from_table: &[bool],
 ) -> Result<(String, String, Vec<usize>), String> {
     let has_reference = |text: &str| text.contains("{{");
-    let keys: Vec<String> = lines_to_rows(&original.params, '=')
+    let keys: Vec<String> = param_rows(&original.params)
         .into_iter()
         .map(|row| row.key)
         .collect();
@@ -291,7 +385,7 @@ fn split_params(
     let mut params = Vec::new();
     let (mut kept_order, mut params_order) = (Vec::new(), Vec::new());
     let mut seen = 0;
-    for (key, value) in query_pairs(url) {
+    for (key, value, has_equals) in query_parts(url) {
         let at = (!key.is_empty() || !value.is_empty()).then_some(seen);
         seen += usize::from(at.is_some());
         let typed_in_table = at.is_some_and(|at| from_table.get(at) == Some(&true));
@@ -300,16 +394,18 @@ fn split_params(
             written.remove(at);
         }
         let reference = has_reference(key) || has_reference(value);
+        // Sem `=` não vai para `params`, que só guarda linhas com `=`.
         let raw = written_at.is_some()
+            || !has_equals
             || (reference
                 && !(typed_in_table
                     || decode_outside_references(key).is_some_and(|key| keys.contains(&key))));
         // Antes da primeira linha de `params`, os literais também ficam na URL.
         if raw || (!reference && params.is_empty()) {
-            kept.push(if value.is_empty() {
-                key.to_owned()
-            } else {
+            kept.push(if has_equals {
                 format!("{key}={value}")
+            } else {
+                key.to_owned()
             });
             kept_order.extend(at);
             continue;
@@ -372,12 +468,15 @@ pub fn new_request() -> Request {
 
 pub fn form_from_request(request: &Request) -> Form {
     let url = merged_url(&request.url, &request.params);
-    let mut params: Vec<_> = query_pairs(&url)
-        .map(|(key, value)| Row::new(key, value))
+    let mut params: Vec<_> = query_parts(&url)
+        .map(|(key, value, has_equals)| Row {
+            bare: !has_equals,
+            ..Row::new(key, value)
+        })
         .collect();
     // As desativadas não estão na URL: vêm depois, escritas como estariam nela.
     params.extend(
-        lines_to_rows(&request.params, '=')
+        param_rows(&request.params)
             .into_iter()
             .filter(|row| !row.enabled)
             .map(|row| Row {
@@ -434,10 +533,10 @@ pub fn form_from_request(request: &Request) -> Form {
 }
 
 /// Parte das linhas que vai para o texto do arquivo.
-fn content(rows: &[Row]) -> Vec<(&str, &str, bool)> {
+fn content(rows: &[Row]) -> Vec<(&str, &str, bool, bool)> {
     rows.iter()
         .filter(|row| !row.is_blank())
-        .map(|row| (row.key.as_str(), row.value.as_str(), row.enabled))
+        .map(|row| (row.key.as_str(), row.value.as_str(), row.enabled, row.bare))
         .collect()
 }
 
@@ -505,7 +604,12 @@ fn disabled_params(rows: &[Row]) -> Result<Vec<String>, String> {
                         row.key
                     )
                 })?;
-            write_line(&key, &value, '=', false, "parâmetros")
+            let line = write_line(&key, &value, '=', false, "parâmetros")?;
+            if row.bare && value.is_empty() {
+                // Sem `=`, como na URL: o `=` que o núcleo acrescenta é o último da linha.
+                return Ok(line.trim_end_matches('=').to_owned());
+            }
+            Ok(line)
         })
         .collect()
 }

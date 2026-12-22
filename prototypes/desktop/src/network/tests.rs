@@ -3,10 +3,11 @@ use std::{
     net::TcpListener,
     sync::atomic::AtomicUsize,
     thread,
+    time::Duration,
 };
 
 use myhttp_core::PreparedRequest;
-use myhttp_transport::{CancelHandle, HttpRuntime};
+use myhttp_transport::{CancelHandle, HttpRuntime, TransportClient, TransportOptions};
 
 use super::*;
 
@@ -56,7 +57,7 @@ fn file(network: &Network) -> PathBuf {
 }
 
 /// Servidor em loopback que mantém a conexão e define três cookies, um deles de sessão.
-fn server() -> (String, Arc<AtomicUsize>) {
+fn server() -> String {
     const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
         Set-Cookie: longo=abcdefghijklmnopqrstuvwxyz; Max-Age=3600\r\n\
         Set-Cookie: curto=segredo; Max-Age=3600\r\n\
@@ -64,12 +65,9 @@ fn server() -> (String, Arc<AtomicUsize>) {
         Content-Length: 0\r\n\r\n";
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let connections = Arc::new(AtomicUsize::new(0));
-    let counter = connections.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            counter.fetch_add(1, Ordering::SeqCst);
             thread::spawn(move || {
                 let mut buffer = Vec::new();
                 let mut chunk = [0; 1024];
@@ -85,7 +83,7 @@ fn server() -> (String, Arc<AtomicUsize>) {
             });
         }
     });
-    (url, connections)
+    url
 }
 
 fn send(runtime: &HttpRuntime, network: &Network, url: &str) -> Result<u16, TransportError> {
@@ -120,7 +118,7 @@ fn settings() -> Settings {
 fn saves_and_reads_settings_and_persistent_cookies() {
     let directory = TempDir::new();
     let runtime = HttpRuntime::new().unwrap();
-    let (url, _) = server();
+    let url = server();
     let network = directory.open();
     network.persist();
     assert!(!file(&network).exists(), "nada a gravar no estado inicial");
@@ -146,7 +144,7 @@ fn saves_and_reads_settings_and_persistent_cookies() {
 fn removed_cookies_stay_removed() {
     let directory = TempDir::new();
     let runtime = HttpRuntime::new().unwrap();
-    let (url, _) = server();
+    let url = server();
     let network = directory.open();
     send(&runtime, &network, &url).unwrap();
     network.persist();
@@ -162,7 +160,7 @@ fn removed_cookies_stay_removed() {
 fn a_cookie_preview_never_holds_the_whole_value() {
     let directory = TempDir::new();
     let runtime = HttpRuntime::new().unwrap();
-    let (url, _) = server();
+    let url = server();
     let network = directory.open();
     send(&runtime, &network, &url).unwrap();
 
@@ -185,7 +183,7 @@ fn a_cookie_preview_never_holds_the_whole_value() {
 fn each_workspace_has_its_own_settings_and_cookies() {
     let directory = TempDir::new();
     let runtime = HttpRuntime::new().unwrap();
-    let (url, _) = server();
+    let url = server();
     let network = directory.open();
     send(&runtime, &network, &url).unwrap();
     network.save(settings()).unwrap();
@@ -520,17 +518,46 @@ fn proxy_problems_are_reported_as_proxy_failures() {
     assert_eq!(error.kind(), ErrorKind::Proxy, "{error}");
 }
 
+/// Clientes guardados são reaproveitados enquanto a configuração não muda, e refeitos quando ela
+/// muda. A identidade é provada por uma marca no cliente de envio de arquivo: `clients()` só
+/// compara o cliente comum, então a marca some exatamente quando os clientes são refeitos. Não
+/// se contam conexões: quando o pool devolve a conexão é detalhe do `hyper`, e a contagem variava.
 #[test]
 fn the_client_is_reused_until_the_settings_change() {
     let runtime = HttpRuntime::new().unwrap();
-    let (url, connections) = server();
+    let url = server();
     let network = Network::open(None, None);
     send(&runtime, &network, &url).unwrap();
+
+    let marked = Duration::from_secs(7);
+    {
+        let mut inner = network.lock();
+        let clients = inner.clients.as_mut().expect("o envio guardou os clientes");
+        clients.upload = TransportClient::new(TransportOptions {
+            timeout: marked,
+            ..clients.upload.options().clone()
+        })
+        .unwrap();
+    }
+    // Com cookies recebidos no meio, a marca continua: o cache não depende do conteúdo do jar.
     send(&runtime, &network, &url).unwrap();
-    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        network.clients().unwrap().upload.options().timeout,
+        marked,
+        "o mesmo cliente é reusado enquanto a configuração não muda"
+    );
 
     // Sem onde gravar, a troca é feita direto no estado.
     network.lock().settings.proxy = url.clone();
     send(&runtime, &network, &url).unwrap();
-    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    let changed = network.clients().unwrap();
+    assert_eq!(
+        changed.upload.options().timeout,
+        Duration::MAX,
+        "a troca da configuração refaz os clientes"
+    );
+    assert!(
+        changed.limited.options().proxy.is_some(),
+        "o cliente refeito usa o proxy novo"
+    );
 }
