@@ -4,12 +4,13 @@ use std::collections::BTreeSet;
 
 use http::header::AUTHORIZATION;
 use myhttp_core::{AuthType, PreparedRequest};
+use myhttp_secrets::Redactor;
 use regex::Regex;
 use serde_json::Value;
 
 use crate::{
     demo::Exchange,
-    store::{EffectiveAuth, auth_label},
+    store::{EffectiveAuth, FROM_VAULT, auth_label},
 };
 
 pub struct AuthContext {
@@ -27,12 +28,25 @@ pub fn known_scheme(text: &str) -> Option<&'static str> {
 }
 
 /// Descreve a regra efetiva e reconhece Authorization preenchido manualmente.
-pub fn describe_auth(request: &PreparedRequest, rule: &EffectiveAuth) -> String {
+pub fn describe_auth(
+    request: &PreparedRequest,
+    rule: &EffectiveAuth,
+    redactor: &Redactor,
+) -> String {
+    let header = request
+        .headers
+        .iter()
+        .find(|(name, _)| *name == AUTHORIZATION)
+        .map(|(_, value)| value);
+    // A linha diz quando o token enviado veio do cofre.
+    if rule.kind == AuthType::Bearer
+        && let Some(text) = header.and_then(|value| value.to_str().ok())
+        && redactor.redact_text(text) != text
+    {
+        return format!("Bearer {FROM_VAULT} (origem: {})", rule.origin);
+    }
     if matches!(rule.kind, AuthType::None | AuthType::Inherit)
-        && let Some((_, value)) = request
-            .headers
-            .iter()
-            .find(|(name, _)| *name == AUTHORIZATION)
+        && let Some(value) = header
     {
         let scheme = value.to_str().ok().and_then(|value| {
             let (scheme, _) = value.split_once(char::is_whitespace)?;
@@ -56,6 +70,22 @@ pub fn contextualize(
         return None;
     }
 
+    let safe = masker(credentials);
+    Some(AuthContext {
+        environment: safe(environment),
+        authorization: safe(authorization),
+        message: server_message(exchange, &safe),
+        challenges: exchange
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
+            .map(|(_, value)| safe(value))
+            .collect(),
+    })
+}
+
+/// Troca por `••••` cada credencial de 4 caracteres ou mais, também nas formas codificadas.
+pub fn masker(credentials: &[String]) -> impl Fn(&str) -> String + Send + Sync + use<> {
     let patterns: BTreeSet<String> = credentials
         .iter()
         .filter(|value| value.trim().chars().count() >= 4)
@@ -82,23 +112,12 @@ pub fn contextualize(
                 .join("|"),
         )
     });
-    let safe = |value: &str| match &matcher {
+    move |value: &str| match &matcher {
         Some(Ok(matcher)) => matcher.replace_all(value, "••••").into_owned(),
         // Uma credencial grande demais para o filtro não pode liberar o texto recebido.
         Some(Err(_)) if !value.is_empty() => "••••".to_owned(),
         _ => value.to_owned(),
-    };
-    Some(AuthContext {
-        environment: safe(environment),
-        authorization: safe(authorization),
-        message: server_message(exchange, safe),
-        challenges: exchange
-            .headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
-            .map(|(_, value)| safe(value))
-            .collect(),
-    })
+    }
 }
 
 fn server_message(exchange: &Exchange, safe: impl FnOnce(&str) -> String) -> Option<String> {
@@ -170,16 +189,25 @@ mod tests {
             kind: AuthType::Bearer,
             origin: "Pasta Contas".into(),
             node: None,
+            from_vault: false,
         };
-        let text = describe_auth(&request, &rule);
+        let plain = Redactor::default();
+        let text = describe_auth(&request, &rule, &plain);
         assert!(text.contains("Pasta Contas"), "{text}");
         assert!(!text.contains("segr"), "{text}");
 
+        // Um valor lido do cofre não mostra nem o começo.
+        let vault = Redactor::new(["segredo-completo".to_owned()]);
+        assert_eq!(
+            describe_auth(&request, &rule, &vault),
+            format!("Bearer {FROM_VAULT} (origem: Pasta Contas)")
+        );
+
         rule.kind = AuthType::None;
-        assert!(describe_auth(&request, &rule).contains("informado na requisição"));
+        assert!(describe_auth(&request, &rule, &plain).contains("informado na requisição"));
         request.headers.clear();
         assert_eq!(
-            describe_auth(&request, &rule),
+            describe_auth(&request, &rule, &plain),
             "Sem autenticação (origem: Pasta Contas)"
         );
     }

@@ -9,11 +9,12 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use myhttp_core::{Collection, Environment, Request};
-use myhttp_secrets::Redactor;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use entry::Entry;
+/// Quem grava precisa montar o redator de [`History::record`].
+pub use myhttp_secrets::Redactor;
 pub use myhttp_transport::{ErrorKind, HttpVersion};
 
 #[derive(Debug, Error)]
