@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::alert::received_alert;
+use crate::alert::{OpenedConnection, received_alert};
 use crate::proxy::ProxyConnectError;
 
 /// Categoria estruturada de falha no transporte HTTP.
@@ -185,10 +185,16 @@ impl TransportError {
 
 pub(crate) fn classify_client_error(
     error: &hyper_util::client::legacy::Error,
+    opened: &OpenedConnection,
     via_http_proxy: bool,
 ) -> TransportError {
     // A requisição pode falhar só como "conexão encerrada": o motivo fica na conexão.
-    if let Some(alert) = error.connect_info().and_then(received_alert) {
+    let alert = match error.connect_info() {
+        Some(connected) => received_alert(connected),
+        // A conexão caiu antes de ficar pronta: vale a que a requisição abriu.
+        None => opened.received_alert(),
+    };
+    if let Some(alert) = alert {
         return TransportError::tls(format!("Falha na verificação ou negociação TLS: {alert}"));
     }
     if let Some(classified) = classify_error_chain(error) {
