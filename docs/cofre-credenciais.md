@@ -2,6 +2,8 @@
 
 A crate `myhttp-secrets` oferece referências a credenciais, migração seletiva e exportação sanitizada. O motor Rust usa essas referências nos comandos `check` e `send`.
 
+A janela Rust resolve as mesmas referências no envio em "HTTP real", com as regras do `send`. A prévia e o modo de simulação não leem o cofre. A janela ainda não cria nem edita segredos, por isso `session/` não tem de onde vir nela. A resposta do servidor aparece como foi recebida, mesmo que devolva a credencial; só o painel de 401 e 403 a mascara, quando tem 4 caracteres ou mais.
+
 ## Formato das referências
 
 Em vez de gravar tokens, senhas ou chaves em texto claro, o workspace persiste referências no formato:
