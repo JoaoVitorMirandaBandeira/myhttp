@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -121,6 +122,8 @@ pub struct MigrationOutcome {
     /// Cópia do workspace anterior, com os valores em claro. `None` se nada foi gravado.
     pub backup: Option<PathBuf>,
     pub backup_guidance: BackupGuidance,
+    /// Falha ao sincronizar o diretório depois da troca. A migração já está aplicada.
+    pub sync_error: Option<String>,
 }
 
 struct FoundSecret {
@@ -250,15 +253,22 @@ pub fn apply_workspace_migration(
         }
     };
     let migrated_count = written.len();
-    if migrated_count > 0 {
-        File::open(directory)?.sync_all()?;
-    }
+    // A troca já aconteceu: falhar aqui não desfaz nada, então a falha vira aviso.
+    let sync_error = if migrated_count > 0 {
+        File::open(directory)
+            .and_then(|dir| dir.sync_all())
+            .err()
+            .map(|error| error.to_string())
+    } else {
+        None
+    };
 
     Ok(MigrationOutcome {
         migrated_count,
         skipped_count,
         backup,
         backup_guidance: build_backup_guidance(Some(&canonical)),
+        sync_error,
     })
 }
 
@@ -292,7 +302,8 @@ fn write_backup(workspace: &Path, directory: &Path, original: &[u8]) -> io::Resu
 
 /// Backups `.N.bak` existentes, em ordem, mesmo que os anteriores já tenham sido apagados.
 fn numbered_backups(workspace: &Path) -> Vec<PathBuf> {
-    let Some(name) = workspace.file_name().and_then(|name| name.to_str()) else {
+    // Compara bytes: o nome do workspace pode não ser UTF-8, e os backups continuam listáveis.
+    let Some(name) = workspace.file_name().map(OsStr::as_bytes) else {
         return Vec::new();
     };
     let directory = workspace
@@ -306,10 +317,11 @@ fn numbered_backups(workspace: &Path) -> Vec<PathBuf> {
         .filter_map(|entry| {
             let file = entry.file_name();
             let digits = file
-                .to_str()?
+                .as_bytes()
                 .strip_prefix(name)?
-                .strip_prefix('.')?
-                .strip_suffix(".bak")?;
+                .strip_prefix(b".")?
+                .strip_suffix(b".bak")?;
+            let digits = std::str::from_utf8(digits).ok()?;
             let number: u32 = digits.parse().ok()?;
             (number >= 2 && number.to_string() == digits).then_some(number)
         })
@@ -462,7 +474,9 @@ impl Scan {
         let masked_preview = if target.header_line.is_some() {
             "••••".to_owned()
         } else {
-            mask_secret_str(raw)
+            // Caracteres de controle não podem chegar à tela: saem antes de contar e mascarar.
+            let visible: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+            mask_secret_str(&visible)
         };
         self.found.push(FoundSecret {
             candidate: MigrationCandidate {
