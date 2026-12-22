@@ -371,7 +371,7 @@ impl Workbench {
                     .response_body(exchange, inspection, cx)
                     .into_any_element(),
                 ResponseTab::Details => self
-                    .response_details(exchange, inspection)
+                    .response_details(exchange, inspection, cx)
                     .into_any_element(),
                 ResponseTab::Headers => {
                     div()

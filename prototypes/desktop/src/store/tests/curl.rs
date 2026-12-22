@@ -1,6 +1,7 @@
-//! Cópia como cURL a partir do formulário.
+//! Cópia como cURL a partir do formulário, com o mesmo preparo do envio.
 
 use myhttp_core::{Upload, UploadField, import_curl};
+use myhttp_secrets::{SecretError, SecretRef, SecretValue};
 
 use super::{super::curl::Copied, *};
 
@@ -27,6 +28,15 @@ fn screen(store: &Store) -> Screen {
         environment: store.workspace().environments.first().map(env_form),
         scopes: Vec::new(),
     }
+}
+
+fn copy_with(
+    store: &Store,
+    edit: Edit,
+    screen: &Screen,
+    vault: impl FnMut(&SecretRef) -> Result<SecretValue, SecretError>,
+) -> Result<Copied, String> {
+    store.curl_outgoing(&edit, screen)?.copy(vault)
 }
 
 fn copy(store: &Store, form: Form) -> Copied {
@@ -62,9 +72,10 @@ fn the_command_comes_from_the_unsaved_screen() {
     assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
     let shown = form_from_request(&imported.request);
     assert_eq!(shown.method, form.method);
-    assert_eq!(shown.url, form.url);
+    assert_eq!(shown.url, "https://exemplo.test/novo?pagina=2");
     assert_eq!(shown.raw, form.raw);
-    assert_eq!(shown.headers[0], form.headers[0]);
+    assert_eq!(shown.headers[0].key.to_ascii_lowercase(), "x-nome");
+    assert_eq!(shown.headers[0].value, "O'Neil");
     assert_eq!(store.workspace(), &before, "copiar não grava");
 }
 
@@ -74,14 +85,16 @@ fn a_request_that_was_never_saved_can_be_copied() {
     let mut form = form_from_request(&new_request());
     form.url = "https://exemplo.test/rascunho".into();
     let copied = store
-        .copy_curl(&edit(None, form), &screen(&store))
-        .expect("cópia");
+        .curl_outgoing(&edit(None, form), &screen(&store))
+        .expect("cópia")
+        .copy(|_| Ok(SecretValue::new("valor-do-cofre")))
+        .expect("comando");
     assert!(copied.command.contains("'https://exemplo.test/rascunho'"));
     assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
 }
 
 #[test]
-fn credentials_and_vault_references_are_masked_without_being_read() {
+fn credentials_and_vault_references_are_resolved_without_logging_them() {
     let (_dir, store) = plain();
     let mut form = form_at(&store, 0, 0);
     form.method = "POST".into();
@@ -98,46 +111,95 @@ fn credentials_and_vault_references_are_masked_without_being_read() {
     form.raw_format = 0;
     form.raw = format!(r#"{{"senha":"{SECRET}"}}"#);
 
-    let copied = copy(&store, form.clone());
-    assert!(!copied.command.contains(SECRET), "{}", copied.command);
-    assert!(!copied.command.contains("myhttp-secret"));
-    assert!(copied.command.contains("Bearer [REDACTED]"));
-    assert!(has(&copied.warnings, "[REDACTED]"), "{:?}", copied.warnings);
-    assert!(!has(&copied.warnings, SECRET), "{:?}", copied.warnings);
-
-    // Só a referência à variável continua: o valor dela não é resolvido.
-    form.token = "{{host}}".into();
     let copied = copy(&store, form);
-    assert!(copied.command.contains("Bearer {{host}}"));
+    assert!(copied.command.contains(&format!("Bearer {SECRET}")));
+    assert!(copied.command.contains(&format!("x-api-key: {SECRET}")));
+    assert!(copied.command.contains("x-cofre: valor-do-cofre"));
+    assert!(!copied.command.contains("[REDACTED]"));
+    assert!(!copied.command.contains("myhttp-secret"));
+    assert!(!copied.command.contains("{{"), "{}", copied.command);
+    assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
+    assert!(!has(&copied.warnings, "copiado"));
+    assert!(!has(&copied.warnings, "REDACTED"));
+
+    let debug = format!("{copied:?}");
+    assert!(!debug.contains(SECRET), "{debug}");
+    assert!(!debug.contains("valor-do-cofre"), "{debug}");
+    assert!(!debug.contains("curl"), "{debug}");
+
+    // O comando importado prepara o mesmo envio.
+    let imported = import_curl(&copied.command).expect(&copied.command);
+    let prepared = store
+        .outgoing(
+            &edit(Some((0, 0)), form_from_request(&imported.request)),
+            &screen(&store),
+        )
+        .ok()
+        .unwrap()
+        .prepare(|_| Ok(SecretValue::new("valor-do-cofre")))
+        .ok()
+        .unwrap();
+    let mut headers: Vec<_> = prepared
+        .request
+        .headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    headers.sort();
+    assert!(headers.contains(&("authorization".to_owned(), format!("Bearer {SECRET}"))));
+    assert!(headers.contains(&("x-cofre".to_owned(), "valor-do-cofre".to_owned())));
 }
 
 #[test]
-fn warnings_cover_missing_variables_and_omitted_or_unchecked_bodies() {
+fn missing_variable_or_unavailable_vault_fails_with_the_reason() {
     let (_dir, store) = plain();
     let mut form = form_at(&store, 0, 0);
     form.method = "POST".into();
     form.url = "https://exemplo.test/{{ausente}}".into();
-    form.body_kind = BodyKind::Raw;
-    form.raw_format = 1;
-    form.raw = "senha: abc".into();
-    let copied = copy(&store, form.clone());
-    assert!(has(&copied.warnings, "ausente"), "{:?}", copied.warnings);
-    assert!(
-        has(&copied.warnings, "sem máscara"),
-        "{:?}",
-        copied.warnings
-    );
+    let error = copy_with(&store, edit(Some((0, 0)), form), &screen(&store), |_| {
+        Ok(SecretValue::new("valor-do-cofre"))
+    })
+    .expect_err("variável ausente");
+    assert!(error.contains("ausente"), "{error}");
+    assert!(error.contains("Variável"), "{error}");
+    assert!(!error.contains("valor-do-cofre"), "{error}");
 
+    let mut form = form_at(&store, 0, 0);
+    form.auth = AuthType::Bearer;
+    form.token = "myhttp-secret://keyring/chave".into();
+    let error = copy_with(&store, edit(Some((0, 0)), form), &screen(&store), |_| {
+        Err(SecretError::VaultUnavailable {
+            reason: "sem serviço de cofre".into(),
+            action_hint: "desbloqueie".into(),
+        })
+    })
+    .expect_err("cofre indisponível");
+    assert!(error.contains("sem serviço de cofre"), "{error}");
+    assert!(!error.contains(SECRET), "{error}");
+}
+
+#[test]
+fn warnings_cover_only_bodies_that_stay_out_of_the_command() {
+    let (_dir, store) = plain();
+    let mut form = form_at(&store, 0, 0);
+    form.method = "POST".into();
     form.url = "https://exemplo.test".into();
     for kind in [BodyKind::FormData, BodyKind::Binary, BodyKind::GraphQl] {
         form.body_kind = kind;
         let copied = copy(&store, form.clone());
         assert!(!copied.command.contains("--data-raw"), "{}", copied.command);
+        assert_eq!(copied.warnings.len(), 1, "{:?}", copied.warnings);
         assert!(
             has(&copied.warnings, "ficou fora do comando"),
             "{:?}",
             copied.warnings
         );
+        assert!(!has(&copied.warnings, "copiado"), "{:?}", copied.warnings);
     }
 }
 
@@ -156,7 +218,10 @@ fn an_upload_saved_in_the_file_is_reported_as_omitted() {
     });
     let mut edit = edit(Some((0, 0)), form_from_request(&request));
     edit.base = Some(request);
-    let copied = store.copy_curl(&edit, &screen(&store)).expect("cópia");
+    let copied = copy_with(&store, edit, &screen(&store), |_| {
+        Ok(SecretValue::new("valor-do-cofre"))
+    })
+    .expect("cópia");
     assert!(!copied.command.contains(SECRET), "{}", copied.command);
     assert!(
         has(&copied.warnings, "ficou fora do comando"),
@@ -166,18 +231,12 @@ fn an_upload_saved_in_the_file_is_reported_as_omitted() {
 }
 
 #[test]
-fn inherited_authentication_is_reported_only_when_there_is_a_rule() {
-    let (_dir, store) = plain();
-    let mut form = form_at(&store, 0, 0);
-    form.auth = AuthType::Inherit;
-    let copied = copy(&store, form.clone());
-    assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
-
-    // A regra da coleção usa uma variável ausente, que não está no comando.
+fn inherited_authentication_enters_the_command_or_blocks_the_copy() {
     let dir = TempDir::new();
     let mut value = document();
-    value["collections"][0]["auth_type"] = "Bearer".into();
-    value["collections"][0]["auth_value"] = "{{cracha}}".into();
+    value["collections"][0]["folders"][0]["auth_type"] = "Bearer".into();
+    value["collections"][0]["folders"][0]["auth_value"] = "{{cracha}}".into();
+    value["environments"][0]["variables"]["cracha"] = "token-da-pasta".into();
     let request = &mut value["collections"][0]["requests"][0];
     request["url"] = "https://exemplo.test".into();
     request["headers"] = "".into();
@@ -186,13 +245,39 @@ fn inherited_authentication_is_reported_only_when_there_is_a_rule() {
     write(&dir.file(), &value);
     let store = open(&dir.file());
     let copied = copy(&store, form_at(&store, 0, 0));
-    assert!(!copied.command.contains("Authorization"));
-    assert_eq!(copied.warnings.len(), 1, "{:?}", copied.warnings);
-    assert!(has(&copied.warnings, "herdada"), "{:?}", copied.warnings);
+    assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
+    assert!(
+        copied
+            .command
+            .contains("authorization: Bearer token-da-pasta"),
+        "{}",
+        copied.command
+    );
+    assert!(!copied.command.contains("{{cracha}}"), "{}", copied.command);
+
+    let dir = TempDir::new();
+    let mut value = document();
+    value["collections"][0]["folders"][0]["auth_type"] = "Bearer".into();
+    value["collections"][0]["folders"][0]["auth_value"] = "{{ausente}}".into();
+    let request = &mut value["collections"][0]["requests"][0];
+    request["url"] = "https://exemplo.test".into();
+    request["headers"] = "".into();
+    request["params"] = "".into();
+    request["auth_type"] = "Herdar".into();
+    write(&dir.file(), &value);
+    let store = open(&dir.file());
+    let error = copy_with(
+        &store,
+        edit(Some((0, 0)), form_at(&store, 0, 0)),
+        &screen(&store),
+        |_| Ok(SecretValue::new("valor-do-cofre")),
+    )
+    .expect_err("credencial herdada ausente");
+    assert!(error.contains("ausente"), "{error}");
 }
 
 #[test]
-fn an_unreadable_scope_still_reports_the_inherited_authentication() {
+fn an_unreadable_scope_fails_without_a_command() {
     let (_dir, store) = plain();
     let mut form = form_at(&store, 0, 0);
     form.auth = AuthType::Inherit;
@@ -201,32 +286,11 @@ fn an_unreadable_scope_still_reports_the_inherited_authentication() {
     let environment = bad.environment.as_mut().expect("ambiente");
     let variable = environment.variables[0].clone();
     environment.variables.push(variable);
-    let copied = store
-        .copy_curl(&edit(Some((0, 0)), form.clone()), &bad)
-        .expect("cópia");
-    assert!(
-        !copied.command.contains("Authorization"),
-        "{}",
-        copied.command
-    );
-    assert!(
-        has(&copied.warnings, "não foram conferidas"),
-        "{:?}",
-        copied.warnings
-    );
-    assert!(has(&copied.warnings, "herdada"), "{:?}", copied.warnings);
-
-    // Sem herança, o aviso sobre ela não aparece.
-    form.auth = AuthType::None;
-    let copied = store
-        .copy_curl(&edit(Some((0, 0)), form), &bad)
-        .expect("cópia");
-    assert!(
-        has(&copied.warnings, "não foram conferidas"),
-        "{:?}",
-        copied.warnings
-    );
-    assert!(!has(&copied.warnings, "herdada"), "{:?}", copied.warnings);
+    let error = copy_with(&store, edit(Some((0, 0)), form), &bad, |_| {
+        Ok(SecretValue::new("valor-do-cofre"))
+    })
+    .expect_err("ambiente inválido");
+    assert!(error.contains("repetida"), "{error}");
 }
 
 #[test]
@@ -240,7 +304,7 @@ fn disabled_rows_stay_out_of_the_command() {
     form.headers = vec![row("X-A", "1"), off("X-Fora")];
     form.params.push(off("fora"));
     let copied = copy(&store, form);
-    assert!(copied.command.contains("X-A"), "{}", copied.command);
+    assert!(copied.command.contains("x-a"), "{}", copied.command);
     assert!(!copied.command.contains("ora"), "{}", copied.command);
     assert!(!copied.command.contains(SECRET), "{}", copied.command);
 }
@@ -251,8 +315,9 @@ fn what_the_form_cannot_represent_is_refused_without_a_command() {
     let mut form = form_at(&store, 0, 0);
     form.url = "file:///etc/passwd".into();
     form.params = Vec::new();
-    let error = store
-        .copy_curl(&edit(Some((0, 0)), form), &screen(&store))
-        .expect_err("URL recusada");
+    let error = copy_with(&store, edit(Some((0, 0)), form), &screen(&store), |_| {
+        Ok(SecretValue::new("valor-do-cofre"))
+    })
+    .expect_err("URL recusada");
     assert!(error.contains("HTTP ou HTTPS"), "{error}");
 }

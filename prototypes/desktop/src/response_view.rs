@@ -35,6 +35,8 @@ pub struct Inspection {
     wrap: bool,
     block: usize,
     collapsed: BTreeSet<String>,
+    /// Cabeçalhos enviados que estão com o valor real à mostra nesta aba.
+    revealed_headers: BTreeSet<usize>,
     tree_task: Option<Task<()>>,
     search: Option<Search>,
     scroll: ScrollHandle,
@@ -59,10 +61,21 @@ impl Inspection {
             wrap: true,
             block: 0,
             collapsed: BTreeSet::new(),
+            revealed_headers: BTreeSet::new(),
             tree_task: None,
             search: None,
             scroll: ScrollHandle::new(),
             save_notice: None,
+        }
+    }
+
+    fn header_revealed(&self, index: usize) -> bool {
+        self.revealed_headers.contains(&index)
+    }
+
+    fn toggle_header(&mut self, index: usize) {
+        if !self.revealed_headers.remove(&index) {
+            self.revealed_headers.insert(index);
         }
     }
 
@@ -587,7 +600,12 @@ impl Workbench {
     }
 
     /// A troca: o que se sabe da resposta e a requisição enviada, já mascarada.
-    pub fn response_details(&self, exchange: &Exchange, inspection: &Inspection) -> Stateful<Div> {
+    pub fn response_details(
+        &self,
+        exchange: &Exchange,
+        inspection: &Inspection,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let data = &inspection.data;
         let size = exchange.body_len();
         let mut lines = vec![
@@ -648,7 +666,40 @@ impl Workbench {
             "Segredos mascarados e JSON reformatado. É a requisição preparada: o que o transporte acrescenta no envio (Host, Content-Length, cookies, proxy) não aparece.",
         ));
         lines.push(div().child(format!("{} {}", sent.method, sent.url)));
-        lines.extend(sent.headers.iter().map(|(name, value)| field(name, value)));
+        lines.push(
+            div().children(
+                sent.headers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (name, value))| {
+                        let Some(actual) = sent.revealable_header(index) else {
+                            return field(name, value).into_any_element();
+                        };
+                        let revealed = inspection.header_revealed(index);
+                        let shown = if revealed { actual } else { value.as_str() };
+                        let label = if revealed {
+                            format!("Ocultar {name}")
+                        } else {
+                            format!("Mostrar {name}")
+                        };
+                        action(("sent-header", index))
+                            .accessibility_label(label)
+                            .justify_start()
+                            .w_full()
+                            .child(div().flex_1().min_w_0().child(field(name, shown).w_full()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(id) = this.current_request() else {
+                                    return;
+                                };
+                                if let Some((_, _, inspection)) = this.inspected(id) {
+                                    inspection.toggle_header(index);
+                                    cx.notify();
+                                }
+                            }))
+                            .into_any_element()
+                    }),
+            ),
+        );
         match &sent.body {
             Some(body) => {
                 lines.push(heading("Corpo enviado"));
@@ -914,4 +965,55 @@ fn json_colors(line: &str) -> Vec<(Range<usize>, u32)> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Inspection;
+    use crate::{
+        redaction::{Redactor, SentRequest},
+        response_model::Prepared,
+        store::MASK,
+    };
+    use myhttp_core::PreparedRequest;
+    use myhttp_transport::inspect::hex_preview;
+
+    fn inspection() -> Inspection {
+        let request = PreparedRequest {
+            method: http::Method::GET,
+            url: "http://localhost/".parse().expect("URL"),
+            headers: vec![(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_static("Bearer segredo"),
+            )],
+            body: None,
+        };
+        let sent = SentRequest::new(&request, &Redactor::new(&[], &[]));
+        assert_eq!(sent.headers[0].1, format!("Bearer {MASK}"));
+        Inspection::new(Prepared {
+            original_rows: Vec::new(),
+            formatted_rows: Vec::new(),
+            json: None,
+            tree: Default::default(),
+            hex: hex_preview(&[], 0),
+            sent,
+            final_url: None,
+            redirects: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn cabecalho_mascarado_revela_esconde_e_volta_mascarado_no_proximo_envio() {
+        let mut current = inspection();
+        assert!(!current.header_revealed(0));
+        current.toggle_header(0);
+        assert!(current.header_revealed(0));
+        current.toggle_header(0);
+        assert!(!current.header_revealed(0));
+        current.toggle_header(0);
+        assert!(current.header_revealed(0));
+
+        // Um novo envio cria outra inspeção, sempre mascarada.
+        assert!(!inspection().header_revealed(0));
+    }
 }

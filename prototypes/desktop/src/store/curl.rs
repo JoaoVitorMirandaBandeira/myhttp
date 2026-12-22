@@ -1,22 +1,47 @@
-//! Cópia como cURL do que está na tela. O comando e a máscara são de `myhttp_secrets`, que
-//! não resolve variáveis nem lê o cofre; aqui se monta a requisição e se juntam os avisos.
+//! Cópia como cURL do que está na tela, com o mesmo preparo do envio. O comando sai com as
+//! variáveis resolvidas e os segredos reais; o cofre é lido fora da thread da interface.
 
-use myhttp_core::AuthType;
-use myhttp_secrets::copy_as_curl;
+use std::fmt;
 
-use super::{Edit, Screen, Store, auth_label};
-use crate::body::BodyKind;
+use myhttp_secrets::{SecretError, SecretRef, SecretValue, copy_as_curl};
 
-#[derive(Debug, PartialEq, Eq)]
+use super::{Edit, Screen, Store, vault::Outgoing};
+use crate::{body::BodyKind, demo::SendError};
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Copied {
     pub command: String,
-    /// O que o usuário precisa saber sobre o comando, sem nenhum valor.
+    /// O que ficou fora do comando, sem nenhum valor.
     pub warnings: Vec<String>,
 }
 
+impl fmt::Debug for Copied {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // O comando contém as credenciais reais.
+        formatter
+            .debug_struct("Copied")
+            .field("warnings", &self.warnings)
+            .finish_non_exhaustive()
+    }
+}
+
+/// O que será preparado para a cópia, já com o corpo que não cabe no comando retirado.
+pub struct CurlOutgoing {
+    outgoing: Outgoing,
+    warnings: Vec<String>,
+}
+
+fn error_text(error: SendError) -> String {
+    if error.detail.is_empty() {
+        error.title.to_owned()
+    } else {
+        format!("{}. {}", error.title, error.detail)
+    }
+}
+
 impl Store {
-    /// O comando cURL da aba, mesmo que ela não esteja salva. O arquivo não muda.
-    pub fn copy_curl(&self, edit: &Edit, screen: &Screen) -> Result<Copied, String> {
+    /// Monta a requisição da cópia sem ler o cofre, para preparar em segundo plano.
+    pub fn curl_outgoing(&self, edit: &Edit, screen: &Screen) -> Result<CurlOutgoing, String> {
         let mut edit = edit.clone();
         let mut warnings = Vec::new();
         // Estes corpos só existem na janela: o comando sai sem eles.
@@ -30,56 +55,28 @@ impl Store {
             ));
             edit.form.body_kind = BodyKind::None;
         }
-        let request = self.edited(&edit)?;
-        let copied = copy_as_curl(&request).map_err(|error| error.to_string())?;
-        warnings.extend(copied.notes);
-        if copied.masked {
-            warnings.push("As credenciais saíram como [REDACTED].".to_owned());
-        }
-        if copied.unverified_body {
-            warnings.push(
-                "O corpo foi copiado sem máscara, porque não pôde ser analisado. Confira se há \
-                 credenciais antes de compartilhar."
-                    .to_owned(),
-            );
-        }
+        let outgoing = self.outgoing(&edit, screen).map_err(error_text)?;
+        Ok(CurlOutgoing { outgoing, warnings })
+    }
 
-        let scopes = self.scopes(
-            edit.slot,
-            edit.collection_id.as_deref(),
-            edit.base.as_ref(),
-            screen,
-        );
-        let scopes = match scopes {
-            Ok(scopes) => scopes,
-            Err(error) => {
-                warnings.push(format!("As variáveis não foram conferidas. {error}"));
-                // Sem as regras não se sabe se a herança tem credencial, então o aviso é genérico.
-                if copied.inherited_auth {
-                    warnings.push(
-                        "A autenticação herdada, se houver, não faz parte do comando.".to_owned(),
-                    );
-                }
-                return Ok(Copied {
-                    command: copied.command,
-                    warnings,
-                });
-            }
-        };
-        // A regra herdada não entra no comando, então as variáveis dela não são conferidas.
-        let mut sent = request;
-        if copied.inherited_auth {
-            let rule = scopes.rule(AuthType::Inherit, Some(&sent));
-            if !matches!(rule.kind, AuthType::None | AuthType::Inherit) {
-                warnings.push(format!(
-                    "A autenticação herdada ({}, {}) não faz parte do comando.",
-                    auth_label(rule.kind),
-                    rule.origin
-                ));
-            }
-            sent.auth_type = AuthType::None;
-        }
-        warnings.extend(scopes.inspect(&sent).errors);
+    /// Cópia síncrona para os testes que não exercitam o cofre real.
+    #[cfg(test)]
+    pub fn copy_curl(&self, edit: &Edit, screen: &Screen) -> Result<Copied, String> {
+        self.curl_outgoing(edit, screen)?
+            .copy(super::simulated_vault)
+    }
+}
+
+impl CurlOutgoing {
+    /// Prepara como o envio, resolve o cofre pela função dada e gera o comando.
+    pub fn copy(
+        self,
+        vault: impl FnMut(&SecretRef) -> Result<SecretValue, SecretError>,
+    ) -> Result<Copied, String> {
+        let prepared = self.outgoing.prepare(vault).map_err(error_text)?;
+        let copied = copy_as_curl(&prepared.request).map_err(|error| error.to_string())?;
+        let mut warnings = self.warnings;
+        warnings.extend(copied.notes);
         Ok(Copied {
             command: copied.command,
             warnings,
