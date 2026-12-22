@@ -141,7 +141,7 @@ pub struct Resolution {
     pub references: Vec<(Range<usize>, bool)>,
 }
 
-// TODO(P0-07): mover para myhttp-core
+/// Só para destacar referências na tela, sobre os valores que o núcleo já resolveu.
 pub fn resolve(text: &str, vars: &HashMap<SharedString, SharedString>) -> Resolution {
     static REFERENCE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"\{\{\s*([^{}"\r\n]+?)\s*\}\}"#).unwrap());
@@ -189,37 +189,6 @@ impl Workbench {
         )
     }
 
-    pub fn variables(&self, cx: &App) -> HashMap<SharedString, SharedString> {
-        self.environment_values(cx, false)
-    }
-
-    pub fn preview_variables(&self, cx: &App) -> HashMap<SharedString, SharedString> {
-        self.environment_values(cx, true)
-    }
-
-    fn environment_values(
-        &self,
-        cx: &App,
-        mask_secrets: bool,
-    ) -> HashMap<SharedString, SharedString> {
-        self.active_environment
-            .into_iter()
-            .flat_map(|id| self.environments[id].variables.iter())
-            .filter(|variable| variable.enabled)
-            .filter_map(|variable| {
-                let key = variable.key.read(cx).value();
-                (!key.is_empty()).then(|| {
-                    let value = if mask_secrets && variable.secret {
-                        "••••".into()
-                    } else {
-                        variable.value.read(cx).value()
-                    };
-                    (key, value)
-                })
-            })
-            .collect()
-    }
-
     pub fn new_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.environments.len();
         let form = store::env_form(&store::new_environment());
@@ -243,7 +212,7 @@ impl Workbench {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_tab(TabKey::Environment(id), cx)))
             }))
             .child(div().mt_3().mx(px(10.)).text_size(px(12.)).line_height(px(18.)).text_color(rgb(TEXT_MUTED))
-                .child("O ambiente ativo resolve as variáveis {{nome}} na URL, nos cabeçalhos, no corpo e na autenticação."))
+                .child("O ambiente ativo resolve as variáveis {{nome}}. Variáveis da requisição têm prioridade; as de pasta e coleção valem quando ele não as define."))
     }
 
     pub fn environment_controls(&self, cx: &Context<Self>) -> Div {
@@ -390,6 +359,7 @@ impl Workbench {
                     })
                     .children(variables.into_iter().map(|v| {
                         let value = v.value.read(cx).value();
+                        let secret = v.secret || store::sensitive_name(&v.key.read(cx).value());
                         div()
                             .flex()
                             .gap_2()
@@ -412,7 +382,7 @@ impl Workbench {
                                     .min_w_0()
                                     .truncate()
                                     .text_color(rgb(TEXT_SECONDARY))
-                                    .child(if v.secret {
+                                    .child(if secret {
                                         "••••••••".into()
                                     } else if value.is_empty() {
                                         "(vazio)".into()

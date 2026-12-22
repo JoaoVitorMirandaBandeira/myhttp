@@ -1,11 +1,14 @@
+mod auth;
 mod body;
 mod demo;
 mod dialog;
 mod environments;
+mod inspection;
 mod json_format;
 mod live_http;
 mod pairs;
 mod response;
+mod scope_tab;
 mod session;
 mod store;
 mod theme;
@@ -13,9 +16,10 @@ mod tree;
 
 use std::{borrow::Cow, collections::VecDeque, fmt};
 
+use auth::AuthInputs;
 use body::{BodyDraft, BodyKind};
 use dialog::{Dialog, NameTarget};
-use environments::{Environment, EnvironmentPopup, mask_token, resolve};
+use environments::{Environment, EnvironmentPopup, resolve};
 use gpui_kit::{
     assets::IconName,
     component::{Icon, status_bar::StatusBar},
@@ -35,7 +39,8 @@ use gpui_kit::{
 };
 use pairs::{PairEditor, PairKind};
 use response::{HistoryEntry, ResponseState, ResponseTab, ResponseView};
-use store::{Active, AuthChoice, Form, Store};
+use scope_tab::ScopeTab;
+use store::{Active, Form, Store, auth_label};
 use tree::TreeState;
 
 use theme::*;
@@ -73,10 +78,17 @@ enum RequestTab {
     Auth,
     Headers,
     Body,
+    Preview,
 }
 
 impl RequestTab {
-    const ALL: [Self; 4] = [Self::Params, Self::Auth, Self::Headers, Self::Body];
+    const ALL: [Self; 5] = [
+        Self::Params,
+        Self::Auth,
+        Self::Headers,
+        Self::Body,
+        Self::Preview,
+    ];
 
     fn title(self) -> &'static str {
         match self {
@@ -84,6 +96,7 @@ impl RequestTab {
             Self::Auth => "Autorização",
             Self::Headers => "Cabeçalhos",
             Self::Body => "Corpo",
+            Self::Preview => "Prévia",
         }
     }
 }
@@ -246,8 +259,6 @@ fn method_choices(current: &HttpMethod) -> (Vec<MethodChoice>, IndexPath) {
     (items, IndexPath::default().row(row))
 }
 
-const AUTH_TYPES: [&str; 2] = ["Sem autenticação", "Bearer token"];
-
 struct Draft {
     name: Entity<InputState>,
     /// Posição (coleção, requisição) no arquivo; ausente até o primeiro salvamento.
@@ -273,14 +284,10 @@ struct Draft {
     custom_method_input: Entity<InputState>,
     editing_custom_method: bool,
     method_error: Option<String>,
-    auth_select: ChoiceState,
-    auth: AuthChoice,
-    /// Tipo de autenticação do arquivo que a janela não edita.
-    preserved_auth: Option<&'static str>,
+    auth: AuthInputs,
     _edit_subscriptions: Vec<Subscription>,
     url: Entity<InputState>,
     parameters: PairEditor,
-    token: Entity<InputState>,
     headers: PairEditor,
     body: BodyDraft,
     request_tab: RequestTab,
@@ -299,7 +306,6 @@ impl Draft {
         cx: &mut Context<Workbench>,
     ) -> Self {
         let form = store::form_from_request(request);
-        let preserved_auth = store::preserved_auth(request.auth_type);
         let name = cx.new(|cx| InputState::new(window, cx).default_value(form.name.clone()));
         let name_subscription = cx.subscribe(&name, move |this, name, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -346,15 +352,13 @@ impl Draft {
         let method_select =
             cx.new(|cx| SelectState::new(choices, Some(selected_method), window, cx));
         let custom_method_input = cx.new(|cx| InputState::new(window, cx).placeholder("Ex.: HEAD"));
-        let mut auth_options = AUTH_TYPES.to_vec();
-        auth_options.extend(preserved_auth);
-        let selected_auth = match form.auth {
-            AuthChoice::None => 0,
-            AuthChoice::Bearer => 1,
-            AuthChoice::Keep => 2,
-        };
-        let auth_select = choice(&auth_options, selected_auth, window, cx);
-        let token = cx.new(|cx| InputState::new(window, cx).default_value(form.token.clone()));
+        let auth = AuthInputs::new(
+            TabKey::Request(index),
+            form.auth,
+            &form.auth_fields(),
+            window,
+            cx,
+        );
         let parameters = PairEditor::new(index, PairKind::Params, &form.params, window, cx);
         let body = BodyDraft::new(index, &form, window, cx);
         let edit_subscriptions = vec![
@@ -399,26 +403,6 @@ impl Draft {
                     _ => {}
                 },
             ),
-            cx.subscribe(
-                &auth_select,
-                move |this, _, event: &SelectEvent<Choice>, cx| {
-                    if let SelectEvent::Confirm(Some(auth)) = event {
-                        this.drafts[index].auth = if *auth == AUTH_TYPES[0] {
-                            AuthChoice::None
-                        } else if *auth == AUTH_TYPES[1] {
-                            AuthChoice::Bearer
-                        } else {
-                            AuthChoice::Keep
-                        };
-                        this.touch(index, cx);
-                    }
-                },
-            ),
-            cx.subscribe(&token, move |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.touch(index, cx);
-                }
-            }),
         ];
         Self {
             name,
@@ -437,13 +421,10 @@ impl Draft {
             custom_method_input,
             editing_custom_method: false,
             method_error,
-            auth_select,
-            auth: form.auth,
-            preserved_auth,
+            auth,
             _edit_subscriptions: edit_subscriptions,
             url,
             parameters,
-            token,
             headers: PairEditor::new(index, PairKind::Headers, &form.headers, window, cx),
             body,
             request_tab: RequestTab::Params,
@@ -461,6 +442,7 @@ impl Draft {
                 .snapshot(cx)
                 .ok_or_else(|| format!("Corrija a edição em lote de {place}."))
         };
+        let auth = self.auth.fields(cx);
         Ok(Form {
             name: self.name.read(cx).value().to_string(),
             method: self.method.as_str().to_owned(),
@@ -475,8 +457,10 @@ impl Draft {
             } else {
                 Vec::new()
             },
-            auth: self.auth,
-            token: self.token.read(cx).value().to_string(),
+            auth: self.auth.kind,
+            token: auth.token,
+            auth_name: auth.name,
+            auth_value: auth.value,
         })
     }
 }
@@ -502,6 +486,7 @@ impl Section {
 enum TabKey {
     Request(usize),
     Environment(usize),
+    Scope(usize),
 }
 
 struct StackedPanel {
@@ -517,6 +502,8 @@ struct Workbench {
     save_error: Option<String>,
     /// Só as requisições já abertas ou criadas; a lista apenas cresce.
     drafts: Vec<Draft>,
+    /// Abas de coleção e pasta; a lista apenas cresce.
+    scopes: Vec<ScopeTab>,
     open_tabs: Vec<TabKey>,
     active: Option<TabKey>,
     environments: Vec<Environment>,
@@ -540,7 +527,7 @@ struct Workbench {
     close_warned: bool,
     side_by_side: bool,
     live_http: bool,
-    stacked_panels: [StackedPanel; 4],
+    stacked_panels: [StackedPanel; RequestTab::ALL.len()],
     history: VecDeque<HistoryEntry>,
     _filter_subscription: Subscription,
     _shortcut_subscription: Subscription,
@@ -609,6 +596,7 @@ impl Workbench {
             store,
             save_error: None,
             drafts: Vec::new(),
+            scopes: Vec::new(),
             open_tabs: Vec::new(),
             active: None,
             environments,
@@ -735,6 +723,9 @@ impl Workbench {
             return;
         };
         self.open_tabs.remove(position);
+        if let TabKey::Scope(id) = closed {
+            self.scopes[id].removed = true;
+        }
         if let TabKey::Request(id) = closed {
             self.discard_custom_method(id);
             if matches!(self.drafts[id].response, ResponseState::Sending(_)) {
@@ -1084,6 +1075,15 @@ impl Workbench {
                                     .child("ENV"),
                                 self.environment_dirty(id, cx),
                             ),
+                            TabKey::Scope(id) => (
+                                self.scope_name(id).into(),
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(10.))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("VAR"),
+                                self.scope_dirty(id, cx),
+                            ),
                         };
                         let active = self.active == Some(key);
                         div()
@@ -1232,6 +1232,9 @@ impl Workbench {
                 self.save_request(id, window, cx);
             }
             Some(TabKey::Environment(id)) => self.save_environment(id, cx),
+            Some(TabKey::Scope(id)) => {
+                self.save_scope(id, cx);
+            }
             None => self.save_active_environment(cx),
         }
     }
@@ -1262,25 +1265,11 @@ impl Workbench {
             .map_err(|error| format!("\"{name}\" não foi salva. {error}"));
         let saved = result.is_ok();
         if saved {
-            self.drop_replaced_auth(id, window, cx);
             // A gravação voltou a funcionar: tenta de novo os rascunhos das outras abas.
             self.schedule_autosave(cx);
         }
         self.report_save(result, cx);
         saved
-    }
-
-    /// Gravado outro tipo, o que veio do arquivo deixa de existir e sai do seletor.
-    fn drop_replaced_auth(&mut self, id: usize, window: &mut Window, cx: &mut App) {
-        let draft = &mut self.drafts[id];
-        if draft.auth == AuthChoice::Keep || draft.preserved_auth.take().is_none() {
-            return;
-        }
-        let selected = usize::from(draft.auth == AuthChoice::Bearer);
-        draft.auth_select.update(cx, |select, cx| {
-            select.set_items(AUTH_TYPES.to_vec(), window, cx);
-            select.set_selected_index(Some(IndexPath::default().row(selected)), window, cx);
-        });
     }
 
     fn save_environment(&mut self, id: usize, cx: &mut Context<Self>) {
@@ -1417,8 +1406,8 @@ impl Workbench {
         };
         let sending = matches!(draft.response, ResponseState::Sending(_));
         let url = draft.url.read(cx).value();
-        let resolved = resolve(&url, &self.variables(cx));
-        let url_tip = resolve(&url, &self.preview_variables(cx)).text;
+        let resolved = resolve(&url, &self.effective_values(request_id, false, cx));
+        let url_tip = resolve(&url, &self.effective_values(request_id, true, cx)).text;
         let missing = resolved.missing;
         let styled_url = !resolved.references.is_empty()
             && !draft.url.read(cx).focus_handle(cx).is_focused(window);
@@ -1624,6 +1613,22 @@ impl Workbench {
                             ),
                     )
                     .child(
+                        div()
+                            .id("send-environment")
+                            .flex()
+                            .items_center()
+                            .flex_none()
+                            .max_w(px(180.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(if self.active_environment.is_some() {
+                                SUCCESS
+                            } else {
+                                TEXT_MUTED
+                            }))
+                            .child(self.environment_name(cx)),
+                    )
+                    .child(
                         action("send")
                             .accessibility_label(if sending { "Cancelar" } else { "Enviar" })
                             .h(px(40.))
@@ -1681,7 +1686,7 @@ impl Workbench {
                         .text_size(px(12.))
                         .text_color(rgb(DANGER))
                         .child(format!(
-                            "Não definida em \"{}\": {}",
+                            "Sem valor para a URL (ambiente \"{}\"): {}",
                             self.environment_name(cx),
                             missing.join(", ")
                         )),
@@ -1717,6 +1722,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.touch(id, cx);
+        self.pair_editor_mut(id, kind).sync_masks(window, cx);
         if kind == PairKind::Params
             && let Some(query) = self.pair_editor(id, kind).url_query(cx)
         {
@@ -1731,87 +1737,27 @@ impl Workbench {
     }
 
     fn authorization(&self, cx: &Context<Self>) -> Div {
-        let draft = self.draft();
-        let token = draft.token.read(cx).value();
-        let resolved = resolve(&token, &self.variables(cx));
-        let preview = if token.is_empty() {
-            "Informe um token".to_owned()
-        } else if !resolved.missing.is_empty() {
-            format!(
-                "Não resolvido: {} não existe no ambiente ativo",
-                resolved.missing.join(", ")
-            )
-        } else {
-            format!("Resolve para: Bearer {}", mask_token(&resolved.text))
-        };
-
+        let id = self.current_request().expect("aba de requisição");
+        let errors = self
+            .inspection(id, cx)
+            .map(|inspected| inspected.errors)
+            .unwrap_or_default();
         div()
             .flex()
-            .gap_6()
-            .max_w(px(760.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .w(px(200.))
-                    .flex_none()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Tipo")
-                    .child(
-                        Select::new(&draft.auth_select)
-                            .w_full()
-                            .h(px(34.))
-                            .accessibility_label("Tipo")
-                            .bg(rgb(BG_RAISED)),
-                    ),
+            .flex_col()
+            .gap_3()
+            .child(self.auth_editor(TabKey::Request(id), &self.drafts[id].auth, cx))
+            .child(self.effective_rule(id, cx))
+            .child(div().text_size(px(12.)).text_color(rgb(TEXT_MUTED)).child(
+                "A regra em vigor substitui um cabeçalho ou parâmetro de mesmo nome \
+                         informado na requisição.",
+            ))
+            .children(
+                errors
+                    .into_iter()
+                    .filter(|error| error.contains("autenticação"))
+                    .map(|error| div().text_color(rgb(DANGER)).child(error)),
             )
-            .when(draft.auth == AuthChoice::Bearer, |row| {
-                row.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("Token")
-                        .child(
-                            field().px_2().bg(rgb(BG_RAISED)).child(
-                                Input::new(&draft.token)
-                                    .appearance(false)
-                                    .font_family(MONO)
-                                    .aria_label("Token"),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(if resolved.missing.is_empty() {
-                                    TEXT_MUTED
-                                } else {
-                                    DANGER
-                                }))
-                                .child(preview),
-                        ),
-                )
-            })
-            .when(draft.auth != AuthChoice::Bearer, |row| {
-                let notice = match draft.preserved_auth {
-                    Some(kind) if draft.auth == AuthChoice::Keep => format!(
-                        "Autenticação \"{kind}\" definida no arquivo. Ela é mantida ao salvar, mas esta janela não a edita nem a aplica no envio."
-                    ),
-                    _ => "Esta requisição será enviada sem cabeçalho Authorization.".to_owned(),
-                };
-                row.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .pt(px(22.))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(notice),
-                )
-            })
     }
 
     fn request_panel(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -1839,15 +1785,13 @@ impl Workbench {
                             .child(format!(" ({count})")),
                     )
                 })
-                .when_some(
-                    draft
-                        .preserved_auth
-                        .filter(|_| tab == RequestTab::Auth && draft.auth == AuthChoice::Keep),
-                    |button, kind| {
+                .when(
+                    tab == RequestTab::Auth && draft.auth.kind != myhttp_core::AuthType::None,
+                    |button| {
                         button.child(
                             div()
                                 .text_color(rgb(TEXT_SUBTLE))
-                                .child(format!(" ({kind})")),
+                                .child(format!(" ({})", auth_label(draft.auth.kind))),
                         )
                     },
                 )
@@ -1861,6 +1805,9 @@ impl Workbench {
             RequestTab::Headers => draft.headers.render(window, cx),
             RequestTab::Auth => self.authorization(cx),
             RequestTab::Body => self.body_editor(window, cx),
+            RequestTab::Preview => {
+                self.preview_panel(self.current_request().expect("aba de requisição"), cx)
+            }
         };
         panel().child(strip).child(
             div()
@@ -1885,7 +1832,8 @@ impl Render for Workbench {
         let narrow = width < px(NARROW_WIDTH);
         let side_by_side = self.side_by_side && !narrow;
         let missing_url = self.current_request().is_some_and(|id| {
-            !resolve(&self.drafts[id].url.read(cx).value(), &self.variables(cx))
+            let url = self.drafts[id].url.read(cx).value();
+            !resolve(&url, &self.effective_values(id, false, cx))
                 .missing
                 .is_empty()
         });
@@ -1934,8 +1882,9 @@ impl Render for Workbench {
                 let desired = match tab {
                     RequestTab::Params => self.drafts[id].parameters.preferred_height(),
                     RequestTab::Headers => self.drafts[id].headers.preferred_height(),
-                    RequestTab::Auth => 154.,
+                    RequestTab::Auth => 230.,
                     RequestTab::Body => self.drafts[id].body.preferred_height(),
+                    RequestTab::Preview => 260.,
                 };
                 let initial = px(desired).min(max_request);
                 let panel = &mut self.stacked_panels[tab as usize];
@@ -2060,6 +2009,9 @@ impl Render for Workbench {
                                     .into_any_element(),
                                 Some(TabKey::Environment(id)) => {
                                     self.environment_editor(id, window, cx).into_any_element()
+                                }
+                                Some(TabKey::Scope(id)) => {
+                                    self.scope_editor(id, window, cx).into_any_element()
                                 }
                                 Some(TabKey::Request(_)) => div()
                                     .id("workbench")

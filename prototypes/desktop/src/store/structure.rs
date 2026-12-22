@@ -127,7 +127,7 @@ fn check_ids(workspace: &Workspace) -> Result<(), String> {
     }
 }
 
-fn collection_index(workspace: &Workspace, id: &str) -> Result<usize, String> {
+pub(super) fn collection_index(workspace: &Workspace, id: &str) -> Result<usize, String> {
     let mut found = workspace
         .collections
         .iter()
@@ -142,7 +142,7 @@ fn collection_index(workspace: &Workspace, id: &str) -> Result<usize, String> {
 
 /// O núcleo apara os trechos de um caminho; um caminho com espaços extras ou trecho vazio
 /// seria gravado como outra pasta.
-fn check_path(path: &str) -> Result<(), String> {
+pub(super) fn check_path(path: &str) -> Result<(), String> {
     if path.is_empty()
         || path
             .split(FOLDER_SEP)
@@ -159,7 +159,7 @@ fn check_path(path: &str) -> Result<(), String> {
 /// Declara as pastas implícitas, na ordem em que a árvore já as mostra. Sem isso, declarar
 /// só uma a passaria à frente das irmãs, e uma pasta esvaziada sumiria. Implícitas são as
 /// que só aparecem nas requisições e as ancestrais que faltam de uma pasta declarada.
-fn declare_folders(next: &mut Workspace, collection: &str) -> Result<(), String> {
+pub(super) fn declare_folders(next: &mut Workspace, collection: &str) -> Result<(), String> {
     let listed = next.list_folders(collection).map_err(message)?;
     let index = collection_index(next, collection)?;
     let mut declared: HashSet<String> = next.collections[index]

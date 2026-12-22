@@ -13,9 +13,16 @@ use serde_json::{Value, json};
 use crate::{HttpMethod, body::BodyKind, demo::EXAMPLES};
 
 mod drafts;
+mod preview;
+mod scopes;
 mod structure;
 
 pub use drafts::{DraftState, Edit, new_id};
+pub use preview::{EffectiveAuth, Inspected, Screen, sensitive_name};
+pub use scopes::{
+    AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
+    scope_target, uses_name,
+};
 pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef};
 
 /// Chaves deste programa nos campos `extra` do formato v2.
@@ -47,14 +54,6 @@ impl Row {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthChoice {
-    None,
-    Bearer,
-    /// Tipo que a janela não edita: fica como está no arquivo.
-    Keep,
-}
-
 /// O que a janela mostra de uma requisição.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Form {
@@ -68,18 +67,21 @@ pub struct Form {
     pub raw_format: usize,
     pub raw: String,
     pub urlencoded: Vec<Row>,
-    pub auth: AuthChoice,
+    pub auth: AuthType,
     pub token: String,
+    /// Usuário do Basic ou nome da API key.
+    pub auth_name: String,
+    /// Senha do Basic ou valor da API key.
+    pub auth_value: String,
 }
 
-/// Nome do tipo de autenticação que a janela preserva sem editar.
-pub fn preserved_auth(kind: AuthType) -> Option<&'static str> {
-    match kind {
-        AuthType::None | AuthType::Bearer => None,
-        AuthType::Inherit => Some("Herdar"),
-        AuthType::Basic => Some("Basic"),
-        AuthType::ApiHeader => Some("API key no header"),
-        AuthType::ApiQuery => Some("API key na URL"),
+impl Form {
+    pub fn auth_fields(&self) -> AuthFields {
+        AuthFields {
+            token: self.token.clone(),
+            name: self.auth_name.clone(),
+            value: self.auth_value.clone(),
+        }
     }
 }
 
@@ -192,6 +194,101 @@ fn merged_url(url: &str, params: &str) -> String {
     format!("{head}{glue}{extra}{fragment}")
 }
 
+/// Desfaz a codificação da URL fora das referências, para o texto de `params`, que o
+/// núcleo volta a codificar.
+fn decode_outside_references(text: &str) -> Option<String> {
+    let mut output = String::new();
+    let mut rest = text;
+    loop {
+        let reference = rest
+            .find("{{")
+            .and_then(|start| rest[start..].find("}}").map(|end| (start, start + end + 2)));
+        let (plain, kept, next) = match reference {
+            Some((start, end)) => (&rest[..start], &rest[start..end], &rest[end..]),
+            None => (rest, "", ""),
+        };
+        let mut bytes = Vec::new();
+        let mut index = 0;
+        while let Some(&byte) = plain.as_bytes().get(index) {
+            let escaped = (byte == b'%')
+                .then(|| plain.get(index + 1..index + 3))
+                .flatten()
+                .filter(|hex| hex.bytes().all(|digit| digit.is_ascii_hexdigit()))
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            match escaped {
+                Some(decoded) => {
+                    bytes.push(decoded);
+                    index += 3;
+                }
+                None => {
+                    bytes.push(if byte == b'+' { b' ' } else { byte });
+                    index += 1;
+                }
+            }
+        }
+        output.push_str(&String::from_utf8(bytes).ok()?);
+        output.push_str(kept);
+        if next.is_empty() {
+            return Some(output);
+        }
+        rest = next;
+    }
+}
+
+/// Divide a URL da tela em endereço e `params`. A partir da primeira linha com variável
+/// cuja chave já estava em `params`, a query volta para lá, na mesma ordem. O que já
+/// estava escrito na URL do arquivo continua cru.
+fn split_params(url: &str, original: &Request) -> Result<(String, String), String> {
+    let has_reference = |text: &str| text.contains("{{");
+    let keys: Vec<String> = lines_to_rows(&original.params, '=')
+        .into_iter()
+        .map(|row| row.key)
+        .collect();
+    let written = encode_outside_references(&original.url, unsafe_in_url);
+    let mut written: Vec<_> = query_pairs(&written).collect();
+    let rows: Vec<_> = query_pairs(url).collect();
+    let first = rows.iter().position(|&(key, value)| {
+        if let Some(at) = written.iter().position(|&pair| pair == (key, value)) {
+            written.remove(at);
+            return false;
+        }
+        (has_reference(key) || has_reference(value))
+            && decode_outside_references(key).is_some_and(|key| keys.contains(&key))
+    });
+    let Some(first) = first else {
+        return Ok((url.to_owned(), String::new()));
+    };
+    let mut params = Vec::new();
+    for &(key, value) in &rows[first..] {
+        let decoded = decode_outside_references(key).zip(decode_outside_references(value));
+        let (key, value) = decoded
+            .filter(|(key, value)| {
+                !key.is_empty()
+                    && !key.contains('=')
+                    && !format!("{key}{value}").contains(['\n', '\r'])
+            })
+            .ok_or_else(|| {
+                format!("O parâmetro \"{key}\" não pode ser gravado junto dos que usam variáveis.")
+            })?;
+        params.push(format!("{key}={value}"));
+    }
+    let (head, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let base = head.split_once('?').map_or(head, |(base, _)| base);
+    let kept = rows[..first]
+        .iter()
+        .map(|&(key, value)| {
+            if value.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{key}={value}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    let glue = if kept.is_empty() { "" } else { "?" };
+    Ok((format!("{base}{glue}{kept}{fragment}"), params.join("\n")))
+}
+
 fn describe(rows: &mut [Row], request: &Request, list: &str) {
     let saved = request
         .extra
@@ -245,11 +342,7 @@ pub fn form_from_request(request: &Request) -> Form {
             (BodyKind::UrlEncoded, 0, String::new())
         }
     };
-    let (auth, token) = match request.auth_type {
-        AuthType::None => (AuthChoice::None, None),
-        AuthType::Bearer => (AuthChoice::Bearer, Some(request.auth_value.clone())),
-        _ => (AuthChoice::Keep, None),
-    };
+    let auth = scopes::read_auth(request.auth_type, &request.auth_name, &request.auth_value);
     Form {
         name: request.name.clone(),
         method: HttpMethod::parse(&request.method)
@@ -261,8 +354,10 @@ pub fn form_from_request(request: &Request) -> Form {
         raw_format,
         raw,
         urlencoded,
-        auth,
-        token: token.unwrap_or_else(|| "{{token}}".to_owned()),
+        auth: request.auth_type,
+        token: auth.token,
+        auth_name: auth.name,
+        auth_value: auth.value,
     }
 }
 
@@ -369,9 +464,10 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
             let suffix = original.url.find('?').map_or("", |at| &original.url[at..]);
             request.url = encode_outside_references(base, unsafe_in_url) + suffix;
         } else {
-            // A query passa a ficar só na URL, para não sair duplicada.
-            request.url = encode_outside_references(form.url.trim(), unsafe_in_url);
-            request.params.clear();
+            // A query passa a ficar na URL, para não sair duplicada. Só volta para `params`
+            // o que veio de lá com variável, que o núcleo codifica depois de resolver.
+            let url = encode_outside_references(form.url.trim(), unsafe_in_url);
+            (request.url, request.params) = split_params(&url, original)?;
         }
     }
 
@@ -423,26 +519,15 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
         }
     }
 
-    match form.auth {
-        AuthChoice::Keep => {
-            if loaded.auth != AuthChoice::Keep {
-                return Err(
-                    "A autenticação original já foi substituída no arquivo. Escolha outro tipo."
-                        .to_owned(),
-                );
-            }
-        }
-        AuthChoice::None => {
-            if loaded.auth != AuthChoice::None {
-                request.auth_type = AuthType::None;
-            }
-        }
-        AuthChoice::Bearer => {
-            if loaded.auth != AuthChoice::Bearer || form.token != loaded.token {
-                request.auth_type = AuthType::Bearer;
-                request.auth_value = form.token.clone();
-            }
-        }
+    let auth = form.auth_fields();
+    if form.auth != loaded.auth || scopes::auth_differs(form.auth, &auth, &loaded.auth_fields()) {
+        request.auth_type = form.auth;
+        scopes::write_auth(
+            form.auth,
+            &auth,
+            &mut request.auth_name,
+            &mut request.auth_value,
+        );
     }
 
     for (list, new, old) in [

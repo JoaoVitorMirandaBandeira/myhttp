@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 
 use crate::body::{file_name, pick_file};
-use crate::store::{Row, query_pairs};
+use crate::store::{Row, query_pairs, sensitive_name};
 use crate::{Choice, ChoiceState, Icon, IconName, Workbench, action, choice, field, theme::*};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,8 @@ pub struct PairEditor {
     separator: char,
     bulk: bool,
     invalid_bulk: bool,
+    /// A edição em lote foi pedida uma vez com valores sensíveis ocultos.
+    confirm_bulk: bool,
     request: usize,
     kind: PairKind,
     _raw_subscription: Subscription,
@@ -47,6 +49,9 @@ pub struct PairRow {
     pub value: Entity<InputState>,
     description: Entity<InputState>,
     pub enabled: bool,
+    masked: bool,
+    /// O usuário pediu para ver o valor de um cabeçalho sensível.
+    revealed: bool,
     _subscriptions: [Subscription; 3],
     form: Option<FormKind>,
 }
@@ -76,6 +81,7 @@ impl PairEditor {
             separator,
             bulk: false,
             invalid_bulk: false,
+            confirm_bulk: false,
             request,
             kind,
             _raw_subscription: raw_subscription,
@@ -142,14 +148,20 @@ impl PairEditor {
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) -> PairRow {
-        let [key, value, description] =
-            [("chave", key), ("valor", value), ("descrição", description)].map(|(hint, value)| {
-                cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder(hint)
-                        .default_value(value.to_owned())
-                })
-            });
+        let masked = self.kind == PairKind::Headers && sensitive_name(key);
+        let [key, value, description] = [
+            ("chave", key, false),
+            ("valor", value, masked),
+            ("descrição", description, false),
+        ]
+        .map(|(hint, value, masked)| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(hint)
+                    .default_value(value.to_owned())
+                    .masked(masked)
+            })
+        });
         let (request, kind) = (self.request, self.kind);
         let subscriptions = [&key, &value, &description].map(|state| {
             cx.subscribe_in(
@@ -186,6 +198,8 @@ impl PairEditor {
             value,
             description,
             enabled,
+            masked,
+            revealed: false,
             _subscriptions: subscriptions,
             form,
         }
@@ -279,38 +293,26 @@ impl PairEditor {
             .as_mut()
     }
 
-    pub fn values(&self, cx: &App) -> Vec<(String, String)> {
-        self.try_values(cx).unwrap_or_default()
+    /// Mascara os valores de cabeçalhos de credencial que não foram revelados.
+    pub fn sync_masks(&mut self, window: &mut Window, cx: &mut App) {
+        if self.kind != PairKind::Headers {
+            return;
+        }
+        for row in &mut self.rows {
+            let masked = !row.revealed && sensitive_name(&row.key.read(cx).value());
+            if masked != row.masked {
+                row.masked = masked;
+                row.value
+                    .update(cx, |input, cx| input.set_masked(masked, window, cx));
+            }
+        }
     }
 
-    pub fn try_values(&self, cx: &App) -> Option<Vec<(String, String)>> {
-        if self.bulk {
-            return Some(
-                parse(&self.raw.read(cx).value(), self.separator)?
-                    .into_iter()
-                    .filter(|(_, _, enabled)| *enabled)
-                    .map(|(key, value, _)| (key.to_owned(), value.to_owned()))
-                    .collect(),
-            );
-        }
-        Some(
-            self.rows
-                .iter()
-                .filter(|p| p.enabled)
-                .filter_map(|p| {
-                    let key = p.key.read(cx).value();
-                    if key.is_empty() {
-                        return None;
-                    }
-                    let value = if let Some(form) = p.form.as_ref().filter(|form| form.file_mode) {
-                        form.path.as_deref().map(file_name).unwrap_or_default()
-                    } else {
-                        p.value.read(cx).value().to_string()
-                    };
-                    Some((key.to_string(), value))
-                })
-                .collect(),
-        )
+    /// Há valor de credencial escondido que a edição em lote mostraria.
+    fn hides_secrets(&self, cx: &App) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.masked && !row.value.read(cx).value().is_empty())
     }
 
     pub fn count(&self, cx: &App) -> usize {
@@ -354,6 +356,11 @@ impl PairEditor {
             self.replace(rows, window, cx);
             self.invalid_bulk = false;
         } else {
+            if self.hides_secrets(cx) && !self.confirm_bulk {
+                self.confirm_bulk = true;
+                return;
+            }
+            self.confirm_bulk = false;
             let text = self.serialize_rows(true, cx);
             self.raw
                 .update(cx, |state, cx| state.set_value(text, window, cx));
@@ -403,6 +410,8 @@ impl PairEditor {
                             .text_color(rgb(ACCENT_TEXT))
                             .child(if self.bulk {
                                 "Ver tabela"
+                            } else if self.confirm_bulk {
+                                "Mostrar e editar em lote"
                             } else {
                                 "Edição em lote"
                             })
@@ -413,6 +422,15 @@ impl PairEditor {
                     ),
             )
         });
+        if self.confirm_bulk && !self.bulk {
+            content = content.child(
+                div()
+                    .pb_2()
+                    .text_size(px(12.))
+                    .text_color(rgb(WARNING))
+                    .child("Há valores sensíveis ocultos; a edição em lote os mostra em texto."),
+            );
+        }
         if self.bulk {
             return content
                 .child(field().child(Textarea::new(&self.raw).appearance(false).font_family(MONO)))
@@ -506,7 +524,34 @@ impl PairEditor {
                                         })),
                                 )
                             } else {
-                                input_cell(&row.value, 1., true, window, cx)
+                                input_cell(&row.value, 1., true, window, cx).when(
+                                    kind == PairKind::Headers
+                                        && sensitive_name(&row.key.read(cx).value()),
+                                    |cell| {
+                                        cell.child(
+                                            action("show-header")
+                                                .flex_none()
+                                                .px_1()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(ACCENT_TEXT))
+                                                .child(if row.revealed {
+                                                    "Ocultar"
+                                                } else {
+                                                    "Mostrar"
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        let editor =
+                                                            this.pair_editor_mut(request, kind);
+                                                        editor.rows[i].revealed =
+                                                            !editor.rows[i].revealed;
+                                                        editor.sync_masks(window, cx);
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                    },
+                                )
                             },
                         )
                         .child(input_cell(&row.description, 1.2, false, window, cx))

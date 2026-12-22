@@ -2,17 +2,17 @@ use std::{sync::LazyLock, time::Duration};
 
 use gpui_kit::component::Sizable;
 use gpui_kit::{base::ToggleGroup, component::spinner::Spinner, prelude::*, *};
-use myhttp_core::PreparedRequest;
+use myhttp_core::{AuthType, PreparedRequest};
 use myhttp_transport::CancelHandle;
 use regex::Regex;
 
 use crate::{
     HttpMethod, Icon, IconName, RequestTab, TabKey, Workbench, action,
-    body::{BodyKind, size_label},
-    demo::{Exchange, Payload, SendError, SimulatedRequest, simulate},
-    environments::{EnvironmentPopup, mask_token, resolve},
+    body::size_label,
+    demo::{Exchange, SendError, simulate_prepared},
+    environments::{EnvironmentPopup, mask_token},
     live_http,
-    store::AuthChoice,
+    store::{EffectiveAuth, auth_label},
     tab_button,
     theme::*,
 };
@@ -77,95 +77,39 @@ impl Workbench {
         if matches!(draft.response, ResponseState::Sending(_)) {
             return;
         }
-        let variables = self.variables(cx);
-        let url = resolve(&draft.url.read(cx).value(), &variables);
-        let mut missing = url.missing.clone();
         let environment_name = self.environment_name(cx);
-        let headers = draft.headers.try_values(cx);
-        if self.live_http && headers.is_none() {
-            self.drafts[id].response = ResponseState::Error(SendError {
-                title: "Cabeçalhos inválidos",
-                detail: "Corrija a edição em massa. Use Nome: valor em cada linha.".into(),
+        let screen = self.screen(cx);
+        let edit = draft.edit(cx).map_err(|detail| SendError {
+            title: "Requisição não enviada",
+            detail,
+        });
+        let prepared = edit
+            .and_then(|edit| self.store.prepare(&edit, &screen))
+            .map_err(|mut error| {
+                if error.title == "Variável não definida" {
+                    error.detail = format!("{} Ambiente: {environment_name}.", error.detail);
+                }
+                error
             });
-            cx.notify();
-            return;
-        }
-        let mut headers: Vec<_> = headers
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(key, value)| {
-                let key = resolve(&key, &variables);
-                let value = resolve(&value, &variables);
-                missing.extend(key.missing);
-                missing.extend(value.missing);
-                (key.text, value.text)
-            })
-            .collect();
-        if let Some(content_type) = draft.body.content_type(&headers) {
-            let value = if draft.body.kind == BodyKind::FormData {
-                // The demo inspects fields in memory. A transport will serialize multipart.
-                format!("{content_type}; boundary=myhttp-demo")
-            } else {
-                content_type.to_owned()
-            };
-            headers.push(("Content-Type".into(), value));
-        }
-        let authorization = if let Some((_, explicit)) = headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("Authorization"))
-        {
-            if let Some(token) = explicit.strip_prefix("Bearer ") {
-                format!("Bearer {}", mask_token(token))
-            } else {
-                "autorização mascarada".to_owned()
-            }
-        } else if draft.auth == AuthChoice::Bearer && !draft.token.read(cx).value().is_empty() {
-            let token = resolve(&draft.token.read(cx).value(), &variables);
-            missing.extend(token.missing.iter().cloned());
-            headers.push(("Authorization".into(), format!("Bearer {}", token.text)));
-            if token.missing.is_empty() {
-                format!("Bearer {}", mask_token(&token.text))
-            } else {
-                format!("Bearer {} (não resolvido)", token.missing.join(", "))
-            }
-        } else if let Some(kind) = draft
-            .preserved_auth
-            .filter(|_| draft.auth == AuthChoice::Keep)
-        {
-            format!("autenticação \"{kind}\" não aplicada por esta janela")
-        } else {
-            "sem autenticação".to_owned()
+        let authorization = match &prepared {
+            Ok(request) => self
+                .store
+                .scopes(
+                    draft.slot,
+                    draft.collection_id.as_deref(),
+                    draft.base.as_ref(),
+                    &screen,
+                )
+                .map(|scopes| describe_auth(request, &scopes.rule(draft.auth.kind)))
+                .unwrap_or_default(),
+            Err(_) => String::new(),
         };
         let mode = if self.live_http {
-            SendMode::Http(if let Some(variable) = missing.first() {
-                Err(SendError {
-                    title: "Variável não definida",
-                    detail: format!("{variable} não existe no ambiente ativo."),
-                })
-            } else {
-                live_http::prepare(
-                    draft.method.as_str(),
-                    &url.text,
-                    &headers,
-                    draft.body.kind != BodyKind::None,
-                )
-            })
+            SendMode::Http(prepared)
         } else {
-            let payload = match draft.body.kind {
-                BodyKind::Binary => Payload::Binary,
-                BodyKind::GraphQl => {
-                    Payload::GraphQl(draft.body.payload(&variables, &environment_name, cx))
-                }
-                _ => Payload::Object(draft.body.payload(&variables, &environment_name, cx)),
-            };
-            SendMode::Simulated(simulate(SimulatedRequest {
-                method: draft.method.as_str(),
-                url: &url.text,
-                missing_url_variable: url.missing.first().map(String::as_str),
-                environment: &environment_name,
-                headers: &headers,
-                payload,
-            }))
+            SendMode::Simulated(
+                prepared.and_then(|request| simulate_prepared(&request, &environment_name)),
+            )
         };
         let send_context = SendContext {
             environment: self.active_environment,
@@ -699,6 +643,27 @@ impl Workbench {
     }
 }
 
+/// Que autorização foi enviada e de onde veio, sem a credencial.
+fn describe_auth(request: &PreparedRequest, rule: &EffectiveAuth) -> String {
+    let header = request
+        .headers
+        .iter()
+        .find(|(name, _)| name == "authorization")
+        .and_then(|(_, value)| value.to_str().ok());
+    let origin = &rule.origin;
+    match (rule.kind, header) {
+        (AuthType::Bearer, Some(header)) => format!(
+            "Bearer {} (origem: {origin})",
+            mask_token(header.strip_prefix("Bearer ").unwrap_or(header))
+        ),
+        (AuthType::None | AuthType::Inherit, Some(_)) => {
+            "o cabeçalho Authorization informado na requisição".to_owned()
+        }
+        (AuthType::None | AuthType::Inherit, None) => "nenhuma autenticação".to_owned(),
+        (kind, _) => format!("{} (origem: {origin})", auth_label(kind)),
+    }
+}
+
 fn icon_button(id: &'static str, label: &'static str, icon: IconName) -> gpui_kit::base::Button {
     action(id)
         .size(px(28.))
@@ -766,4 +731,36 @@ fn json_line(line: &str) -> StyledText {
         )
     });
     StyledText::new(line.to_owned()).with_highlights(highlights)
+}
+
+#[cfg(test)]
+mod tests {
+    // Importação nominal: o `test` do GPUI esconderia o atributo padrão.
+    use super::{AuthType, EffectiveAuth, PreparedRequest, describe_auth};
+
+    #[test]
+    fn the_sent_authorization_is_described_without_the_credential() {
+        let mut request = PreparedRequest {
+            method: http::Method::GET,
+            url: "http://localhost/".parse().unwrap(),
+            headers: vec![(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_static("Bearer segredo-completo"),
+            )],
+            body: None,
+        };
+        let mut rule = EffectiveAuth {
+            kind: AuthType::Bearer,
+            origin: "Pasta Contas".into(),
+            node: None,
+        };
+        let text = describe_auth(&request, &rule);
+        assert!(text.contains("Pasta Contas"), "{text}");
+        assert!(!text.contains("segredo-completo"), "{text}");
+
+        rule.kind = AuthType::None;
+        assert!(describe_auth(&request, &rule).contains("informado na requisição"));
+        request.headers.clear();
+        assert_eq!(describe_auth(&request, &rule), "nenhuma autenticação");
+    }
 }
