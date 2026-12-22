@@ -94,6 +94,7 @@ impl Workbench {
                 // A leitura do cofre pode bloquear: fica fora da thread da interface.
                 let Prepared {
                     request,
+                    upload,
                     auth,
                     credentials,
                     redactor,
@@ -127,7 +128,7 @@ impl Workbench {
                     });
                     let (sent, result) = cx
                         .background_executor()
-                        .spawn(live_http::send(request, request_cancel))
+                        .spawn(live_http::send(request, upload, request_cancel))
                         .await;
                     if let Some(recording) = recording {
                         let duration = result
@@ -139,6 +140,12 @@ impl Workbench {
                     result.map_err(|mut error| {
                         error.detail = redactor.redact_text(&error.detail);
                         error
+                    })?
+                } else if upload.is_some() {
+                    Err(SendError {
+                        title: "Simulação não envia arquivos",
+                        detail: "Ative o modo HTTP real na barra superior para enviar arquivo ou multipart."
+                            .to_owned(),
                     })?
                 } else {
                     simulate_prepared(&request)?

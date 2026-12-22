@@ -294,6 +294,151 @@ fn secrets_plan_and_sanitize_export_hide_plaintext_credentials() {
 }
 
 #[test]
+fn all_export_paths_sanitize_sensitive_upload_text_fields() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace.json");
+    let exported_files = directory.path().join("exportados");
+    let doc = serde_json::json!({
+        "version": 2,
+        "active_environment": "",
+        "environments": [],
+        "collections": [{
+            "id": "c",
+            "name": "Uploads",
+            "variables": {},
+            "requests": [{
+                "id": "r",
+                "name": "Enviar",
+                "method": "POST",
+                "url": "https://example.invalid/upload",
+                "headers": "",
+                "params": "",
+                "body_type": "Nenhum",
+                "body": "",
+                "upload": {
+                    "type": "multipart",
+                    "fields": [
+                        {"type": "text", "name": "password", "value": "sintetico-upload"},
+                        {"type": "text", "name": "token",
+                         "value": "myhttp-secret://env/REF_TOKEN"},
+                        {"type": "file", "name": "anexo", "path": "/caminho/anexo.bin"}
+                    ]
+                },
+                "auth_type": "Nenhuma",
+                "auth_name": "",
+                "auth_value": "",
+                "folder": ""
+            }]
+        }]
+    });
+    std::fs::write(&workspace, doc.to_string()).unwrap();
+    let before = std::fs::read(&workspace).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let output = run(&["secrets", "sanitize-export"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("sintetico-upload"));
+    let sanitized: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let fields = sanitized["collections"][0]["requests"][0]["upload"]["fields"]
+        .as_array()
+        .unwrap();
+    assert_eq!(fields[0]["name"], "password");
+    assert_eq!(fields[0]["value"], "");
+    assert_eq!(fields[1]["value"], "myhttp-secret://env/REF_TOKEN");
+    assert_eq!(fields[2]["path"], "/caminho/anexo.bin");
+
+    let output = run(&["export-files", exported_files.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("sintetico-upload"));
+    fn all_text(directory: &Path) -> String {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    all_text(&path)
+                } else {
+                    std::fs::read_to_string(path).unwrap()
+                }
+            })
+            .collect()
+    }
+    let exported = all_text(&exported_files);
+    assert!(!exported.contains("sintetico-upload"));
+    assert!(exported.contains("myhttp-secret://env/REF_TOKEN"));
+
+    let output = run(&["export-insomnia"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("sintetico-upload"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("sintetico-upload"));
+    assert!(
+        stderr.contains("Perda: valores sensíveis removidos: 1."),
+        "{stderr}"
+    );
+
+    assert_eq!(std::fs::read(&workspace).unwrap(), before);
+}
+
+#[test]
+fn secrets_apply_without_approval_or_with_unknown_id_writes_nothing() {
+    let fixture = include_bytes!("../../myhttp-core/tests/fixtures/workspace-v1.json");
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace.json");
+    std::fs::write(&workspace, fixture).unwrap();
+    // Nenhum dos casos chega a abrir o cofre do sistema.
+    let apply = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(["secrets", "apply"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let output = apply(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Nada foi gravado"), "{stdout}");
+    assert!(!stdout.contains("segredo-de-teste"));
+
+    let output = apply(&["nao-existe"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("fora do plano"), "{stderr}");
+    assert!(!stderr.contains("segredo-de-teste"));
+
+    assert!(!apply(&["nao-existe", "--all"]).status.success());
+    assert_eq!(std::fs::read(&workspace).unwrap(), fixture);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn check_resolves_inherited_auth_and_reports_missing_variables_without_values() {
     let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../myhttp-core/tests/fixtures/workspace-v1.json"

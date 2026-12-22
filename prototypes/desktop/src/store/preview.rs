@@ -13,7 +13,7 @@ use std::{
 use http::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
 use myhttp_core::{
     AuthType, BodyType, Collection, Environment, PrepareError, PreparedRequest, Request, Scope,
-    Workspace,
+    Upload, UploadField, Workspace, read_pair_lines,
 };
 use myhttp_secrets::is_sensitive_variable_name;
 use regex::{Captures, Regex};
@@ -24,6 +24,7 @@ use super::{
     Edit, EnvForm, NodeRef, ScopeForm, Store, apply_scope, collect_variables, drafts, new_request,
     query_pairs, scope_target,
     scopes::Variables,
+    upload::{UploadPreview, build_upload_preview},
     vault::{FROM_VAULT, Outgoing, from_vault},
 };
 use crate::{auth_response::known_scheme, demo::SendError};
@@ -48,7 +49,7 @@ pub fn sensitive_name(name: &str) -> bool {
 }
 
 /// A mesma expressão do núcleo.
-static REFERENCE: LazyLock<Regex> =
+pub(super) static REFERENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{\s*([^{}]+?)\s*\}\}").expect("expressão de variável válida"));
 
 /// Como `sensitive_name`, sobre o nome de cabeçalho já resolvido. Um nome que não resolve
@@ -58,6 +59,14 @@ pub fn sensitive_header<'a>(name: &str, value: impl Fn(&str) -> Option<&'a str>)
         value(capture[1].trim()).map_or_else(|| capture[0].to_owned(), str::to_owned)
     });
     resolved.contains("{{") || sensitive_name(&resolved)
+}
+
+/// Linhas ativas e a posição de cada uma; as desativadas não são resolvidas no envio.
+fn active_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    // O separador não muda o que está desativado.
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| read_pair_lines(line, '=').any(|pair| pair.enabled))
 }
 
 /// Nomes referenciados num texto.
@@ -95,6 +104,7 @@ pub struct Inspected {
     /// Referências ausentes ou circulares, com campo e variável.
     pub errors: Vec<String>,
     pub auth: EffectiveAuth,
+    pub upload: Option<UploadPreview>,
 }
 
 /// Os escopos de uma requisição, como estão na tela.
@@ -232,6 +242,7 @@ impl Store {
             auth,
             auth_name,
             auth_value,
+            rows: edit.form.multipart.clone(),
         })
     }
 
@@ -360,6 +371,7 @@ fn blank(request: &Request) -> Request {
         params: String::new(),
         body_type: BodyType::None,
         body: String::new(),
+        upload: None,
         auth_type: AuthType::None,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -449,8 +461,19 @@ impl Scopes {
                 .chain(query_pairs(&request.url));
             // Só resolve as variáveis se algum nome usar uma.
             let values = LazyCell::new(|| self.values(false, None));
+            let upload_pairs = match &request.upload {
+                Some(Upload::Multipart { fields }) => fields
+                    .iter()
+                    .filter_map(|field| match field {
+                        UploadField::Text { name, value } => Some((name.as_str(), value.as_str())),
+                        UploadField::File { .. } => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
             fields.extend(
                 pairs
+                    .chain(upload_pairs)
                     .filter(|(name, _)| {
                         sensitive_header(name, |variable| values.get(variable).map(String::as_str))
                     })
@@ -595,12 +618,12 @@ impl Scopes {
             }
         };
         field(&request.url, &|probe, reference| probe.url = reference);
-        for (index, line) in request.headers.lines().enumerate() {
+        for (index, line) in active_lines(&request.headers) {
             field(line, &|probe, reference| {
                 probe.headers = format!("{}h:{reference}", "\n".repeat(index));
             });
         }
-        for (index, line) in request.params.lines().enumerate() {
+        for (index, line) in active_lines(&request.params) {
             field(line, &|probe, reference| {
                 probe.params = format!("{}p={reference}", "\n".repeat(index));
             });
@@ -618,7 +641,7 @@ impl Scopes {
         match request.body_type {
             BodyType::None => {}
             BodyType::Form => {
-                for (index, line) in request.body.lines().enumerate() {
+                for (index, line) in active_lines(&request.body) {
                     field(line, &|probe, reference| {
                         probe.body_type = BodyType::Form;
                         probe.body = format!("{}k={reference}", "\n".repeat(index));
@@ -630,10 +653,123 @@ impl Scopes {
                 probe.body = reference;
             }),
         }
+        if let Some(upload) = &request.upload {
+            match upload {
+                Upload::File { path } => {
+                    field(path, &|probe, reference| {
+                        probe.body_type = BodyType::None;
+                        probe.upload = Some(Upload::File { path: reference });
+                    });
+                }
+                Upload::Multipart { fields } => {
+                    let pad = |index: usize, item: UploadField| {
+                        let mut padded = vec![
+                            UploadField::Text {
+                                name: String::new(),
+                                value: String::new(),
+                            };
+                            index
+                        ];
+                        padded.push(item);
+                        Upload::Multipart { fields: padded }
+                    };
+                    for (index, item) in fields.iter().enumerate() {
+                        match item {
+                            UploadField::Text { name, value } => {
+                                field(name, &|probe, reference| {
+                                    probe.body_type = BodyType::None;
+                                    probe.upload = Some(pad(
+                                        index,
+                                        UploadField::Text {
+                                            name: reference,
+                                            value: String::new(),
+                                        },
+                                    ));
+                                });
+                                field(value, &|probe, reference| {
+                                    probe.body_type = BodyType::None;
+                                    probe.upload = Some(pad(
+                                        index,
+                                        UploadField::Text {
+                                            name: String::new(),
+                                            value: reference,
+                                        },
+                                    ));
+                                });
+                            }
+                            UploadField::File {
+                                name,
+                                path,
+                                file_name,
+                                content_type,
+                            } => {
+                                let probe_file = |probe: &mut Request, item: UploadField| {
+                                    probe.body_type = BodyType::None;
+                                    probe.upload = Some(pad(index, item));
+                                };
+                                field(name, &|probe, reference| {
+                                    probe_file(
+                                        probe,
+                                        UploadField::File {
+                                            name: reference,
+                                            path: String::new(),
+                                            file_name: None,
+                                            content_type: None,
+                                        },
+                                    );
+                                });
+                                field(path, &|probe, reference| {
+                                    probe_file(
+                                        probe,
+                                        UploadField::File {
+                                            name: String::new(),
+                                            path: reference,
+                                            file_name: None,
+                                            content_type: None,
+                                        },
+                                    );
+                                });
+                                if let Some(file_name) = file_name {
+                                    field(file_name, &|probe, reference| {
+                                        probe_file(
+                                            probe,
+                                            UploadField::File {
+                                                name: String::new(),
+                                                path: String::new(),
+                                                file_name: Some(reference),
+                                                content_type: None,
+                                            },
+                                        );
+                                    });
+                                }
+                                if let Some(content_type) = content_type {
+                                    field(content_type, &|probe, reference| {
+                                        probe_file(
+                                            probe,
+                                            UploadField::File {
+                                                name: String::new(),
+                                                path: String::new(),
+                                                file_name: None,
+                                                content_type: Some(reference),
+                                            },
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let mut effective = request.clone();
         effective.auth_value.clone_from(&auth_value);
         let sensitive = self.sensitive(Some(&effective));
+        let upload = request.upload.as_ref().map(|upload| {
+            let values = self.values(false, None);
+            let masked = self.values(true, Some(&effective));
+            build_upload_preview(upload, &values, &masked)
+        });
         let mut variables = BTreeMap::new();
         let mut errors: Vec<String> = Vec::new();
         for probe in probes {
@@ -684,6 +820,7 @@ impl Scopes {
             variables: variables.into_values().collect(),
             errors,
             auth,
+            upload,
         }
     }
 }

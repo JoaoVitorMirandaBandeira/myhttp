@@ -16,6 +16,7 @@ mod session;
 mod store;
 mod theme;
 mod tree;
+mod upload;
 
 use std::{borrow::Cow, fmt};
 
@@ -44,6 +45,7 @@ use history::HistoryPanel;
 use pairs::{PairEditor, PairKind};
 use response::{ResponseState, ResponseTab, ResponseView};
 use scope_tab::ScopeTab;
+use session::CloseWarning;
 use store::{Active, Form, Store, auth_label};
 use tree::TreeState;
 
@@ -432,7 +434,7 @@ impl Draft {
                     }
                     InputEvent::Change => {
                         // Depois de um novo texto, o fechamento volta a avisar.
-                        this.close_warned = false;
+                        this.close_warning.edited();
                         if this.drafts[index].method_error.take().is_some() {
                             cx.notify();
                         }
@@ -491,6 +493,16 @@ impl Draft {
             raw: self.body.raw.read(cx).value().to_string(),
             urlencoded: if self.body.kind == BodyKind::UrlEncoded {
                 rows(&self.body.urlencoded, "corpo urlencoded")?
+            } else {
+                Vec::new()
+            },
+            file_path: if self.body.kind == BodyKind::Binary {
+                self.body.binary_path().to_owned()
+            } else {
+                String::new()
+            },
+            multipart: if self.body.kind == BodyKind::FormData {
+                self.body.multipart.snapshot(cx)
             } else {
                 Vec::new()
             },
@@ -608,8 +620,8 @@ struct Workbench {
     importing: Option<Task<()>>,
     /// Falha ao guardar os rascunhos; fica até uma gravação dar certo.
     draft_error: Option<String>,
-    /// O fechamento da janela já foi segurado uma vez.
-    close_warned: bool,
+    /// O fechamento da janela já foi segurado uma vez; salvar no meio faz avisar de novo.
+    close_warning: CloseWarning,
     side_by_side: bool,
     live_http: bool,
     stacked_panels: [StackedPanel; RequestTab::ALL.len()],
@@ -700,7 +712,7 @@ impl Workbench {
             autosave: None,
             importing: None,
             draft_error: None,
-            close_warned: false,
+            close_warning: CloseWarning::default(),
             side_by_side: false,
             live_http: false,
             stacked_panels: std::array::from_fn(|_| StackedPanel {
@@ -1380,7 +1392,9 @@ impl Workbench {
             Some(TabKey::Request(id)) => {
                 self.save_request(id, window, cx);
             }
-            Some(TabKey::Environment(id)) => self.save_environment(id, cx),
+            Some(TabKey::Environment(id)) => {
+                self.save_environment(id, cx);
+            }
             Some(TabKey::Scope(id)) => {
                 self.save_scope(id, cx);
             }
@@ -1421,7 +1435,8 @@ impl Workbench {
         saved
     }
 
-    fn save_environment(&mut self, id: usize, cx: &mut Context<Self>) {
+    /// Salva o ambiente e devolve se deu certo.
+    fn save_environment(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
         let active = if self.active_environment_touched && self.active_environment == Some(id) {
             Active::Saved
         } else {
@@ -1440,7 +1455,9 @@ impl Workbench {
                 }
             })
             .map_err(|error| format!("Ambiente \"{}\" não foi salvo. {error}", form.name));
+        let saved = result.is_ok();
         self.report_save(result, cx);
+        saved
     }
 
     fn save_active_environment(&mut self, cx: &mut Context<Self>) {
@@ -1456,6 +1473,9 @@ impl Workbench {
     }
 
     fn report_save(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        if result.is_ok() {
+            self.close_warning.saved();
+        }
         self.save_error = result.err();
         cx.notify();
     }
@@ -1463,6 +1483,7 @@ impl Workbench {
     fn choose_environment(&mut self, id: Option<usize>) {
         self.active_environment = id;
         self.active_environment_touched = true;
+        self.close_warning.edited();
     }
 
     /// O ambiente ativo a gravar junto. Um ambiente que ainda não está no arquivo não é
@@ -1488,10 +1509,12 @@ impl Workbench {
 
     fn environment_dirty(&self, id: usize, cx: &App) -> bool {
         let environment = &self.environments[id];
-        environment.slot.is_none_or(|slot| {
-            let saved = &self.store.workspace().environments[slot];
-            store::apply_env_form(saved, &environment.form(cx)).map_or(true, |next| next != *saved)
-        })
+        !environment.removed
+            && environment.slot.is_none_or(|slot| {
+                let saved = &self.store.workspace().environments[slot];
+                store::apply_env_form(saved, &environment.form(cx))
+                    .map_or(true, |next| next != *saved)
+            })
     }
 
     fn breadcrumb(&self, draft: &Draft) -> String {
@@ -1849,7 +1872,6 @@ impl Workbench {
         match kind {
             PairKind::Params => &draft.parameters,
             PairKind::Headers => &draft.headers,
-            PairKind::FormData => &draft.body.form,
             PairKind::UrlEncoded => &draft.body.urlencoded,
         }
     }
@@ -1859,7 +1881,6 @@ impl Workbench {
         match kind {
             PairKind::Params => &mut draft.parameters,
             PairKind::Headers => &mut draft.headers,
-            PairKind::FormData => &mut draft.body.form,
             PairKind::UrlEncoded => &mut draft.body.urlencoded,
         }
     }

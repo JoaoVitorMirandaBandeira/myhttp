@@ -2,12 +2,15 @@
 
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use myhttp_core::{PrepareError, PreparedRequest, Workspace};
+use myhttp_core::{PrepareError, PreparedField, PreparedRequest, PreparedUpload, Workspace};
 use myhttp_secrets::{
     Redactor, SECRET_REF_PREFIX, SecretError, SecretRef, SecretResolver, SecretValue,
 };
 
-use super::preview::{EffectiveAuth, PREVIEW_ID, collect_credentials, send_error};
+use super::{
+    preview::{EffectiveAuth, PREVIEW_ID, collect_credentials, send_error, sensitive_name},
+    upload::{MultipartRow, validate_prepared_upload},
+};
 use crate::demo::SendError;
 
 /// O que a tela mostra no lugar de um valor que vem do cofre.
@@ -44,10 +47,13 @@ pub struct Outgoing {
     pub(super) auth: EffectiveAuth,
     pub(super) auth_name: String,
     pub(super) auth_value: String,
+    /// Linhas do multipart na tela, para o erro citar a linha certa.
+    pub(super) rows: Vec<MultipartRow>,
 }
 
 pub struct Prepared {
     pub request: PreparedRequest,
+    pub upload: Option<PreparedUpload>,
     pub auth: EffectiveAuth,
     /// O que o painel de 401 e 403 mascara, inclusive tudo o que veio do cofre.
     pub credentials: Vec<String>,
@@ -94,15 +100,32 @@ impl Outgoing {
                 None => secret.expose().to_owned(),
             }))
         };
-        let mut request = self
+        let (mut request, upload) = self
             .workspace
-            .prepare_with_secrets(PREVIEW_ID, &mut resolve)
+            .prepare_upload_with_secrets(PREVIEW_ID, &mut resolve)
             .map_err(send_error)?;
         let mut credentials = collect_credentials(self, &mut request, &mut resolve);
+        if let Some(PreparedUpload::Multipart(fields)) = &upload {
+            for field in fields {
+                if let PreparedField::Text { name, value } = field
+                    && sensitive_name(name)
+                    && !value.is_empty()
+                {
+                    credentials.push(value.clone());
+                }
+            }
+        }
         // Um valor do cofre pode estar em qualquer campo, não só nos de nome sensível.
         let values = || secrets.values().map(|value| value.expose().to_owned());
         credentials.extend(values());
         let redactor = Redactor::new(values());
+        if let Some(upload) = &upload {
+            // O caminho do arquivo também pode citar o cofre.
+            validate_prepared_upload(upload, &self.rows).map_err(|mut error| {
+                error.detail = redactor.redact_text(&error.detail);
+                error
+            })?;
+        }
         // O transporte não repassa os marcados a outra origem num redirecionamento.
         for (_, value) in &mut request.headers {
             let holds_secret = std::str::from_utf8(value.as_bytes())
@@ -113,6 +136,7 @@ impl Outgoing {
         }
         Ok(Prepared {
             request,
+            upload,
             auth: self.auth.clone(),
             credentials,
             redactor,

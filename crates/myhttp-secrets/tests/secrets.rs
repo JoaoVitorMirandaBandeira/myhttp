@@ -323,6 +323,71 @@ fn reviewable_migration_plans_applies_selectively_and_preserves_on_vault_failure
     assert_eq!(third.migrated_count, 0);
 }
 
+/// Cofre que falha a partir da segunda gravação ou, se `edit` existir, altera esse arquivo.
+#[derive(Default)]
+struct FailingStore {
+    inner: MemorySecretStore,
+    ids: std::sync::Mutex<Vec<String>>,
+    edit: Option<std::path::PathBuf>,
+}
+
+impl SecretStore for FailingStore {
+    fn status(&self) -> VaultStatus {
+        self.inner.status()
+    }
+
+    fn get(&self, id: &str) -> Result<Option<SecretValue>, SecretError> {
+        self.inner.get(id)
+    }
+
+    fn set(&self, id: &str, label: &str, value: &SecretValue) -> Result<(), SecretError> {
+        let mut ids = self.ids.lock().unwrap();
+        match &self.edit {
+            Some(path) => std::fs::write(path, b"{}").unwrap(),
+            None if !ids.is_empty() => return Err(SecretError::Backend("falha".into())),
+            None => {}
+        }
+        ids.push(id.to_owned());
+        self.inner.set(id, label, value)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), SecretError> {
+        self.inner.delete(id)
+    }
+}
+
+#[test]
+fn failed_migration_removes_vault_items_and_leaves_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let bytes = serde_json::to_vec(&json!({
+        "version": 2,
+        "environments": [{"id": "e", "variables": {"token": "sintetico-um", "senha": "sintetico-dois"}}]
+    }))
+    .unwrap();
+
+    for edit in [None, Some(path.clone())] {
+        std::fs::write(&path, &bytes).unwrap();
+        let store = FailingStore {
+            edit: edit.clone(),
+            ..FailingStore::default()
+        };
+        let error = apply_workspace_migration(&path, None, &store).unwrap_err();
+        let expected = if edit.is_some() {
+            assert!(matches!(error, SecretError::WorkspaceChanged));
+            b"{}".to_vec()
+        } else {
+            assert!(matches!(error, SecretError::Backend(_)));
+            bytes.clone()
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        let ids = store.ids.lock().unwrap();
+        assert!(!ids.is_empty());
+        assert!(ids.iter().all(|id| store.get(id).unwrap().is_none()));
+        assert!(!dir.path().join("workspace.json.bak").exists());
+    }
+}
+
 #[test]
 fn migration_gives_repeated_ids_distinct_and_stable_candidates() {
     let dir = tempfile::tempdir().unwrap();
@@ -1147,14 +1212,182 @@ fn export_keeps_upload_paths_without_disk_content_like_common_form() {
     assert_eq!(req["auth_value"], "");
     assert_eq!(req["headers"], "");
     assert_eq!(req["params"], "token=");
-    // Como em `Formulário`, os campos do upload mantêm texto e caminho sem ler o disco.
+    // Como em `Formulário`, o valor do campo sensível sai vazio e os caminhos ficam, sem ler o disco.
     assert_eq!(
         req["upload"],
-        doc["collections"][0]["requests"][0]["upload"]
+        json!({
+            "type": "multipart",
+            "fields": [
+                {"type": "text", "name": "password", "value": ""},
+                {"type": "file", "name": "anexo", "path": file_path.to_string_lossy()}
+            ]
+        })
     );
     let serialized = sanitized.document.to_string();
+    assert!(!serialized.contains("valor-do-campo"));
     assert!(!serialized.contains("CONTEUDO-DISCO-NAO-EXPORTAR"));
     assert!(serialized.contains(&*file_path.to_string_lossy()));
+    assert_eq!(sanitized.stripped_count, 4);
+}
+
+#[test]
+fn export_clears_sensitive_text_fields_in_multipart_upload() {
+    let upload = json!({
+        "type": "multipart",
+        "fields": [
+            {"type": "text", "name": "password", "value": "sintetico-senha"},
+            {"type": "text", "name": "api_key", "value": "sintetico-chave"},
+            {"type": "text", "name": "chave", "value": "sintetico-regra"},
+            {"type": "text", "name": "publico", "value": "visivel"}
+        ]
+    });
+    let request = json!({
+        "id": "r1",
+        "auth_type": "API key na URL",
+        "auth_name": "chave",
+        "upload": upload
+    });
+    let doc = json!({
+        "version": 2,
+        "collections": [{"id": "c", "requests": [request]}],
+        "drafts": [{"id": "d", "request": request}]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    for pointer in [
+        "/collections/0/requests/0/upload",
+        "/drafts/0/request/upload",
+    ] {
+        let fields = export.document.pointer(pointer).unwrap()["fields"]
+            .as_array()
+            .unwrap();
+        for (index, name) in ["password", "api_key", "chave"].into_iter().enumerate() {
+            assert_eq!(fields[index]["name"], name);
+            assert_eq!(fields[index]["value"], "");
+        }
+        assert_eq!(fields[3]["name"], "publico");
+        assert_eq!(fields[3]["value"], "visivel");
+    }
+    // Três campos sensíveis por requisição e por rascunho.
+    assert_eq!(export.stripped_count, 6);
+}
+
+#[test]
+fn export_preserves_references_and_variable_only_text_in_upload() {
+    let doc = json!({
+        "version": 2,
+        "collections": [{
+            "id": "c",
+            "requests": [{
+                "id": "r",
+                "upload": {
+                    "type": "multipart",
+                    "fields": [
+                        {"type": "text", "name": "password",
+                         "value": "myhttp-secret://env/CI_TOKEN"},
+                        {"type": "text", "name": "token",
+                         "value": "Bearer myhttp-secret://env/OTHER"},
+                        {"type": "text", "name": "api_key", "value": "{{token}}"},
+                        {"type": "text", "name": "secret", "value": "{{ a }} {{ b }}"},
+                        {"type": "text", "name": "senha", "value": "prefixo-{{token}}"},
+                        {"type": "text", "name": "passwd", "value": ""}
+                    ]
+                }
+            }]
+        }]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    let fields = export.document["collections"][0]["requests"][0]["upload"]["fields"]
+        .as_array()
+        .unwrap();
+    assert_eq!(fields[0]["value"], "myhttp-secret://env/CI_TOKEN");
+    assert_eq!(fields[1]["value"], "Bearer myhttp-secret://env/OTHER");
+    assert_eq!(fields[2]["value"], "{{token}}");
+    assert_eq!(fields[3]["value"], "{{ a }} {{ b }}");
+    assert_eq!(fields[4]["value"], "");
+    assert_eq!(fields[5]["value"], "");
+    assert_eq!(export.stripped_count, 1);
+    assert_eq!(export.preserved_references, 2);
+}
+
+#[test]
+fn export_keeps_upload_file_fields_and_non_sensitive_text_unchanged() {
+    let doc = json!({
+        "version": 2,
+        "collections": [{
+            "id": "c",
+            "requests": [
+                {
+                    "id": "multipart",
+                    "upload": {
+                        "type": "multipart",
+                        "fields": [
+                            {"type": "text", "name": "descricao", "value": "sintetico-visivel"},
+                            {"type": "file", "name": "password",
+                             "path": "/tmp/sintetico-password.bin",
+                             "file_name": "segredo.bin",
+                             "content_type": "application/octet-stream"},
+                            {"type": "file", "name": "anexo", "path": "/tmp/anexo.bin"}
+                        ]
+                    }
+                },
+                {
+                    "id": "single",
+                    "upload": {"type": "file", "path": "/tmp/sintetico-unico.bin"}
+                }
+            ]
+        }]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    assert_eq!(export.document, doc);
+    assert_eq!(export.stripped_count, 0);
+    assert_eq!(export.preserved_references, 0);
+}
+
+#[test]
+fn export_sanitization_does_not_mutate_source_upload_workspace() {
+    let doc = json!({
+        "version": 2,
+        "collections": [{
+            "id": "c",
+            "requests": [{
+                "id": "r",
+                "upload": {
+                    "type": "multipart",
+                    "fields": [
+                        {"type": "text", "name": "password", "value": "sintetico-original"},
+                        {"type": "file", "name": "anexo", "path": "/tmp/a.bin"}
+                    ]
+                }
+            }]
+        }],
+        "drafts": [{
+            "id": "d",
+            "request": {
+                "upload": {
+                    "type": "multipart",
+                    "fields": [
+                        {"type": "text", "name": "token", "value": "sintetico-rascunho"}
+                    ]
+                }
+            }
+        }]
+    });
+    let original = doc.clone();
+
+    let export = sanitize_workspace_for_export(&doc);
+    assert_eq!(doc, original);
+    assert_eq!(
+        export.document["collections"][0]["requests"][0]["upload"]["fields"][0]["value"],
+        ""
+    );
+    assert_eq!(
+        export.document["drafts"][0]["request"]["upload"]["fields"][0]["value"],
+        ""
+    );
+    assert_eq!(export.stripped_count, 2);
 }
 
 #[test]
