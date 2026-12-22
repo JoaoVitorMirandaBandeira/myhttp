@@ -33,6 +33,7 @@ fn scoped() -> (TempDir, Store) {
 fn screen(store: &Store) -> Screen {
     Screen {
         environment: store.workspace().environments.first().map(env_form),
+        environment_slot: Some(0),
         scopes: Vec::new(),
     }
 }
@@ -169,6 +170,46 @@ fn a_saved_invalid_name_only_blocks_the_requests_that_use_it() {
         .save_environment(Some(0), &form, Active::Keep)
         .unwrap_err();
     assert!(error.contains("Nome de variável inválido"), "{error}");
+}
+
+#[test]
+fn a_name_saved_in_another_environment_does_not_release_a_new_one() {
+    let (_dir, mut store) = scoped();
+    let mut next = store.workspace().clone();
+    let mut other = next.environments[0].clone();
+    other.id = "e2".into();
+    other.name = "Outro".into();
+    other.variables.insert("a\"b".into(), "x".into());
+    next.environments.push(other);
+    store.write(next).unwrap();
+
+    // O nome está salvo só no segundo ambiente; digitado no primeiro, é novo e recusado.
+    let mut typed = screen(&store);
+    typed
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(Variable {
+            name: "a\"b".into(),
+            value: "y".into(),
+            enabled: true,
+            secret: false,
+        });
+    let error = refusal(&store, &tab(&store, 0), &typed);
+    assert!(
+        error.detail.contains("Nome de variável inválido"),
+        "{}",
+        error.detail
+    );
+
+    // Na tela do segundo, o nome é salvo e a requisição que não o usa segue.
+    let second = Screen {
+        environment: store.workspace().environments.get(1).map(env_form),
+        environment_slot: Some(1),
+        scopes: Vec::new(),
+    };
+    assert!(store.prepare(&tab(&store, 0), &second).is_ok());
 }
 
 #[test]
