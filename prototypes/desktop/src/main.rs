@@ -1,4 +1,5 @@
 mod auth;
+mod auth_response;
 mod body;
 mod demo;
 mod dialog;

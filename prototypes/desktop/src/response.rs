@@ -2,17 +2,17 @@ use std::{sync::LazyLock, time::Duration};
 
 use gpui_kit::component::Sizable;
 use gpui_kit::{base::ToggleGroup, component::spinner::Spinner, prelude::*, *};
-use myhttp_core::{AuthType, PreparedRequest};
 use myhttp_transport::CancelHandle;
 use regex::Regex;
 
 use crate::{
     HttpMethod, Icon, IconName, RequestTab, TabKey, Workbench, action,
+    auth_response::{AuthContext, contextualize, describe_auth},
     body::size_label,
     demo::{Exchange, SendError, simulate_prepared},
-    environments::{EnvironmentPopup, mask_token},
+    environments::EnvironmentPopup,
     live_http,
-    store::{EffectiveAuth, auth_label},
+    store::PreparedSend,
     tab_button,
     theme::*,
 };
@@ -32,7 +32,8 @@ pub enum ResponseView {
 pub enum ResponseState {
     Idle,
     Sending(PendingSend),
-    Complete(Exchange, SendContext),
+    /// Em 401 e 403, o contexto e o ambiente usado no envio.
+    Complete(Exchange, Option<(Box<AuthContext>, Option<usize>)>),
     Error(SendError),
     Cancelled,
 }
@@ -46,17 +47,6 @@ impl Drop for PendingSend {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
-}
-
-enum SendMode {
-    Simulated(Result<Exchange, SendError>),
-    Http(Result<PreparedRequest, SendError>),
-}
-
-pub struct SendContext {
-    environment: Option<usize>,
-    environment_name: SharedString,
-    authorization: String,
 }
 
 pub struct HistoryEntry {
@@ -97,29 +87,8 @@ impl Workbench {
                 }
                 error
             });
-        let authorization = match &prepared {
-            Ok(request) => self
-                .store
-                .scopes(
-                    draft.slot,
-                    draft.collection_id.as_deref(),
-                    draft.base.as_ref(),
-                    &screen,
-                )
-                .map(|scopes| describe_auth(request, &scopes.rule(draft.auth.kind)))
-                .unwrap_or_default(),
-            Err(_) => String::new(),
-        };
-        let mode = if self.live_http {
-            SendMode::Http(prepared)
-        } else {
-            SendMode::Simulated(prepared.and_then(|request| simulate_prepared(&request)))
-        };
-        let send_context = SendContext {
-            environment: self.active_environment,
-            environment_name: environment_name.clone(),
-            authorization,
-        };
+        let live_http = self.live_http;
+        let environment_id = self.active_environment;
         let mut history = HistoryEntry {
             request: id,
             method: draft.method.clone(),
@@ -131,30 +100,50 @@ impl Workbench {
         let cancel = CancelHandle::new();
         let request_cancel = cancel.clone();
         let task = cx.spawn(async move |view, cx| {
-            let outcome = match mode {
-                SendMode::Simulated(result) => {
+            let outcome = async {
+                if !live_http {
                     cx.background_executor()
                         .timer(Duration::from_millis(650))
                         .await;
-                    result
                 }
-                SendMode::Http(Ok(request)) => {
+                let PreparedSend {
+                    request,
+                    auth,
+                    credentials,
+                } = prepared?;
+                let authorization = describe_auth(&request, &auth);
+                let exchange = if live_http {
                     cx.background_executor()
                         .spawn(live_http::send(request, request_cancel))
-                        .await
-                }
-                SendMode::Http(Err(error)) => Err(error),
-            };
+                        .await?
+                } else {
+                    simulate_prepared(&request)?
+                };
+                let environment = history.environment.clone();
+                let response = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let context =
+                            contextualize(&exchange, &authorization, &environment, &credentials);
+                        (exchange, context.map(Box::new))
+                    })
+                    .await;
+                Ok(response)
+            }
+            .await;
             let _ = view.update(cx, |this, cx| {
                 history.at = chrono::Local::now().format("%T").to_string();
-                history.status = outcome.as_ref().ok().map(|response| response.status);
+                history.status = outcome.as_ref().ok().map(|(exchange, _)| exchange.status);
                 this.history.push_front(history);
                 this.history.truncate(30);
                 let draft = &mut this.drafts[id];
                 draft.response_tab = ResponseTab::Body;
                 draft.response_view = ResponseView::Pretty;
                 draft.response = match outcome {
-                    Ok(exchange) => ResponseState::Complete(exchange, send_context),
+                    Ok((exchange, context)) => ResponseState::Complete(
+                        exchange,
+                        context.map(|context| (context, environment_id)),
+                    ),
                     Err(error) => ResponseState::Error(error),
                 };
                 cx.notify();
@@ -269,7 +258,7 @@ impl Workbench {
                     .child("Resposta"),
             );
         let mut panel = div().size_full().min_h_0().min_w_0().flex().flex_col();
-        if let ResponseState::Complete(exchange, send) = &draft.response {
+        if let ResponseState::Complete(exchange, auth) = &draft.response {
             heading = heading
                 .child(
                     tab_button(
@@ -334,8 +323,8 @@ impl Workbench {
                         .child(size_label(exchange.body_len() as u64)),
                 );
             panel = panel.child(heading);
-            if matches!(exchange.status, 401 | 403) {
-                panel = panel.child(self.auth_banner(send, cx));
+            if let Some((auth, environment)) = auth {
+                panel = panel.child(auth_banner(auth, *environment, cx));
             }
             return panel.child(match draft.response_tab {
                 ResponseTab::Body => self
@@ -408,62 +397,6 @@ impl Workbench {
             }
             ResponseState::Complete(..) => unreachable!(),
         })
-    }
-
-    fn auth_banner(&self, send: &SendContext, cx: &Context<Self>) -> Div {
-        let environment = send.environment;
-        let btn = |id, label| {
-            action(id)
-                .h(px(28.))
-                .px_3()
-                .flex_none()
-                .border_1()
-                .border_color(rgb(DANGER_BANNER_BORDER))
-                .text_color(rgb(DANGER_BANNER_TEXT))
-                .child(label)
-        };
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .mx_5()
-            .mt_3()
-            .px_3()
-            .py(px(10.))
-            .flex_none()
-            .rounded(px(8.))
-            .bg(rgb(DANGER_BANNER_BG))
-            .border_1()
-            .border_color(rgb(DANGER_BANNER_BORDER))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(150.))
-                    .line_height(px(18.))
-                    .child(format!(
-                        "Enviado com o ambiente \"{}\" usando {}.",
-                        send.environment_name, send.authorization
-                    )),
-            )
-            .child(
-                btn("open-sent-environment", "Abrir ambiente").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if let Some(id) = environment {
-                            this.open_tab(TabKey::Environment(id), cx);
-                        } else {
-                            this.environment_popup = Some(EnvironmentPopup::Menu);
-                            cx.notify();
-                        }
-                    },
-                )),
-            )
-            .child(
-                btn("show-sent-auth", "Ver autorização").on_click(cx.listener(|this, _, _, cx| {
-                    this.draft_mut().request_tab = RequestTab::Auth;
-                    cx.notify();
-                })),
-            )
     }
 
     fn response_body(&self, exchange: &Exchange, view: ResponseView, cx: &Context<Self>) -> Div {
@@ -647,25 +580,78 @@ impl Workbench {
     }
 }
 
-/// Que autorização foi enviada e de onde veio, sem a credencial.
-fn describe_auth(request: &PreparedRequest, rule: &EffectiveAuth) -> String {
-    let header = request
-        .headers
-        .iter()
-        .find(|(name, _)| name == "authorization")
-        .and_then(|(_, value)| value.to_str().ok());
-    let origin = &rule.origin;
-    match (rule.kind, header) {
-        (AuthType::Bearer, Some(header)) => format!(
-            "Bearer {} (origem: {origin})",
-            mask_token(header.strip_prefix("Bearer ").unwrap_or(header))
-        ),
-        (AuthType::None | AuthType::Inherit, Some(_)) => {
-            "o cabeçalho Authorization informado na requisição".to_owned()
-        }
-        (AuthType::None | AuthType::Inherit, None) => "nenhuma autenticação".to_owned(),
-        (kind, _) => format!("{} (origem: {origin})", auth_label(kind)),
-    }
+fn auth_banner(
+    auth: &AuthContext,
+    environment: Option<usize>,
+    cx: &Context<Workbench>,
+) -> Stateful<Div> {
+    let btn = |id, label| {
+        action(id)
+            .h(px(28.))
+            .px_3()
+            .flex_none()
+            .border_1()
+            .border_color(rgb(DANGER_BANNER_BORDER))
+            .text_color(rgb(DANGER_BANNER_TEXT))
+            .child(label)
+    };
+    div()
+        .id("response-auth-context")
+        .flex()
+        .flex_col()
+        .gap_1()
+        .mx_5()
+        .mt_3()
+        .px_3()
+        .py_2()
+        .flex_none()
+        .max_h(relative(0.35))
+        .overflow_y_scroll()
+        .rounded(px(8.))
+        .bg(rgb(DANGER_BANNER_BG))
+        .border_1()
+        .border_color(rgb(DANGER_BANNER_BORDER))
+        .text_color(rgb(DANGER_BANNER_TEXT))
+        .text_size(px(12.))
+        .when_some(auth.message.as_ref(), |panel, message| {
+            panel.child(div().child(format!("Mensagem do servidor: {message}")))
+        })
+        .child(div().child(format!(
+            "Regra de autenticação: {} · Ambiente: {}",
+            auth.authorization, auth.environment
+        )))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .flex_none()
+                .child(
+                    btn("open-sent-environment", "Abrir ambiente").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(id) = environment {
+                                this.open_tab(TabKey::Environment(id), cx);
+                            } else {
+                                this.environment_popup = Some(EnvironmentPopup::Menu);
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    btn("show-sent-auth", "Ver autorização").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.draft_mut().request_tab = RequestTab::Auth;
+                            cx.notify();
+                        },
+                    )),
+                ),
+        )
+        .children(
+            auth.challenges
+                .iter()
+                .map(|challenge| div().child(format!("WWW-Authenticate: {challenge}"))),
+        )
 }
 
 fn icon_button(id: &'static str, label: &'static str, icon: IconName) -> gpui_kit::base::Button {
@@ -735,36 +721,4 @@ fn json_line(line: &str) -> StyledText {
         )
     });
     StyledText::new(line.to_owned()).with_highlights(highlights)
-}
-
-#[cfg(test)]
-mod tests {
-    // Importação nominal: o `test` do GPUI esconderia o atributo padrão.
-    use super::{AuthType, EffectiveAuth, PreparedRequest, describe_auth};
-
-    #[test]
-    fn the_sent_authorization_is_described_without_the_credential() {
-        let mut request = PreparedRequest {
-            method: http::Method::GET,
-            url: "http://localhost/".parse().unwrap(),
-            headers: vec![(
-                http::header::AUTHORIZATION,
-                http::HeaderValue::from_static("Bearer segredo-completo"),
-            )],
-            body: None,
-        };
-        let mut rule = EffectiveAuth {
-            kind: AuthType::Bearer,
-            origin: "Pasta Contas".into(),
-            node: None,
-        };
-        let text = describe_auth(&request, &rule);
-        assert!(text.contains("Pasta Contas"), "{text}");
-        assert!(!text.contains("segredo-completo"), "{text}");
-
-        rule.kind = AuthType::None;
-        assert!(describe_auth(&request, &rule).contains("informado na requisição"));
-        request.headers.clear();
-        assert_eq!(describe_auth(&request, &rule), "nenhuma autenticação");
-    }
 }

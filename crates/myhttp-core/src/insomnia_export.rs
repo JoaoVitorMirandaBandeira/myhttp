@@ -11,6 +11,7 @@ use regex::Captures;
 use serde_json::{Map, Value, json};
 
 use crate::import::FOLDER_SEP;
+use crate::pairs::read_pair_lines;
 use crate::template::{BRACES, outside_tags};
 use crate::workspace::{
     AuthType, BodyType, Collection, Folder, Request, Variables, Workspace, new_id,
@@ -435,26 +436,15 @@ impl Export {
         Value::Object(data)
     }
 
-    /// Linhas `nome<separador>valor`; o prefixo `# ` marca as desativadas.
     fn rows(&mut self, text: &str, separator: char) -> Vec<Value> {
         let mut rows = Vec::new();
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            let disabled = line.strip_prefix("# ");
-            let Some((name, value)) = disabled
-                .unwrap_or(line)
-                .split_once(separator)
-                .filter(|(name, _)| !name.trim().is_empty())
-            else {
+        for line in read_pair_lines(text, separator) {
+            if line.name.is_empty() {
                 self.lose(ExportLoss::IncompatibleLines);
                 continue;
-            };
-            let value = if separator == ':' {
-                value.trim_start()
-            } else {
-                value
-            };
-            let mut row = json!({"name": self.text(name.trim()), "value": self.text(value)});
-            if disabled.is_some() {
+            }
+            let mut row = json!({"name": self.text(line.name), "value": self.text(line.value)});
+            if !line.enabled {
                 row["disabled"] = Value::Bool(true);
             }
             rows.push(row);
@@ -479,12 +469,9 @@ impl Export {
 
 /// O tipo do corpo vem do cabeçalho, salvo quando mudaria a leitura do texto.
 fn text_mime_type(headers: &str) -> &str {
-    let declared = headers.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("content-type")
-            .then(|| value.trim())
-    });
+    let declared = read_pair_lines(headers, ':')
+        .find(|line| line.enabled && line.name.eq_ignore_ascii_case("content-type"))
+        .map(|line| line.value.trim());
     let structured = [
         "application/json",
         "application/x-www-form-urlencoded",
