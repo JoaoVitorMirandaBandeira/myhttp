@@ -1,6 +1,7 @@
 mod alert;
 mod client;
 mod config;
+mod cookies;
 mod error;
 mod proxy;
 mod response;
@@ -12,6 +13,7 @@ pub use config::{
     DEFAULT_MAX_REDIRECTS, DEFAULT_PREVIEW_BYTES, DEFAULT_TIMEOUT, ProxyAuth, ProxyOptions,
     RedirectPolicy, TlsOptions, TransportOptions,
 };
+pub use cookies::{CookieInfo, CookieJar};
 pub use error::{ErrorKind, TransportError};
 pub use response::{HttpResponse, HttpVersion, RedirectHop, ResponsePreview, ResponseTiming};
 pub use runtime::{HttpRuntime, InFlightRequest};

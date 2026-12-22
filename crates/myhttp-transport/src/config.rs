@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::cookies::CookieJar;
+
 /// Timeout padrão para estabelecer a conexão TCP/TLS.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout padrão para toda a troca HTTP (incluindo redirecionamentos e leitura do corpo).
@@ -161,6 +163,8 @@ pub struct TransportOptions {
     pub redirect_policy: RedirectPolicy,
     pub tls: TlsOptions,
     pub proxy: Option<ProxyOptions>,
+    /// Jar do workspace; sem ele nenhum cookie é guardado nem acrescentado.
+    pub cookie_jar: Option<CookieJar>,
 }
 
 impl Default for TransportOptions {
@@ -172,6 +176,7 @@ impl Default for TransportOptions {
             redirect_policy: RedirectPolicy::None,
             tls: TlsOptions::default(),
             proxy: None,
+            cookie_jar: None,
         }
     }
 }

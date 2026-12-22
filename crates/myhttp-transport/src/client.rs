@@ -105,10 +105,22 @@ impl TransportClient {
                 ));
             }
 
+            // Os cookies do jar valem só para este salto e não entram em `headers`.
+            let jar = self
+                .options
+                .cookie_jar
+                .as_ref()
+                .filter(|_| host_header_matches(&headers, &current_url));
+            let hop_headers = jar.filter(|jar| jar.is_enabled()).map(|jar| {
+                let mut hop_headers = headers.clone();
+                jar.apply(&current_url, &mut hop_headers);
+                hop_headers
+            });
+
             let (hyper_req, via_http_proxy) = build_hyper_request(
                 &method,
                 &current_url,
-                &headers,
+                hop_headers.as_deref().unwrap_or(&headers),
                 body.as_deref(),
                 self.proxy.as_deref(),
             )?;
@@ -121,6 +133,9 @@ impl TransportClient {
             let status = response.status().as_u16();
             if via_http_proxy && status == 407 {
                 return Err(TransportError::proxy_auth_refused());
+            }
+            if let Some(jar) = jar {
+                jar.store_response(&current_url, response.headers());
             }
 
             if let RedirectPolicy::Follow { max_redirects } = self.options.redirect_policy
@@ -373,6 +388,23 @@ fn same_origin(left: &Url, right: &Url) -> bool {
     left.scheme() == right.scheme()
         && left.host_str() == right.host_str()
         && left.port_or_known_default() == right.port_or_known_default()
+}
+
+/// Indica se todo `Host` manual aponta para o host de `url`, ignorando a porta. Um `Host`
+/// inválido conta como diferente.
+fn host_header_matches(headers: &[(HeaderName, HeaderValue)], url: &Url) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name == http::header::HOST)
+        .all(|(_, value)| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|text| text.parse::<http::uri::Authority>().ok())
+                // `url::Host` normaliza maiúsculas e a escrita do IPv6.
+                .and_then(|authority| url::Host::parse(authority.host()).ok())
+                .is_some_and(|host| url.host_str() == Some(host.to_string().as_str()))
+        })
 }
 
 fn strip_sensitive_headers(headers: &mut Vec<(HeaderName, HeaderValue)>) {

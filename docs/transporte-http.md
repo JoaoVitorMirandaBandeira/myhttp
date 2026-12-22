@@ -14,7 +14,7 @@ Este documento registra a avaliação técnica da issue `#2` (`[P0-02]`) e a evo
 | **TLS, CAs e mTLS** | OpenSSL/GnuTLS do sistema | `rustls` ou `native-tls` | `rustls` (`ring`) + `rustls-native-certs`, verificação estrita habilitada por padrão, CAs adicionais em DER e identidade mTLS de cliente (`TlsOptions` / `ClientIdentity`) |
 | **Categorização de erros** | Mensagem livre do `stderr` do `curl` | `reqwest::Error` agrupa parte das causas sem granularidade uniforme de TLS/DNS/proxy | `ErrorKind` estruturado (`invalid_request`, `dns`, `connect`, `proxy`, `tls`, `timeout`, `cancelled`, `redirect_limit`, `body_too_large`, `protocol`) sem vazar credenciais |
 | **Thread da interface** | Thread Python bloqueada esperando subprocesso | Requer runtime Tokio próprio | `HttpRuntime` encapsula Tokio multi-thread e expõe `spawn_send` não bloqueante (`InFlightRequest`) e `send_blocking` |
-| **Evolução para `#19` (cookies, proxy, mTLS)** | Flags de CLI acopladas ao `curl` | Cookies/proxy embutidos, mTLS mais rígido na configuração por requisição | Proxy HTTP explícito, CAs adicionais e mTLS entregues no transporte; cookie jar isolado por workspace permanece desacoplado |
+| **Evolução para `#19` (cookies, proxy, mTLS)** | Flags de CLI acopladas ao `curl` | Cookies/proxy embutidos, mTLS mais rígido na configuração por requisição | Proxy HTTP explícito, CAs adicionais, mTLS e cookie jar isolado por workspace entregues no transporte |
 
 ## Decisão
 
@@ -48,9 +48,31 @@ Motivações principais:
 
 ### Limites atuais
 - Apenas proxy HTTP explícito (`http://host:porta`) com autenticação Basic opcional é suportado; proxies HTTPS, SOCKS4/SOCKS5, PAC/WPAD, descoberta automática do sistema/variáveis de ambiente e esquemas como Digest/NTLM/Kerberos no proxy ficam fora.
-- Certificados adicionais, cadeia mTLS e chave privada devem ser fornecidos já decodificados em DER (conversão de PEM/PKCS#12, desbloqueio de chaves protegidas por senha, persistência local, cookie jar por workspace, flags de CLI e controles de interface pertencem às demais camadas).
+- Certificados adicionais, cadeia mTLS e chave privada devem ser fornecidos já decodificados em DER (conversão de PEM/PKCS#12, desbloqueio de chaves protegidas por senha, persistência local, flags de CLI e controles de interface pertencem às demais camadas).
 - As exceções `no_proxy` avaliam host exato, sufixo de domínio e IP exato (sem blocos CIDR, portas por regra ou curinga global).
 - Em `http` via proxy, todo `407` é atribuído ao proxy, mesmo que ele apenas repasse um `407` do destino; outras respostas geradas pelo proxy (por exemplo, `502`) chegam como `HttpResponse`, pois o protocolo não permite distingui-las.
+
+## Cookie jar por workspace (`#19`)
+
+### O que existe no transporte
+- **Desativado por padrão**: sem `TransportOptions::cookie_jar`, nenhum cookie é guardado nem acrescentado.
+- **Isolamento**: `CookieJar` pertence a quem o criou e não há estado global; cada workspace cria o seu. Clonar compartilha o mesmo conteúdo, inclusive entre clientes.
+- **Regras**: domínio, caminho, expiração e interpretação de `Set-Cookie` vêm do crate `cookie_store`. Além delas, `Secure` só é enviado por `https`, mesmo em loopback.
+- **Sufixos públicos**: o `cookie_store` recusa `Domain=com.br` somente quando recebe a lista de sufixos, e não traz nenhuma embutida.
+  - `CookieJar::with_public_suffix_list(texto)` recebe o conteúdo de `public_suffix_list.dat` e aceita cookies para domínios superiores, menos os sufixos da lista.
+  - `CookieJar::new()` (sem lista) falha fechado: `Domain` igual ao host vira cookie só daquele host, e qualquer outro `Domain` é recusado. Cookies não são compartilhados com subdomínios.
+- **Envio e recepção**: valem em cada salto de redirecionamento. O `Set-Cookie` das respostas é guardado, inclusive o de respostas 3xx (seguidas ou não), e os cookies do destino são acrescentados. Uma resposta `407` do proxy HTTP não é guardada.
+- **`Host` manual**: se o host dele difere do host da URL do salto (sem diferenciar maiúsculas e ignorando a porta) ou é inválido, o jar não envia nem guarda cookies nesse salto.
+- **Precedência**: um `Cookie` escrito na requisição vence os cookies de mesmo nome do jar, e tudo é enviado num único cabeçalho `Cookie`, marcado como sensível. Sem jar, ou com ele desativado, os cabeçalhos manuais seguem como foram escritos. A remoção do `Cookie` manual ao mudar de origem continua.
+- **Ações**: `list` (domínio, caminho, nome, expiração, se é só do host, `Secure`, `HttpOnly`), `remove`, `clear` e `set_enabled`. Desativado, o jar não envia nem guarda, mas mantém o conteúdo. O valor só sai pelo método `value`; `Debug` do jar e a listagem não o contêm.
+- **Persistência**: `to_json` e `load_json`. Cookies de sessão e expirados são descartados; a leitura substitui o conteúdo e reaplica as regras do jar de destino (sem lista, cookies de domínio são descartados). O estado ativado/desativado e a lista de sufixos não são serializados.
+
+### Limites atuais
+- O JSON contém os valores em texto claro. Quem gravar deve tratá-lo como segredo, com permissão restrita, e **nunca** dentro do workspace, para não entrar em exportações.
+- Cookies são isolados por jar, domínio e caminho, não por porta nem por esquema (salvo `Secure`).
+- Uma resposta `http` consegue criar ou sobrescrever cookies `Secure`, e os prefixos `__Host-`/`__Secure-` e o atributo `SameSite` não são aplicados.
+- Não há limite de quantidade nem de tamanho de cookies no jar.
+- `HttpResponse` preserva os cabeçalhos recebidos, então seu `Debug` ainda mostra os valores de `Set-Cookie`, com ou sem jar.
 
 ## Cobertura de verificação
 
@@ -62,6 +84,7 @@ A suíte de integração em `crates/myhttp-transport/tests/transport.rs` e `crat
 - mTLS em HTTP/1.1 e HTTP/2, direto e via proxy: certificado aceito, ausente ou de outra CA (`ErrorKind::Tls`), e falha imediata na criação do cliente com chave privada inválida ou trocada;
 - Redação de chave privada e credencial do proxy em `Debug` das opções e marcação sensível do cabeçalho `Proxy-Authorization`;
 - Cabeçalhos repetidos na requisição e na resposta (`Set-Cookie`, `WWW-Authenticate`);
+- Cookie jar: isolamento entre jars e padrão sem jar, caminho, domínio alheio, sufixo público com e sem lista, expiração, `Secure` em `http`, redirecionamentos, precedência do `Cookie` manual, desativar/reativar, apagar, ida e volta em JSON e `Debug` sem valores (domínios fictícios passam por um proxy em loopback);
 - Redirecionamentos desativados por padrão, seguimento com registro de saltos, conversão `POST` → `GET` em `303`, remoção de `Authorization` em cross-origin e detecção de loop (`ErrorKind::RedirectLimit`);
 - Timeout (`ErrorKind::Timeout`), cancelamento prévio e em voo (`ErrorKind::Cancelled`) sem bloquear a thread chamadora;
 - Limite de corpo por `Content-Length` e por streaming chunked (`ErrorKind::BodyTooLarge`), além de `HEAD` sem corpo;
