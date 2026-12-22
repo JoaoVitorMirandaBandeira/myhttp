@@ -13,7 +13,7 @@ use std::{
 use http::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
 use myhttp_core::{
     AuthType, BodyType, Collection, Environment, PrepareError, PreparedRequest, Request, Scope,
-    Upload, UploadField, Workspace, read_pair_lines,
+    Upload, UploadField, Workspace, is_variable_name, read_pair_lines,
 };
 use myhttp_secrets::is_sensitive_variable_name;
 use regex::{Captures, Regex};
@@ -586,41 +586,96 @@ impl Scopes {
     /// Todas as variáveis definidas nos escopos da requisição, na precedência do envio,
     /// com a origem vencedora e o valor mascarado quando for segredo.
     pub fn available(&self) -> Vec<UsedVariable> {
+        self.available_matching(Some(&self.request), "")
+    }
+
+    /// Como `available`, mas só com os nomes que contêm o filtro e mascarando conforme a
+    /// requisição informada, como ela está na tela.
+    pub fn available_matching(&self, request: Option<&Request>, query: &str) -> Vec<UsedVariable> {
+        let query = query.trim().to_lowercase();
         let mut names: Vec<&str> = self
             .definitions()
             .map(|(name, _)| name.as_str())
-            .filter(|name| !name.is_empty())
+            .filter(|name| {
+                !name.is_empty()
+                    && is_variable_name(name)
+                    && (query.is_empty() || name.to_lowercase().contains(&query))
+            })
             .collect();
         names.sort_unstable();
         names.dedup();
         if names.is_empty() {
             return Vec::new();
         }
-        let masked = self.values(true, None);
-        let sensitive = self.sensitive(None);
+        let effective = request.map(|request| {
+            let mut effective = request.clone();
+            let (_, _, auth_value) = self.auth(request);
+            effective.auth_value = auth_value;
+            effective
+        });
+        let masked = self.values_for(true, effective.as_ref(), Some(&names));
+        let sensitive = self.sensitive(effective.as_ref());
+        let mut origins = self.origins(&names);
         names
             .into_iter()
             .filter_map(|name| {
-                let mut probe = blank(&self.request);
-                probe.url = "http://localhost/".to_owned();
-                probe.body_type = BodyType::Text;
-                probe.body = format!("{{{{{name}}}}}");
-                let workspace = self.with(probe);
-                let inspection = workspace.inspect(PREVIEW_ID).ok()?;
-                let (&winner, others) = inspection.variables.get(name)?.split_first()?;
+                let (origin, overrides) = origins.remove(name)?;
                 Some(UsedVariable {
                     name: name.to_owned(),
                     value: masked.get(name).cloned().unwrap_or_default(),
                     sensitive: sensitive.contains(name),
-                    origin: self.label(winner).0,
-                    overrides: others.iter().map(|&scope| self.label(scope).0).collect(),
+                    origin,
+                    overrides,
                 })
+            })
+            .collect()
+    }
+
+    /// Precedência e origens de todos os nomes numa única inspeção do núcleo. Os valores
+    /// são neutralizados para que uma referência ausente ou circular não esconda o nome.
+    fn origins(&self, names: &[&str]) -> HashMap<String, (String, Vec<String>)> {
+        let mut scopes = self.clone();
+        for variables in scopes.variable_maps() {
+            for value in variables.values_mut() {
+                *value = "x".to_owned();
+            }
+        }
+        let mut probe = blank(&scopes.request);
+        probe.url = "http://localhost/".to_owned();
+        probe.body_type = BodyType::Text;
+        probe.body = names.iter().map(|name| format!("{{{{{name}}}}}")).collect();
+        let workspace = scopes.with(probe);
+        let Ok(inspection) = workspace.inspect(PREVIEW_ID) else {
+            return HashMap::new();
+        };
+        inspection
+            .variables
+            .into_iter()
+            .filter_map(|(name, scopes)| {
+                let (&winner, others) = scopes.split_first()?;
+                Some((
+                    name.to_owned(),
+                    (
+                        self.label(winner).0,
+                        others.iter().map(|&scope| self.label(scope).0).collect(),
+                    ),
+                ))
             })
             .collect()
     }
 
     /// Valor final de cada variável que resolve, para destacar e prever o texto na tela.
     pub fn values(&self, masked: bool, request: Option<&Request>) -> HashMap<String, String> {
+        self.values_for(masked, request, None)
+    }
+
+    /// Como `values`, mas resolvendo só os nomes pedidos quando há um filtro.
+    fn values_for(
+        &self,
+        masked: bool,
+        request: Option<&Request>,
+        only: Option<&[&str]>,
+    ) -> HashMap<String, String> {
         let mut scopes = self.clone();
         let sensitive = if masked {
             self.sensitive(request)
@@ -637,7 +692,10 @@ impl Scopes {
                 }
             }
         }
-        let names: HashSet<String> = scopes.definitions().map(|(name, _)| name.clone()).collect();
+        let names: HashSet<String> = match only {
+            Some(only) => only.iter().map(|name| (*name).to_owned()).collect(),
+            None => scopes.definitions().map(|(name, _)| name.clone()).collect(),
+        };
         // O corpo de texto é o único campo que o núcleo devolve sem codificar.
         let mut probe = blank(&scopes.request);
         probe.url = "http://localhost/".to_owned();

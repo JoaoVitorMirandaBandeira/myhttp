@@ -2,10 +2,16 @@
 //! cabeçalho e valores comuns de `Accept` e `Content-Type`.
 
 use gpui_kit::{
-    component::input::{Enter, Escape, IndentInline, InputState, MoveDown, MoveUp},
+    component::input::{
+        Enter, Escape, IndentInline, InputState, MoveDown, MoveEnd, MoveHome, MoveLeft, MoveRight,
+        MoveToEnd, MoveToEndOfLine, MoveToNextWord, MoveToPreviousWord, MoveToStart,
+        MoveToStartOfLine, MoveUp, SelectAll, SelectToEnd, SelectToEndOfLine, SelectToNextWordEnd,
+        SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine,
+    },
     prelude::*,
     *,
 };
+use myhttp_core::is_variable_name;
 
 use crate::{
     TabKey, Workbench,
@@ -76,8 +82,15 @@ pub fn variable_fragment(text: &str, cursor: usize) -> Option<VariableFragment> 
     }
     let tail = &text[cursor..];
     let end = match tail.find("}}") {
-        Some(close) if !tail[..close].contains("{{") => cursor + close + 2,
-        _ => cursor,
+        Some(close) => {
+            let candidate = format!("{}{}", typed, &tail[..close]);
+            if is_variable_name(candidate.trim()) {
+                cursor + close + 2
+            } else {
+                cursor
+            }
+        }
+        None => cursor,
     };
     Some(VariableFragment {
         start,
@@ -179,6 +192,7 @@ struct OpenCompletion {
     kind: CompletionKind,
     suggestions: Vec<Suggestion>,
     selected: usize,
+    cursor: usize,
 }
 
 #[derive(Default)]
@@ -242,6 +256,72 @@ pub fn input_with_completion<E: IntoElement + 'static>(
                 cx.stop_propagation();
             }
         }))
+        .capture_action(cx.listener(move |this, _: &MoveLeft, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
+        .capture_action(cx.listener(move |this, _: &MoveRight, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
+        .capture_action(cx.listener(move |this, _: &MoveHome, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
+        .capture_action(cx.listener(move |this, _: &MoveEnd, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
+        .capture_action(cx.listener(move |this, _: &MoveToStart, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
+        .capture_action(cx.listener(move |this, _: &MoveToEnd, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
+        .capture_action(
+            cx.listener(move |this, _: &MoveToStartOfLine, _window, cx| {
+                this.completion_close_for(id, cx);
+            }),
+        )
+        .capture_action(cx.listener(move |this, _: &MoveToEndOfLine, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
+        .capture_action(
+            cx.listener(move |this, _: &MoveToPreviousWord, _window, cx| {
+                this.completion_close_for(id, cx);
+            }),
+        )
+        .capture_action(cx.listener(move |this, _: &MoveToNextWord, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
+        .capture_action(cx.listener(move |this, _: &SelectAll, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
+        .capture_action(cx.listener(move |this, _: &SelectToStart, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
+        .capture_action(cx.listener(move |this, _: &SelectToEnd, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
+        .capture_action(
+            cx.listener(move |this, _: &SelectToStartOfLine, _window, cx| {
+                this.completion_close_for(id, cx);
+            }),
+        )
+        .capture_action(
+            cx.listener(move |this, _: &SelectToEndOfLine, _window, cx| {
+                this.completion_close_for(id, cx);
+            }),
+        )
+        .capture_action(
+            cx.listener(move |this, _: &SelectToPreviousWordStart, _window, cx| {
+                this.completion_close_for(id, cx);
+            }),
+        )
+        .capture_action(
+            cx.listener(move |this, _: &SelectToNextWordEnd, _window, cx| {
+                this.completion_close_for(id, cx);
+            }),
+        )
+        .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
+            this.completion_close_for(id, cx);
+        }))
         .child(child)
 }
 
@@ -260,16 +340,36 @@ impl Workbench {
             .ok()
     }
 
-    fn variable_suggestions(&self, target: VariableTarget, cx: &App) -> Vec<Suggestion> {
-        let scopes = match target {
-            VariableTarget::Request(id) => self.request_scopes(id, cx),
-            VariableTarget::Scope(id) => self.scope_scopes(id, cx),
+    fn variable_suggestions(
+        &self,
+        target: VariableTarget,
+        query: &str,
+        cx: &App,
+    ) -> Vec<Suggestion> {
+        let (scopes, request) = match target {
+            VariableTarget::Request(id) => {
+                let Some(scopes) = self.request_scopes(id, cx) else {
+                    return Vec::new();
+                };
+                let request = self.drafts[id]
+                    .edit(cx)
+                    .ok()
+                    .and_then(|edit| self.store.edited(&edit).ok());
+                (scopes, request)
+            }
+            VariableTarget::Scope(id) => {
+                let Some(scopes) = self.scope_scopes(id, cx) else {
+                    return Vec::new();
+                };
+                (scopes, None)
+            }
         };
-        let Some(scopes) = scopes else {
-            return Vec::new();
+        let variables = if request.is_none() && query.is_empty() {
+            scopes.available()
+        } else {
+            scopes.available_matching(request.as_ref(), query)
         };
-        scopes
-            .available()
+        filter_items(&variables, query, |variable| variable.name.as_str())
             .into_iter()
             .map(|variable: UsedVariable| Suggestion {
                 label: variable.name,
@@ -297,11 +397,13 @@ impl Workbench {
             }
             return;
         }
+        let cursor = input.read(cx).cursor();
         self.completion.open = Some(OpenCompletion {
             input: input.clone(),
             kind,
             suggestions,
             selected: 0,
+            cursor,
         });
         self.completion.scroll.scroll_to_item(0);
         cx.notify();
@@ -360,28 +462,38 @@ impl Workbench {
         }
         let input = open.input.clone();
         let kind = open.kind;
+        let opened_cursor = open.cursor;
         let Some(suggestion) = open.suggestions.get(open.selected).cloned() else {
             self.completion.open = None;
             cx.notify();
-            return true;
+            return false;
         };
-        self.completion.open = None;
         let text = input.read(cx).value().to_string();
         let cursor = input.read(cx).cursor();
+        if cursor != opened_cursor {
+            self.completion.open = None;
+            cx.notify();
+            return false;
+        }
         match kind {
             CompletionKind::Variable => {
-                if let Some(edit) = apply_variable(&text, cursor, &suggestion.label) {
-                    let inserted = format!("{}{}{}", "{{", suggestion.label, "}}");
-                    input.update(cx, |state, cx| {
-                        state.set_selected_range(edit.range.clone(), cx);
-                        state.replace(inserted, window, cx);
-                        state.set_selected_range(edit.cursor..edit.cursor, cx);
-                    });
-                }
+                let Some(edit) = apply_variable(&text, cursor, &suggestion.label) else {
+                    self.completion.open = None;
+                    cx.notify();
+                    return false;
+                };
+                self.completion.open = None;
+                let inserted = format!("{}{}{}", "{{", suggestion.label, "}}");
+                input.update(cx, |state, cx| {
+                    state.set_selected_range(edit.range.clone(), cx);
+                    state.replace(inserted, window, cx);
+                    state.set_selected_range(edit.cursor..edit.cursor, cx);
+                });
             }
             CompletionKind::Text => {
                 let len = text.len();
                 let label = suggestion.label.clone();
+                self.completion.open = None;
                 input.update(cx, |state, cx| {
                     state.set_selected_range(0..len, cx);
                     state.replace(label.clone(), window, cx);
@@ -435,9 +547,8 @@ impl Workbench {
             }
             return;
         };
-        let all = self.variable_suggestions(target, cx);
-        let filtered = filter_items(&all, &fragment.query, |item| &item.label);
-        self.set_completion(input, CompletionKind::Variable, filtered, cx);
+        let suggestions = self.variable_suggestions(target, &fragment.query, cx);
+        self.set_completion(input, CompletionKind::Variable, suggestions, cx);
     }
 
     pub fn completion_variables_changed(
@@ -474,28 +585,12 @@ impl Workbench {
             (state.value().to_string(), state.cursor())
         };
         if let Some(fragment) = variable_fragment(&text, cursor) {
-            let all = self.variable_suggestions(VariableTarget::Request(request), cx);
-            let filtered = filter_items(&all, &fragment.query, |item| &item.label);
-            self.set_completion(input, CompletionKind::Variable, filtered, cx);
+            let suggestions =
+                self.variable_suggestions(VariableTarget::Request(request), &fragment.query, cx);
+            self.set_completion(input, CompletionKind::Variable, suggestions, cx);
             return;
         }
-        let query = text.trim();
-        let suggestions = if query.is_empty()
-            || HEADER_NAMES
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(query))
-        {
-            Vec::new()
-        } else {
-            filter_strs(&HEADER_NAMES, query)
-                .into_iter()
-                .map(|label| Suggestion {
-                    label: label.to_owned(),
-                    value: None,
-                    origin: None,
-                })
-                .collect()
-        };
+        let suggestions = header_suggestions(&HEADER_NAMES, &text);
         self.set_completion(input, CompletionKind::Text, suggestions, cx);
     }
 
@@ -511,9 +606,9 @@ impl Workbench {
             (state.value().to_string(), state.cursor())
         };
         if let Some(fragment) = variable_fragment(&text, cursor) {
-            let all = self.variable_suggestions(VariableTarget::Request(request), cx);
-            let filtered = filter_items(&all, &fragment.query, |item| &item.label);
-            self.set_completion(input, CompletionKind::Variable, filtered, cx);
+            let suggestions =
+                self.variable_suggestions(VariableTarget::Request(request), &fragment.query, cx);
+            self.set_completion(input, CompletionKind::Variable, suggestions, cx);
             return;
         }
         let key_text = key.read(cx).value().to_string();
@@ -530,6 +625,22 @@ impl Workbench {
         }
         let width = px(360.).min((window.viewport_size().width - px(16.)).max(px(200.)));
         let is_variable = open.kind == CompletionKind::Variable;
+        let gap = px(4.);
+        let max_height = px(236.);
+        let content_height = px(30. * open.suggestions.len() as f32) + px(12.);
+        let available_below = window.viewport_size().height - bounds.bottom() - gap;
+        let available_above = bounds.top() - gap;
+        let (anchor, target_corner, offset_y, height_limit) =
+            if content_height.min(max_height) <= available_below {
+                (Anchor::TopLeft, Anchor::BottomLeft, gap, max_height)
+            } else {
+                (
+                    Anchor::BottomLeft,
+                    Anchor::TopLeft,
+                    -gap,
+                    max_height.min(available_above.max(px(0.))),
+                )
+            };
         let input_id = open.input.entity_id();
         let rows = open
             .suggestions
@@ -597,7 +708,7 @@ impl Workbench {
             .aria_label("Sugestões")
             .occlude()
             .w(width)
-            .max_h(px(236.))
+            .max_h(height_limit)
             .overflow_y_scroll()
             .track_scroll(&self.completion.scroll)
             .p(px(4.))
@@ -616,8 +727,9 @@ impl Workbench {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.completion_dismiss(cx)))
             .children(rows);
         let anchored = anchored()
-            .attach(bounds, Anchor::BottomLeft)
-            .offset(point(px(0.), px(4.)))
+            .anchor(anchor)
+            .attach(bounds, target_corner)
+            .offset(point(px(0.), offset_y))
             .snap_to_window()
             .child(popup);
         Some(deferred(anchored).with_priority(100))
@@ -654,6 +766,26 @@ mod tests {
         assert!(variable_fragment("sem chaves", 5).is_none());
         let inside = text.find("se").unwrap();
         assert_eq!(variable_fragment(text, inside).unwrap().query, "ba");
+    }
+
+    #[test]
+    fn only_absorbs_closing_braces_that_complete_a_valid_variable_name() {
+        // O `}}` do JSON não é o fechamento de uma variável: apagar até ele comeria o resto.
+        let url = r#"https://x/{{/contas?f={"a":{"b":1}}"#;
+        let cursor = url.find("{{").unwrap() + 2;
+        let fragment = variable_fragment(url, cursor).unwrap();
+        assert_eq!(fragment.end, cursor);
+        let edit = apply_variable(url, cursor, "base").unwrap();
+        assert_eq!(edit.text, r#"https://x/{{base}}/contas?f={"a":{"b":1}}"#);
+
+        // `{{ba|se}}` pode ser o nome "base": absorve o fechamento que já está depois.
+        let partial = "{{base}}";
+        let cursor = "{{ba".len();
+        let fragment = variable_fragment(partial, cursor).unwrap();
+        assert_eq!(fragment.end, partial.len());
+        assert_eq!(fragment.query, "ba");
+        let edit = apply_variable(partial, cursor, "baseUrl").unwrap();
+        assert_eq!(edit.text, "{{baseUrl}}");
     }
 
     #[test]
