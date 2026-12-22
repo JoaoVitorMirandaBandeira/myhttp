@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 import urllib.request
 
 from tools import smoke_desktop as sd
@@ -72,6 +73,7 @@ class FakeKeyboardSession:
         self.send_http = send_http
         self.response_error = response_error
         self.typed_url = None
+        self.body_draft = None
         self.frame_byte = 0x11
         self.window_id = "0x300001"
         self.title = sd.EXPECTED_TITLE
@@ -96,16 +98,30 @@ class FakeKeyboardSession:
     def press(self, keystroke, pause_s=0.0):
         self.events.append((self.scale, "press", keystroke))
         self._advance_screen()
-        if keystroke == "ctrl+s":
+        if keystroke == "Tab" and self.body_draft is not None:
+            self.body_draft += "  "
+        elif keystroke == "ctrl+s":
             if self.save_workspace:
                 document = json.loads(self.workspace_path.read_text(encoding="utf-8"))
-                document["collections"][0]["requests"][1]["url"] = self.typed_url or sd.KEYBOARD_NEW_URL
-                if self.mutate_first_on_save:
-                    document["collections"][0]["requests"][0]["url"] = "http://127.0.0.1:9/alterada"
+                if self.body_draft is not None:
+                    document["collections"][0]["requests"][2]["body"] = self.body_draft
+                else:
+                    document["collections"][0]["requests"][1]["url"] = self.typed_url or sd.KEYBOARD_NEW_URL
+                    if self.mutate_first_on_save:
+                        document["collections"][0]["requests"][0]["url"] = "http://127.0.0.1:9/alterada"
                 sd.write_private_json(self.workspace_path, document)
         elif keystroke == "ctrl+Return":
             self.sent = True
-            if self.send_http and self.typed_url:
+            if self.send_http and self.body_draft is not None:
+                origin = urllib.parse.urlsplit(self.typed_url or sd.KEYBOARD_NEW_URL)
+                body_url = f"{origin.scheme}://{origin.netloc}{sd.KEYBOARD_BODY_PATH}"
+                body_request = urllib.request.Request(
+                    body_url, data=self.body_draft.encode("utf-8"), method="POST"
+                )
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(body_request, timeout=5) as response:
+                    response.read()
+            elif self.send_http and self.typed_url:
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 with opener.open(self.typed_url, timeout=5) as response:
                     response.read()
@@ -113,6 +129,10 @@ class FakeKeyboardSession:
     def type_text(self, text, delay_ms=sd.KEYBOARD_TYPE_DELAY_MS, pause_s=0.0):
         self.events.append((self.scale, "type", text))
         self._advance_screen()
+        if text == sd.KEYBOARD_BODY_PREFIX:
+            self.body_draft = text
+        elif self.body_draft is not None:
+            self.body_draft += text
         if text.startswith("http://127.0.0.1:"):
             self.typed_url = text
         if self.mutate_on_type and text.startswith("http://127.0.0.1:"):
@@ -286,8 +306,15 @@ class SuiteTests(unittest.TestCase):
                 events = [event[1:] for event in driver.events if event[0] == scale]
                 self.assertIn(("press", "ctrl+k"), events)
                 self.assertIn(("type", sd.KEYBOARD_FILTER), events)
+                self.assertIn(("type", sd.KEYBOARD_BODY_FILTER), events)
                 self.assertIn(("press", "Return"), events)
-                self.assertEqual(events.count(("press", "Tab")), sd.KEYBOARD_URL_TABS)
+                self.assertEqual(
+                    events.count(("press", "Tab")),
+                    sd.KEYBOARD_URL_TABS + sd.KEYBOARD_BODY_TAB_TABS
+                    + sd.KEYBOARD_BODY_EDITOR_TABS + 1,
+                )
+                self.assertIn(("type", sd.KEYBOARD_BODY_PREFIX), events)
+                self.assertIn(("type", sd.KEYBOARD_BODY_MARKER), events)
                 self.assertIn(("press", "space"), events)
                 self.assertIn(("press", "ctrl+a"), events)
                 self.assertIn(("type", new_url), events)
@@ -306,6 +333,16 @@ class SuiteTests(unittest.TestCase):
                 self.assertTrue(stages["resposta"]["details"]["response_observed"])
                 self.assertTrue(stages["resposta"]["details"]["success_bg_absent_before_send"])
                 self.assertGreater(stages["resposta"]["details"]["success_bg_pixels"], 0)
+                self.assertTrue(stages["corpo-salvo"]["details"]["body_saved"])
+                self.assertTrue(stages["corpo-salvo"]["details"]["body_indented"])
+                self.assertEqual(stages["corpo-salvo"]["details"]["saved_body"], sd.KEYBOARD_BODY_SAVED)
+                self.assertEqual(stages["corpo-salvo"]["details"]["body_tab_tabs"], sd.KEYBOARD_BODY_TAB_TABS)
+                self.assertEqual(stages["corpo-salvo"]["details"]["body_editor_tabs"], sd.KEYBOARD_BODY_EDITOR_TABS)
+                self.assertEqual(stages["corpo-enviado"]["details"]["server_received_path"], sd.KEYBOARD_BODY_PATH)
+                self.assertEqual(stages["corpo-enviado"]["details"]["server_method"], "POST")
+                self.assertEqual(stages["corpo-enviado"]["details"]["server_body"], sd.KEYBOARD_BODY_SAVED)
+                self.assertTrue(stages["corpo-enviado"]["details"]["server_body_matches_saved"])
+                self.assertTrue(stages["corpo-enviado"]["details"]["body_has_no_extra_newline"])
 
     def test_keyboard_fails_when_response_screen_changes_to_error_instead_of_success(self):
         original_min = sd.KEYBOARD_RESPONSE_MIN_S
@@ -383,10 +420,16 @@ class SuiteTests(unittest.TestCase):
     def test_keyboard_workspace_filter_selects_only_second_request(self):
         doc = sd.make_keyboard_workspace("http://127.0.0.1:12345")
         requests = doc["collections"][0]["requests"]
-        self.assertEqual(len(requests), 2)
+        self.assertEqual(len(requests), 3)
         self.assertNotIn(sd.KEYBOARD_FILTER, requests[0]["name"].lower())
         self.assertNotIn(sd.KEYBOARD_FILTER, requests[0]["url"].lower())
         self.assertIn(sd.KEYBOARD_FILTER, requests[1]["url"].lower())
+        self.assertEqual(requests[2]["method"], "POST")
+        self.assertEqual(requests[2]["body_type"], "JSON")
+        for field in ("name", "url"):
+            self.assertIn(sd.KEYBOARD_BODY_FILTER, requests[2][field].lower())
+            self.assertNotIn(sd.KEYBOARD_BODY_FILTER, requests[1][field].lower())
+            self.assertNotIn(sd.KEYBOARD_FILTER, requests[2][field].lower())
 
     def test_keyboard_fails_when_save_changes_first_request(self):
         with tempfile.TemporaryDirectory() as directory:
