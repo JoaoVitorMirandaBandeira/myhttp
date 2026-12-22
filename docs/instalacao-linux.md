@@ -33,7 +33,7 @@ Procure **myhttp** no menu de aplicativos ou execute `myhttp-desktop`. O pacote 
 | `/usr/bin/myhttp-desktop` | executável |
 | `/usr/share/applications/myhttp-desktop.desktop` | entrada de menu |
 | `/usr/share/pixmaps/myhttp-desktop.png` | ícone |
-| `/usr/share/doc/myhttp-desktop/` | este guia, inventário e aviso de licença |
+| `/usr/share/doc/myhttp-desktop/` | `instalacao-linux.md` (este guia), `dependencias.md` (inventário), `licencas.md` (textos das licenças das dependências) e `copyright` (licença MIT do myhttp) |
 
 A janela precisa de um driver Vulkan e, para abrir e salvar arquivos, do portal do ambiente de trabalho. O apt instala os pacotes recomendados por padrão; não use `--no-install-recommends` em um computador de uso normal.
 
@@ -96,8 +96,8 @@ Com o mesmo binário, o mesmo repositório, as mesmas ferramentas e o mesmo `SOU
 ## Distribuição
 
 - **Versão:** vem de `prototypes/desktop/Cargo.toml`. Para lançar uma nova, altere o campo `version`, atualize o `Cargo.lock` do protótipo e acione o workflow. O workflow não publica lançamentos.
-- **Inventário:** gerado a cada pacote a partir do `cargo metadata`, com versão e licença declarada de cada crate. Não inclui os textos das licenças, que a redistribuição pode exigir.
-- **Licença do projeto:** pendente de decisão do dono do projeto.
-- **Responsável por lançamentos:** pendente de decisão do dono do projeto. Até lá, o campo `Maintainer` do pacote tem um endereço inválido de propósito.
+- **Inventário:** gerado a cada pacote a partir do `cargo metadata`, com versão e licença declarada de cada crate. Os textos das licenças ficam em `licencas.md` no pacote, agrupados sem repetição, e os crates sem arquivo de texto aparecem com a licença declarada.
+- **Licença do projeto:** MIT, declarada nos crates e em `LICENSE` na raiz; o texto da MIT também acompanha o `copyright` do pacote.
+- **Responsável por lançamentos:** JoaoVitorMirandaBandeira, também no campo `Maintainer` do pacote (`JoaoVitorMirandaBandeira <JoaoVitorMirandaBandeira@users.noreply.github.com>`).
 
 Em um contêiner Ubuntu 24.04 limpo, o workflow confere instalação, arquivos, entrada de menu, bibliotecas e remoção, e valida no Xvfb com driver Vulkan de software e D-Bus próprio: abrir a janela, buscar, editar, salvar e enviar pelo teclado; importar um comando cURL colado no campo de URL; atualizar o pacote por cima com o apt preservando o workspace byte a byte; e salvar um workspace v1 como v2 com backup `.v1.bak`, restaurá-lo e abri-lo de novo. A escolha de arquivo pelo portal (`Importar…`) e o uso em uma sessão gráfica real com hardware continuam sem validação automatizada.
