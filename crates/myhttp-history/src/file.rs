@@ -33,9 +33,11 @@ impl Store {
 
     pub(crate) fn prune(&mut self, now_ms: u64) {
         let max_age = self.retention.max_age.as_millis();
+        let recorded = |entry: &Entry| entry.recorded_at_ms.unwrap_or(entry.at_ms);
         self.entries
-            .retain(|entry| u128::from(now_ms.saturating_sub(entry.at_ms)) <= max_age);
-        self.entries.sort_by_key(|entry| (entry.at_ms, entry.id));
+            .retain(|entry| u128::from(now_ms.saturating_sub(recorded(entry))) <= max_age);
+        self.entries
+            .sort_by_key(|entry| (recorded(entry), entry.id));
         let excess = self
             .entries
             .len()

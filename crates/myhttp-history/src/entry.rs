@@ -19,6 +19,8 @@ pub struct Entry {
     pub id: u64,
     /// Momento do envio, em milissegundos desde 1970.
     pub at_ms: u64,
+    /// Momento do registro, usado pela retenção. `None` em entradas gravadas antes deste campo.
+    pub(crate) recorded_at_ms: Option<u64>,
     pub collection_id: String,
     pub collection_name: String,
     pub request_id: String,
@@ -110,6 +112,12 @@ impl Entry {
         let mut sent = masked.clone();
         sent.url = redactor.redact_text(url);
 
+        let marked = mark_implicit_query(&masked.url);
+        let implicit_query = marked.is_some();
+        if let Some(url) = marked {
+            masked.url = url;
+        }
+
         // Como regras de API key no topo do documento, os nomes que vêm de variável e resolvem
         // para um parâmetro sensível são esvaziados pela própria limpeza.
         let hidden: Vec<Value> = sensitive_variable_params(execution, &original, &masked)
@@ -132,6 +140,9 @@ impl Entry {
         let mut copy: Request = serde_json::from_value(requests[0].take())
             .map_err(|_: serde_json::Error| HistoryError::Encode)?;
         restore_variables(&mut copy, &masked);
+        if implicit_query {
+            copy.url = copy.url.replacen('?', "&", 1);
+        }
         // Se a URL enviada ainda revela um segredo, fica a do workspace, com `{{variaveis}}`.
         let known = known_secrets(execution);
         let reveals = |url: &str| hides_secret(url, redactor) || hides_secret(url, &known);
@@ -156,6 +167,7 @@ impl Entry {
         Ok(Self {
             id: 0,
             at_ms,
+            recorded_at_ms: None,
             collection_id: collection.id.clone(),
             collection_name: redactor.redact_text(&collection.name),
             request_id: request.id.clone(),
@@ -175,6 +187,21 @@ impl Entry {
             request: copy,
         })
     }
+}
+
+/// Em `{{base}}&a=1` o `?` vem da variável. Devolve a URL com o primeiro `&` marcado como início
+/// da query, para a limpeza percorrê-la.
+fn mark_implicit_query(url: &str) -> Option<String> {
+    let address = url.split('#').next()?;
+    if !address.trim_start().starts_with("{{") || address.contains('?') {
+        return None;
+    }
+    let (head, rest) = address.split_at(address.find('&')?);
+    // Em `{{esquema}}://usuario:se&nha@host` o `&` é da senha, que precisa sair inteira.
+    let in_password = head.split_once("://").is_some_and(|(_, authority)| {
+        !authority.contains('/') && rest.split('/').next().is_some_and(|end| end.contains('@'))
+    });
+    (!in_password).then(|| url.replacen('&', "?", 1))
 }
 
 /// Nomes de parâmetro escritos com `{{variaveis}}`, em `params` ou na URL, que no envio viram um

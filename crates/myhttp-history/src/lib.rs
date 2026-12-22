@@ -121,16 +121,17 @@ impl History {
         Self { path: path.into() }
     }
 
-    /// Registra um envio e devolve o ID da entrada. `now` é o momento do registro, usado pela
-    /// retenção: uma entrada que já passou da idade máxima não fica. O `redactor` deve conhecer os
-    /// segredos resolvidos para o envio.
+    /// Registra um envio e devolve o ID da entrada. `now` é o momento do registro, do qual a
+    /// retenção conta a idade e a ordem de descarte. O `redactor` deve conhecer os segredos
+    /// resolvidos para o envio.
     pub fn record(
         &self,
         execution: Execution<'_>,
         redactor: &Redactor,
         now: SystemTime,
     ) -> Result<u64, HistoryError> {
-        let entry = Entry::new(execution, redactor, millis(execution.sent_at))?;
+        let mut entry = Entry::new(execution, redactor, millis(execution.sent_at))?;
+        entry.recorded_at_ms = Some(millis(now));
         file::update(&self.path, |store| {
             let id = store.push(entry);
             store.prune(millis(now));

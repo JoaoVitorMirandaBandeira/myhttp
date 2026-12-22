@@ -767,6 +767,107 @@ fn retencao_usa_o_momento_do_registro_e_nao_o_do_envio() {
 }
 
 #[test]
+fn query_que_comeca_na_variavel_base_e_limpa() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.json");
+    let history = History::new(&path);
+    let collection = collection(
+        "c",
+        json!({"variables": {
+            "base": "https://api.example.com/itens?limit=10",
+            "parametro": "access_token"
+        }}),
+    );
+    let sent = "https://api.example.com/itens?limit=10&access_token=sintetico-enviado";
+
+    for (saved, draft) in [
+        (
+            "{{base}}&{{parametro}}=sintetico-1",
+            "{{base}}&{{parametro}}=",
+        ),
+        (
+            "{{base}}&{{parametro}}=sintetico-2#/rota?x=1",
+            "{{base}}&{{parametro}}=#/rota?x=1",
+        ),
+        ("{{base}}&pagina=1", "{{base}}&pagina=1"),
+        // O `&` da senha não inicia uma query: a credencial da autoridade sai inteira.
+        (
+            "{{esquema}}://usuario:sintetico&resto@example.invalid/a",
+            "{{esquema}}://example.invalid/a",
+        ),
+    ] {
+        let request = request(json!({ "url": saved }));
+        history
+            .record(
+                Execution {
+                    collection: &collection,
+                    request: &request,
+                    environment: None,
+                    url: sent,
+                    sent_at: at(1),
+                    outcome: response(200),
+                    duration: Duration::ZERO,
+                },
+                &Redactor::default(),
+                at(1),
+            )
+            .unwrap();
+        let entry = entries(&history).remove(0);
+        assert_eq!(entry.draft().url, draft);
+        assert_eq!(entry.redacted, saved != draft);
+    }
+    assert!(!fs::read_to_string(&path).unwrap().contains("sintetico"));
+}
+
+#[test]
+fn idade_e_descarte_contam_do_registro_e_entrada_antiga_do_envio() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.json");
+    let history = History::new(&path);
+    let collection = collection("c", json!({}));
+    let request = request(json!({}));
+    let send = |sent_at: SystemTime, now: SystemTime| {
+        history
+            .record(
+                Execution {
+                    collection: &collection,
+                    request: &request,
+                    environment: None,
+                    url: &request.url,
+                    sent_at,
+                    outcome: response(200),
+                    duration: Duration::ZERO,
+                },
+                &Redactor::default(),
+                now,
+            )
+            .unwrap()
+    };
+    let retention = |max_entries| Retention {
+        max_entries,
+        max_age: DAY,
+    };
+    history.set_retention(retention(1), at(0)).unwrap();
+
+    // Enviada há mais que a idade máxima, mas registrada agora.
+    let first = send(at(0), at(0) + 2 * DAY);
+    assert_eq!(ids(&history), [first]);
+    // Enviada antes da primeira e registrada depois: sai a primeira.
+    let second = send(at(0) - DAY, at(1) + 2 * DAY);
+    assert_eq!(ids(&history), [second]);
+
+    // Sem o campo, como nos arquivos antigos, vale o momento do envio.
+    let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let fields = file["entries"][0].as_object_mut().unwrap();
+    assert!(fields.remove("recorded_at_ms").is_some());
+    fs::write(&path, file.to_string()).unwrap();
+    history
+        .set_retention(retention(1), at(1) + 2 * DAY)
+        .unwrap();
+    assert!(entries(&history).is_empty());
+}
+
+#[test]
 fn arquivo_corrompido_ou_de_outra_versao_nao_e_sobrescrito() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("h.json");

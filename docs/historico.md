@@ -2,7 +2,7 @@
 
 O crate `myhttp-history` guarda um arquivo JSON por workspace, separado dele, no caminho informado por quem chama. O arquivo tem permissão `0600`, é gravado de forma atômica sob bloqueio e, se estiver corrompido ou em outra versão, gera erro e não é alterado.
 
-**Entrada:** momento do envio, coleção, requisição, ambiente (ID e nome), método, URL enviada, status ou categoria do erro, duração, tamanho e versão HTTP. Filtros por coleção, método, status e erro se combinam. A retenção (padrão: 500 entradas e 30 dias) fica no arquivo e vale a cada gravação, inclusive nas limpezas; sem gravações, entradas vencidas continuam listadas. A idade vai do envio até o momento da gravação (no registro, o `now` de `record`, que pode ser posterior ao `sent_at`). A limpeza é total, por coleção ou por entrada.
+**Entrada:** momento do envio, coleção, requisição, ambiente (ID e nome), método, URL enviada, status ou categoria do erro, duração, tamanho e versão HTTP. Filtros por coleção, método, status e erro se combinam. A retenção (padrão: 500 entradas e 30 dias) fica no arquivo e vale a cada gravação, inclusive nas limpezas; sem gravações, entradas vencidas continuam listadas. A idade conta do momento do registro. A limpeza é total, por coleção ou por entrada.
 
 **Para repetir:** `Entry::draft()` devolve a requisição do workspace, limpa e sem ID, para revisão. Aplicá-la como rascunho cria outra requisição e preserva a original. Nada é enviado. Quem repete pode comparar `environment_id` com o ambiente ativo e avisar se mudou; o histórico não emite o aviso. `None` indica envio sem ambiente ou entrada anterior ao campo.
 
