@@ -83,7 +83,7 @@ Motivações principais:
 - **Arquivos**: abertos e medidos antes da conexão e lidos em blocos de 64 KiB. `Content-Length` e `Transfer-Encoding` manuais são substituídos pelo tamanho medido.
 - **Erros de arquivo**: `TransportError::file_error()` devolve o caminho e o motivo (`NotFound`, `PermissionDenied`, `NotRegularFile`, `SizeChanged`, `Unreadable`), com `ErrorKind::InvalidRequest`. Só arquivos regulares são aceitos (ligações simbólicas são seguidas). Se o arquivo encolher ou crescer durante o envio, a requisição falha com `SizeChanged`.
 - **Cancelamento e tempo limite**: os arquivos são fechados ao fim de cada salto, inclusive quando o servidor parou de ler. O tempo limite total (30 s por padrão) inclui o envio.
-- **Redirecionamentos**: quando o corpo é preservado (`307`, `308` e `301`/`302` de métodos que não são `POST`), os arquivos são reabertos e medidos de novo. Quando vira `GET`, o corpo é descartado. As regras entre origens são as mesmas de `send`.
+- **Redirecionamentos**: quando o corpo é preservado (`307`, `308` e `301`/`302` de métodos que não são `POST`), os arquivos são reabertos e medidos de novo só na mesma origem; para outra, a resposta 3xx é devolvida sem seguir. Quando vira `GET`, o corpo é descartado e as regras entre origens são as mesmas de `send`.
 - **Resposta antecipada**: se a resposta chegar inteira antes do fim do envio, o restante é abandonado.
 
 ### Limites atuais

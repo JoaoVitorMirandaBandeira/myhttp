@@ -423,6 +423,91 @@ fn redirects_reopen_the_files_or_drop_the_body() {
 }
 
 #[test]
+fn redirects_to_another_origin_do_not_resend_the_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dados");
+    let log = Log::default();
+    let other = TestServer::http1(recording(&log));
+    let location = format!("{}/fim", other.base_url());
+    let file = path.clone();
+    let server = TestServer::http1(move |req| {
+        let location = location.clone();
+        let file = file.clone();
+        async move {
+            let status: u16 = req.uri().path()[1..].parse().expect("status no caminho");
+            req.into_body().collect().await.expect("ler corpo");
+            // Reabrir o arquivo passaria a falhar.
+            let _ = std::fs::remove_file(&file);
+            Response::builder()
+                .status(status)
+                .header("location", location)
+                .body(full_body(""))
+                .unwrap()
+        }
+    });
+    let client = redirecting_client();
+
+    for (method, status) in [
+        (Method::POST, 307),
+        (Method::POST, 308),
+        (Method::PUT, 301),
+        (Method::PUT, 302),
+    ] {
+        for multipart in [false, true] {
+            std::fs::write(&path, b"segredo").unwrap();
+            let body = if multipart {
+                UploadBody::Multipart(vec![file_field("f", &path)])
+            } else {
+                UploadBody::File(path.clone())
+            };
+            let url = format!("{}/{status}", server.base_url());
+            let request = prepare(method.clone(), &url, vec![], None);
+            let response = upload(&client, &request, &body).unwrap();
+            assert_eq!(response.status, status);
+            assert!(response.redirects.is_empty());
+            assert!(log.lock().unwrap().is_empty());
+        }
+    }
+
+    // Sem o corpo, o redirecionamento é seguido.
+    std::fs::write(&path, b"segredo").unwrap();
+    let url = format!("{}/302", server.base_url());
+    let response = upload(&client, &post(&url), &UploadBody::File(path.clone())).unwrap();
+    assert_eq!(response.status, 200);
+    let received = log.lock().unwrap().pop().unwrap();
+    assert_eq!(received.method, Method::GET);
+    assert!(received.body.is_empty());
+
+    // O envio sem arquivo continua levando o corpo a outra origem.
+    let url = format!("{}/307", server.base_url());
+    let request = prepare(Method::POST, &url, vec![], Some(b"comum"));
+    let response = runtime()
+        .send_blocking(&client, &request, CancelHandle::new())
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(log.lock().unwrap()[0].body, b"comum");
+}
+
+#[test]
+fn head_uploads_are_rejected_before_opening_files_or_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, connections) = connection_counter();
+    let request = prepare(Method::HEAD, &server.base_url(), vec![], None);
+    let missing = dir.path().join("sumiu");
+
+    for body in [
+        UploadBody::File(missing.clone()),
+        UploadBody::Multipart(vec![file_field("f", &missing)]),
+    ] {
+        let error = upload(&default_client(), &request, &body).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidRequest);
+        // Um erro de arquivo indicaria que houve tentativa de abri-lo.
+        assert!(error.file_error().is_none());
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn unusable_files_fail_before_connecting() {
     use std::os::unix::fs::PermissionsExt;
 

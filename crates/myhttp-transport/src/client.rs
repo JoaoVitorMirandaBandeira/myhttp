@@ -82,13 +82,18 @@ impl TransportClient {
     /// Como [`Self::send`], com o corpo lido de arquivos durante o envio.
     ///
     /// `request.body` deve ser `None`. `Content-Length` e, no multipart, `Content-Type` são
-    /// gerados e substituem os informados.
+    /// gerados e substituem os informados. `HEAD` é recusado.
     pub async fn send_upload(
         &self,
         request: &PreparedRequest,
         upload: &UploadBody,
         cancel: CancelHandle,
     ) -> Result<HttpResponse, TransportError> {
+        if request.method == Method::HEAD {
+            return Err(TransportError::invalid_request(
+                "HEAD não tem corpo; use outro método para enviar arquivo ou formulário.",
+            ));
+        }
         if request.body.is_some() {
             return Err(TransportError::invalid_request(
                 "A requisição já tem um corpo; remova-o para enviar arquivo ou formulário.",
@@ -190,11 +195,14 @@ impl TransportClient {
                 jar.store_response(&current_url, response.headers());
             }
 
+            let drops_body =
+                status == 303 || (matches!(status, 301 | 302) && method == Method::POST);
             if let RedirectPolicy::Follow { max_redirects } = self.options.redirect_policy
                 && is_redirect_status(status)
                 && let Some(location) = first_header_str(response.headers(), "location")
-                // Com mTLS, o certificado de cliente não é apresentado a outra origem.
-                && !(self.options.tls.client_identity.is_some()
+                // Outra origem não recebe o certificado de cliente (mTLS) nem os arquivos.
+                && !((self.options.tls.client_identity.is_some()
+                    || (upload.is_some() && !drops_body))
                     && current_url
                         .join(location)
                         .is_ok_and(|next| !same_origin(&current_url, &next)))
@@ -222,7 +230,7 @@ impl TransportClient {
                 if !same_origin(&current_url, &next_url) {
                     strip_sensitive_headers(&mut headers);
                 }
-                if status == 303 || (matches!(status, 301 | 302) && method == Method::POST) {
+                if drops_body {
                     method = Method::GET;
                     body = None;
                     strip_payload_headers(&mut headers);
