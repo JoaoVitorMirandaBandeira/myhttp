@@ -157,7 +157,11 @@ fn an_upload_saved_in_the_file_is_reported_as_omitted() {
     edit.base = Some(request);
     let copied = store.copy_curl(&edit, &screen(&store)).expect("cópia");
     assert!(!copied.command.contains(SECRET), "{}", copied.command);
-    assert!(has(&copied.warnings, "upload"), "{:?}", copied.warnings);
+    assert!(
+        has(&copied.warnings, "ficou fora do comando"),
+        "{:?}",
+        copied.warnings
+    );
 }
 
 #[test]
@@ -225,18 +229,24 @@ fn an_unreadable_scope_still_reports_the_inherited_authentication() {
 }
 
 #[test]
-fn what_the_form_cannot_represent_is_refused_without_a_command() {
+fn disabled_rows_stay_out_of_the_command() {
     let (_dir, store) = plain();
     let mut form = form_at(&store, 0, 0);
-    form.headers = vec![Row {
+    let off = |key: &str| Row {
         enabled: false,
-        ..row("X-A", "1")
-    }];
-    let error = store
-        .copy_curl(&edit(Some((0, 0)), form), &screen(&store))
-        .expect_err("linha desativada");
-    assert!(error.contains("desativada"), "{error}");
+        ..row(key, SECRET)
+    };
+    form.headers = vec![row("X-A", "1"), off("X-Fora")];
+    form.params.push(off("fora"));
+    let copied = copy(&store, form);
+    assert!(copied.command.contains("X-A"), "{}", copied.command);
+    assert!(!copied.command.contains("ora"), "{}", copied.command);
+    assert!(!copied.command.contains(SECRET), "{}", copied.command);
+}
 
+#[test]
+fn what_the_form_cannot_represent_is_refused_without_a_command() {
+    let (_dir, store) = plain();
     let mut form = form_at(&store, 0, 0);
     form.url = "file:///etc/passwd".into();
     form.params = Vec::new();
