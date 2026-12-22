@@ -1658,6 +1658,79 @@ fn redirects_store_and_send_cookies_on_every_hop() {
 }
 
 #[test]
+fn manual_host_for_another_host_leaves_the_jar_out_of_the_hop() {
+    let proxy = TestServer::http1(cookie_handler);
+
+    // O proxy em loopback atende os dois hosts, sem depender de IPv6 na máquina.
+    for (origin, same, different) in [
+        (
+            "http://app.exemplo.com",
+            vec!["app.exemplo.com", "APP.Exemplo.COM:8443"],
+            vec!["outro.exemplo.com", "sub.app.exemplo.com:80", ""],
+        ),
+        (
+            "http://[::1]:8080",
+            vec!["[::1]", "[::1]:9090", "[0:0:0:0:0:0:0:1]:8080"],
+            vec!["[::2]:8080", "localhost:8080"],
+        ),
+    ] {
+        let jar = CookieJar::new();
+        let client = jar_client(&jar, Some(&proxy));
+        let set_url = format!("{origin}/set");
+        define(&client, &set_url, "base=1; Path=/");
+
+        for host in same {
+            let received = exchange(
+                &client,
+                &set_url,
+                vec![("host", host), ("x-set", "igual=2; Path=/")],
+            );
+            assert!(received.contains("base=1"), "envia com Host {host}");
+            assert!(
+                jar.remove(&jar.list()[0].domain, "/", "igual"),
+                "guarda com Host {host}"
+            );
+        }
+
+        for host in different {
+            let received = exchange(
+                &client,
+                &set_url,
+                vec![("host", host), ("x-set", "alheio=3; Path=/")],
+            );
+            assert_eq!(received, "", "não envia com Host {host}");
+            assert_eq!(names(&jar), ["base"], "não guarda com Host {host}");
+            // O `Cookie` manual segue como foi escrito.
+            assert_eq!(
+                exchange(&client, &set_url, vec![("host", host), ("cookie", "m=1")]),
+                "m=1"
+            );
+        }
+    }
+
+    // A regra é reavaliada a cada salto: o mesmo `Host` vale no primeiro e não no segundo.
+    let jar = CookieJar::new();
+    let client = jar_client(&jar, Some(&proxy));
+    define(&client, "http://a.exemplo.com/set", "origem=a; Path=/");
+    define(&client, "http://b.exemplo.com/set", "destino=b; Path=/");
+    let received = exchange(
+        &client,
+        "http://a.exemplo.com/redirect",
+        vec![
+            ("host", "a.exemplo.com"),
+            ("x-set", "primeiro=1; Path=/"),
+            ("x-location", "http://b.exemplo.com/set"),
+        ],
+    );
+    assert_eq!(received, "");
+    assert_eq!(
+        sent(&client, "http://a.exemplo.com/"),
+        "origem=a; primeiro=1"
+    );
+    assert_eq!(sent(&client, "http://b.exemplo.com/"), "destino=b");
+}
+
+#[test]
 fn manual_cookie_takes_precedence_over_the_jar() {
     let server = TestServer::http1(cookie_handler);
     let base = server.base_url();
