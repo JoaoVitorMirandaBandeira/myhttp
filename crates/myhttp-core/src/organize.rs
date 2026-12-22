@@ -118,16 +118,7 @@ impl Workspace {
         collection_id: &str,
         path: impl Into<String>,
     ) -> Result<String, OrganizeError> {
-        // Um caminho já listado, se válido, vale como está: requisições antigas podem citá-lo
-        // com espaços.
-        let mut path = path.into();
-        let normalized = normalize_folder_path(path.as_str())?;
-        let listed = self
-            .list_folders(collection_id)
-            .is_ok_and(|folders| folders.iter().any(|f| f.path == path));
-        if !listed {
-            path = normalized;
-        }
+        let path = self.folder_path(collection_id, path.into())?;
         let col = self.single_collection_index(collection_id)?;
         if self.collections[col].folders.iter().any(|f| f.path == path) {
             return Err(OrganizeError::FolderPathConflict);
@@ -220,7 +211,7 @@ impl Workspace {
         new_index: Option<usize>,
     ) -> Result<(), OrganizeError> {
         let new_parent_path = match new_parent_path {
-            Some(path) => Some(normalize_folder_path(path)?),
+            Some(path) => Some(self.folder_path(target_collection_id, path)?),
             None => None,
         };
         let (src_col, src_idx) = self.single_folder_index(folder_id)?;
@@ -301,7 +292,7 @@ impl Workspace {
         folder: impl Into<String>,
         mut request: Request,
     ) -> Result<String, OrganizeError> {
-        let folder = normalize_folder_field(folder)?;
+        let folder = self.request_folder(collection_id, folder.into())?;
         request.name = normalize_name(request.name.clone())?;
         let col = self.single_collection_index(collection_id)?;
         if request.id.is_empty() {
@@ -343,7 +334,7 @@ impl Workspace {
         folder: impl Into<String>,
         new_index: Option<usize>,
     ) -> Result<(), OrganizeError> {
-        let folder = normalize_folder_field(folder)?;
+        let folder = self.request_folder(target_collection_id, folder.into())?;
         let (src_col, src_idx) = self.single_request_index(request_id)?;
         let dst_col = self.single_collection_index(target_collection_id)?;
         let mut request = self.collections[src_col].requests.remove(src_idx);
@@ -621,6 +612,44 @@ impl Workspace {
             }
         }
         Ok(out)
+    }
+
+    /// Caminho de pasta digitado, sem descartar espaços do que já está listado na coleção: o
+    /// caminho inteiro ou, se não houver, o maior ancestral. O restante é normalizado.
+    fn folder_path(&self, collection_id: &str, path: String) -> Result<String, OrganizeError> {
+        let normalized = normalize_folder_path(path.as_str())?;
+        Ok(self.keep_listed(collection_id, &path).unwrap_or(normalized))
+    }
+
+    /// Como `folder_path`, para a pasta de uma requisição: texto em branco indica a raiz.
+    fn request_folder(&self, collection_id: &str, path: String) -> Result<String, OrganizeError> {
+        if path.trim().is_empty() {
+            return Ok(String::new());
+        }
+        match self.keep_listed(collection_id, &path) {
+            Some(kept) => Ok(kept),
+            None => normalize_folder_field(path),
+        }
+    }
+
+    fn keep_listed(&self, collection_id: &str, path: &str) -> Option<String> {
+        let listed: BTreeSet<String> = self
+            .list_folders(collection_id)
+            .ok()?
+            .into_iter()
+            .map(|folder| folder.path)
+            .collect();
+        if listed.contains(path) {
+            return Some(path.to_owned());
+        }
+        let segments: Vec<&str> = path.split(FOLDER_SEP).collect();
+        (1..segments.len()).rev().find_map(|split| {
+            let (ancestor, rest) = segments.split_at(split);
+            let ancestor = ancestor.join(FOLDER_SEP);
+            let rest: Vec<&str> = rest.iter().map(|segment| segment.trim()).collect();
+            (listed.contains(&ancestor) && rest.iter().all(|segment| !segment.is_empty()))
+                .then(|| format!("{ancestor}{FOLDER_SEP}{}", rest.join(FOLDER_SEP)))
+        })
     }
 
     fn validate_folder_move(

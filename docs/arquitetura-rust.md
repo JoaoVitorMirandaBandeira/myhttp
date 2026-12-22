@@ -47,3 +47,7 @@ Para cada variável vence a última definição nesta ordem crescente de priorid
 Coleção e pasta usam os mesmos campos `auth_type`, `auth_name` e `auth_value` da requisição. Nelas, a ausência de `auth_type` equivale a `Herdar`. A busca começa na requisição e sobe pelas pastas até a coleção. `Nenhuma` interrompe a busca. Sem regra, não se acrescenta credencial. O aplicativo Python rejeita `Herdar`.
 
 A autenticação substitui todos os cabeçalhos de mesmo nome, sem distinguir maiúsculas de minúsculas. A API key na URL substitui todas as ocorrências em `params` e na URL e aparece uma única vez. O nome do parâmetro é comparado após decodificar a URL, distinguindo maiúsculas de minúsculas.
+
+## Limite da separação de credenciais
+
+A migração para o cofre e a exportação sanitizada não alteram o corpo da requisição, porque não há como distinguir credencial de dado. Uma credencial escrita no corpo continua no workspace e no arquivo exportado. Os demais limites estão em [Separação de credenciais](cofre-credenciais.md#limites).

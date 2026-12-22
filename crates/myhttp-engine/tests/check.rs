@@ -151,6 +151,94 @@ fn send_command_executes_loopback_http_and_redacts_secrets() {
 }
 
 #[test]
+fn migrated_headers_are_resolved_when_sending() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    use myhttp_secrets::{MemorySecretStore, SecretRef, SecretStore, apply_workspace_migration};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace.json");
+    let doc = serde_json::json!({
+        "version": 2,
+        "environments": [],
+        "collections": [{"id": "c", "name": "Testes", "variables": {}, "requests": [{
+            "id": "ping", "name": "Ping", "method": "GET",
+            "url": format!("http://{addr}/ping"),
+            "headers": "Authorization: Bearer sintetico-token\nCookie: sessao=sintetico-cookie",
+            "params": "", "body_type": "Nenhum", "body": "",
+            "auth_type": "Nenhuma", "auth_name": "", "auth_value": "", "folder": ""
+        }]}]
+    });
+    std::fs::write(&workspace, doc.to_string()).unwrap();
+
+    let store = MemorySecretStore::new();
+    let outcome = apply_workspace_migration(&workspace, None, &store).unwrap();
+    assert_eq!(outcome.migrated_count, 2);
+
+    // O teste não usa o cofre do sistema: cada referência vira `env` com o valor que foi guardado.
+    let mut migrated: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&workspace).unwrap()).unwrap();
+    let slot = migrated
+        .pointer_mut("/collections/0/requests/0/headers")
+        .unwrap();
+    let mut headers = slot.as_str().unwrap().to_owned();
+    assert!(!headers.contains("sintetico-"));
+    let mut variables = Vec::new();
+    for (index, line) in slot.as_str().unwrap().lines().enumerate() {
+        let reference = line.split_once(": ").unwrap().1;
+        let SecretRef::Keyring { id } = SecretRef::parse(reference).unwrap() else {
+            panic!("referência fora do cofre");
+        };
+        let name = format!("MYHTTP_TEST_HEADER_{index}");
+        headers = headers.replace(reference, &format!("myhttp-secret://env/{name}"));
+        variables.push((name, store.get(&id).unwrap().unwrap().expose().to_owned()));
+    }
+    assert_eq!(variables[0].1, "Bearer sintetico-token");
+    *slot = headers.into();
+    std::fs::write(&workspace, migrated.to_string()).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        let mut reader = BufReader::new(&stream);
+        loop {
+            let start = request.len();
+            let read = reader.read_line(&mut request).unwrap();
+            if read == 0 || &request[start..] == "\r\n" {
+                break;
+            }
+        }
+        // O servidor devolve o token sem o esquema, que também não pode aparecer na saída.
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; eco=sintetico-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        request
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["send", "ping", "--json"])
+        .envs(variables)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = server.join().unwrap();
+    assert!(request.contains("authorization: Bearer sintetico-token\r\n"));
+    assert!(request.contains("cookie: sessao=sintetico-cookie\r\n"));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("[REDACTED]"));
+    assert!(!stdout.contains("sintetico-"));
+}
+
+#[test]
 fn secrets_plan_and_sanitize_export_hide_plaintext_credentials() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../myhttp-core/tests/fixtures/workspace-v1.json");

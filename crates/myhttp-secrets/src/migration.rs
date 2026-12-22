@@ -11,8 +11,11 @@ use serde_json::Value;
 use tempfile::NamedTempFile;
 
 use crate::error::SecretError;
-use crate::redaction::is_sensitive_variable_name;
-use crate::reference::{SecretRef, SecretValue, mask_secret_str};
+use crate::redaction::{
+    API_HEADER_RULE, draft_rule_names, is_header_reference, is_sensitive_header,
+    is_sensitive_variable_name, rule_names, split_header_line,
+};
+use crate::reference::{SECRET_REF_PREFIX, SecretRef, SecretValue, mask_secret_str};
 use crate::store::SecretStore;
 
 /// Localização de um segredo encontrado no workspace antes da migração.
@@ -59,6 +62,18 @@ pub enum SecretLocation {
         request_id: String,
         request_name: String,
         auth_type: String,
+    },
+    RequestHeader {
+        collection_id: String,
+        request_id: String,
+        request_name: String,
+        header: String,
+    },
+    DraftRequestHeader {
+        draft_id: String,
+        request_id: String,
+        request_name: String,
+        header: String,
     },
     EnvironmentVariable {
         environment_id: String,
@@ -109,7 +124,24 @@ pub struct MigrationOutcome {
 struct FoundSecret {
     candidate: MigrationCandidate,
     plaintext: SecretValue,
-    target: String,
+    target: Target,
+}
+
+/// Onde a referência entra no documento.
+struct Target {
+    /// JSON Pointer do campo.
+    pointer: String,
+    /// Em `headers`, a linha cujo valor é trocado; nos demais, o campo inteiro é substituído.
+    header_line: Option<usize>,
+}
+
+impl Target {
+    fn field(pointer: String) -> Self {
+        Self {
+            pointer,
+            header_line: None,
+        }
+    }
 }
 
 /// Inspeciona o workspace em modo somente leitura e monta o plano revisável de migração.
@@ -171,9 +203,17 @@ pub fn apply_workspace_migration(
             store.set(&id, &label, &item.plaintext)?;
             written.push(id);
             let slot = document
-                .pointer_mut(&item.target)
+                .pointer_mut(&item.target.pointer)
                 .ok_or(SecretError::InvalidWorkspace)?;
-            *slot = Value::String(reference.to_string());
+            let reference = reference.to_string();
+            let updated = match item.target.header_line {
+                Some(line) => {
+                    let text = slot.as_str().ok_or(SecretError::InvalidWorkspace)?;
+                    replace_header_value(text, line, &reference)
+                }
+                None => reference,
+            };
+            *slot = Value::String(updated);
         }
 
         if !written.is_empty() {
@@ -258,7 +298,7 @@ impl Scan {
                         raw,
                         id,
                         location,
-                        format!("{path}/variables/{escaped}"),
+                        Target::field(format!("{path}/variables/{escaped}")),
                         format!("Variável sensível `{key}` em texto claro."),
                     )?;
                 }
@@ -280,8 +320,53 @@ impl Scan {
                     raw,
                     id,
                     location,
-                    format!("{path}/auth_value"),
+                    Target::field(format!("{path}/auth_value")),
                     "Credencial de autenticação em texto claro.".into(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Procura credenciais no texto de `headers` de uma requisição, único formato que o envio lê.
+    fn headers(
+        &mut self,
+        request: &Value,
+        path: &str,
+        prefix: &str,
+        inherited: &[String],
+        location: impl Fn(&str) -> SecretLocation,
+    ) -> Result<(), SecretError> {
+        let Some(text) = request["headers"].as_str() else {
+            return Ok(());
+        };
+        let mut custom = inherited.to_vec();
+        if let Some(fields) = request.as_object() {
+            custom.extend(rule_names(fields, API_HEADER_RULE));
+        }
+        for (line, content) in text.split('\n').enumerate() {
+            let Some((name, value)) = split_header_line(content) else {
+                continue;
+            };
+            if name.is_empty() || !is_sensitive_header(name, &custom) {
+                continue;
+            }
+            let id = reserve_unique(
+                &format!("{prefix}:header:{name}"),
+                &mut self.used_candidate_ids,
+            );
+            if is_header_reference(value) {
+                self.already_migrated += 1;
+            } else {
+                self.add(
+                    value,
+                    id,
+                    location(name),
+                    Target {
+                        pointer: format!("{path}/headers"),
+                        header_line: Some(line),
+                    },
+                    format!("Cabeçalho sensível `{name}` em texto claro."),
                 )?;
             }
         }
@@ -293,26 +378,27 @@ impl Scan {
         raw: &str,
         id: String,
         location: SecretLocation,
-        target: String,
+        target: Target,
         reason: String,
     ) -> Result<(), SecretError> {
-        // Uma referência simples deve continuar acompanhando o escopo ativo após a migração.
-        if raw.is_empty()
-            || raw
-                .trim()
-                .strip_prefix("{{")
-                .and_then(|v| v.strip_suffix("}}"))
-                .is_some_and(|key| !key.is_empty() && !key.contains(['{', '}']))
-        {
+        // Com variáveis, o envio precisa continuar expandindo o texto: migram-se as que o formam.
+        // Uma referência no meio do texto iria para o cofre e seria enviada literalmente.
+        if raw.is_empty() || contains_variable(raw) || raw.contains(SECRET_REF_PREFIX) {
             return Ok(());
         }
         let suggested_ref = unique_keyring_ref(&id, &mut self.used_ref_ids)?;
+        // O fim de um cabeçalho pode revelar quase todo um token curto ou a senha em `Basic`.
+        let masked_preview = if target.header_line.is_some() {
+            "••••".to_owned()
+        } else {
+            mask_secret_str(raw)
+        };
         self.found.push(FoundSecret {
             candidate: MigrationCandidate {
                 id,
                 location,
                 suggested_ref,
-                masked_preview: mask_secret_str(raw),
+                masked_preview,
                 reason,
             },
             plaintext: SecretValue::new(raw),
@@ -327,7 +413,15 @@ fn scan_workspace(document: &Value) -> Result<(Vec<FoundSecret>, usize), SecretE
         return Err(SecretError::InvalidWorkspace);
     }
     let mut scan = Scan::default();
+    let collections = document["collections"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     for (ci, collection) in items(&document["collections"]) {
+        let custom_headers: Vec<String> = collection
+            .as_object()
+            .into_iter()
+            .flat_map(|fields| rule_names(fields, API_HEADER_RULE))
+            .collect();
         let col_id = str_or(collection.get("id"), &format!("col-{ci}"));
         let col_name = str_or(collection.get("name"), &col_id);
         let path = format!("/collections/{ci}");
@@ -388,6 +482,18 @@ fn scan_workspace(document: &Value) -> Result<(Vec<FoundSecret>, usize), SecretE
                     key: key.into(),
                 },
             )?;
+            scan.headers(
+                request,
+                &format!("{path}/requests/{ri}"),
+                &format!("req:{req_id}"),
+                &custom_headers,
+                |header| SecretLocation::RequestHeader {
+                    collection_id: col_id.clone(),
+                    request_id: req_id.clone(),
+                    request_name: req_name.clone(),
+                    header: header.into(),
+                },
+            )?;
         }
     }
     for (di, draft) in items(&document["drafts"]) {
@@ -414,6 +520,22 @@ fn scan_workspace(document: &Value) -> Result<(Vec<FoundSecret>, usize), SecretE
                 key: key.into(),
             },
         )?;
+        let custom_headers = draft
+            .as_object()
+            .map(|fields| draft_rule_names(fields, collections, API_HEADER_RULE))
+            .unwrap_or_default();
+        scan.headers(
+            request,
+            &format!("/drafts/{di}/request"),
+            &format!("draft:{draft_id}"),
+            &custom_headers,
+            |header| SecretLocation::DraftRequestHeader {
+                draft_id: draft_id.into(),
+                request_id: req_id.clone(),
+                request_name: req_name.clone(),
+                header: header.into(),
+            },
+        )?;
     }
     for (ei, environment) in items(&document["environments"]) {
         let env_id = str_or(environment.get("id"), &format!("env-{ei}"));
@@ -431,6 +553,31 @@ fn scan_workspace(document: &Value) -> Result<(Vec<FoundSecret>, usize), SecretE
         )?;
     }
     Ok((scan.found, scan.already_migrated))
+}
+
+/// Indica a presença de `{{variável}}`, como o preparo do envio a reconhece.
+fn contains_variable(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (0..bytes.len())
+        .filter(|&start| bytes[start..].starts_with(b"{{"))
+        .any(|start| {
+            let rest = &text[start + 2..];
+            rest.find(['{', '}'])
+                .is_some_and(|end| end > 0 && rest[end..].starts_with("}}"))
+        })
+}
+
+/// Troca só o valor da linha `index`, preservando nome, espaços e quebras de linha.
+fn replace_header_value(text: &str, index: usize, reference: &str) -> String {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    if let Some(line) = lines.get_mut(index)
+        && let Some((name, value)) = line.split_once(':')
+    {
+        let leading = &value[..value.len() - value.trim_start().len()];
+        let trailing = &value[value.trim_end().len()..];
+        *line = format!("{name}:{leading}{reference}{trailing}");
+    }
+    lines.join("\n")
 }
 
 fn items(value: &Value) -> impl Iterator<Item = (usize, &Value)> {

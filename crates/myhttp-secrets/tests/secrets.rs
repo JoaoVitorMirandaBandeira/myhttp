@@ -607,6 +607,230 @@ fn migration_and_export_cover_folder_paths_local_variables_and_drafts() {
 }
 
 #[test]
+fn migration_moves_sensitive_headers_one_by_one_and_preserves_the_text() {
+    let headers = "Authorization: Bearer sintetico-autorizacao\r\nAccept: application/json\r\n# Cookie:  sintetico-desativado \r\nCookie: sintetico-cookie\r\nx-custom: sintetico-pasta\r\nX-Api-Key: {{prefixo}}-{{token}}\r\nProxy-Authorization: Bearer myhttp-secret://env/X\r\nApi-Key:\r\n";
+    let doc = json!({
+        "version": 2,
+        "collections": [{
+            "id": "c",
+            "folders": [{"id": "f", "path": "A", "auth_type": "API key no header", "auth_name": "X-Custom"}],
+            "requests": [{"id": "r", "folder": "A", "headers": headers}]
+        }],
+        "drafts": [{"id": "d", "collection_id": "c",
+            "request": {"id": "r", "headers": "X-CUSTOM: sintetico-rascunho"}}]
+    });
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    std::fs::write(&path, &bytes).unwrap();
+
+    let plan = plan_workspace_migration(&bytes, None).unwrap();
+    let ids: Vec<_> = plan.candidates.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "req:r:header:Authorization",
+            "req:r:header:Cookie",
+            "req:r:header:Cookie-2",
+            "req:r:header:x-custom",
+            "draft:d:header:X-CUSTOM",
+        ]
+    );
+    assert_eq!(plan.already_migrated, 1);
+    assert!(plan.candidates.iter().all(|c| c.masked_preview == "••••"));
+    assert!(!format!("{plan:?}").contains("sintetico-"));
+    assert!(!serde_json::to_string(&plan).unwrap().contains("sintetico-"));
+
+    let store = MemorySecretStore::new();
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+    let stored = |reference: &str| {
+        let SecretRef::Keyring { id } = SecretRef::parse(reference).unwrap() else {
+            panic!("referência fora do cofre");
+        };
+        store.get(&id).unwrap().unwrap().expose().to_owned()
+    };
+    let slot = "/collections/0/requests/0/headers";
+
+    // Aprovar um de dois cabeçalhos de mesmo nome altera só o valor dele.
+    let selected = BTreeSet::from(["req:r:header:Cookie-2".to_owned()]);
+    let outcome = apply_workspace_migration(&path, Some(&selected), &store).unwrap();
+    assert_eq!((outcome.migrated_count, outcome.skipped_count), (1, 4));
+    let partial = read();
+    let text = partial.pointer(slot).unwrap().as_str().unwrap();
+    let reference = text
+        .split('\n')
+        .nth(3)
+        .and_then(|line| line.strip_prefix("Cookie: "))
+        .and_then(|value| value.strip_suffix('\r'))
+        .unwrap();
+    assert_eq!(stored(reference), "sintetico-cookie");
+    assert_eq!(text, headers.replace("sintetico-cookie", reference));
+
+    let outcome = apply_workspace_migration(&path, None, &store).unwrap();
+    assert_eq!(outcome.migrated_count, 4);
+    let migrated = read();
+    assert!(!migrated.to_string().contains("sintetico-"));
+    let lines: Vec<&str> = migrated
+        .pointer(slot)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .split('\n')
+        .collect();
+    let original: Vec<&str> = headers.split('\n').collect();
+    assert_eq!(lines.len(), original.len());
+    for index in [1, 5, 6, 7, 8] {
+        assert_eq!(lines[index], original[index]);
+    }
+    for (index, prefix, suffix, secret) in [
+        (0, "Authorization: ", "\r", "Bearer sintetico-autorizacao"),
+        (2, "# Cookie:  ", " \r", "sintetico-desativado"),
+        (4, "x-custom: ", "\r", "sintetico-pasta"),
+    ] {
+        let reference = lines[index]
+            .strip_prefix(prefix)
+            .and_then(|value| value.strip_suffix(suffix))
+            .unwrap();
+        assert_eq!(stored(reference), secret);
+    }
+    let draft = migrated["drafts"][0]["request"]["headers"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        stored(draft.strip_prefix("X-CUSTOM: ").unwrap()),
+        "sintetico-rascunho"
+    );
+    assert_eq!(
+        sanitize_workspace_for_export(&migrated).preserved_references,
+        6
+    );
+
+    let again = apply_workspace_migration(&path, None, &store).unwrap();
+    assert_eq!(again.migrated_count, 0);
+}
+
+#[test]
+fn migration_skips_values_built_from_variables_or_embedding_references() {
+    let doc = json!({
+        "version": 2,
+        "environments": [{"id": "e", "variables": {
+            "token": "{{prefixo}}-{{token}}",
+            "api_token": "abc{{x}}",
+            "senha": "{{{x}}}",
+            "password": "{{ a }}",
+            "client_secret": "Bearer myhttp-secret://env/X",
+            "secret": "literal-{{}}"
+        }}],
+        "collections": [{"id": "c", "auth_type": "Bearer", "auth_value": "{{ a }}:{{ b }}",
+            "requests": [{"id": "r", "headers": "Authorization: Bearer {{token}}"}]}]
+    });
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let plan = plan_workspace_migration(&bytes, None).unwrap();
+    let ids: Vec<_> = plan.candidates.iter().map(|c| c.id.as_str()).collect();
+    // `{{}}` não é variável para o envio, então o valor é texto literal.
+    assert_eq!(ids, ["env:e:secret"]);
+}
+
+#[test]
+fn export_applies_inherited_query_api_key_rules() {
+    let request = json!({
+        "id": "r",
+        "folder": "A",
+        "auth_type": "Herdar",
+        "url": "https://example.invalid/?k1=sintetico-um&k2=sintetico-dois&q=visivel",
+        "params": "K1=sintetico-tres\nk2={{valor}}\nq=visivel"
+    });
+    let doc = json!({
+        "collections": [
+            {"id": "c", "auth_type": "API key na URL", "auth_name": "k1",
+             "folders": [{"path": "A", "auth_type": "API key na URL", "auth_name": " k2 "}],
+             "requests": [request]},
+            {"id": "outra", "requests": [request]}
+        ],
+        "drafts": [
+            {"id": "d1", "collection_id": "c", "request": request},
+            {"id": "d2", "collection_id": "ausente", "request": request},
+            {"id": "d3", "collection_id": "outra", "request": request}
+        ]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    for pointer in [
+        "/collections/0/requests/0",
+        "/drafts/0/request",
+        "/drafts/1/request",
+    ] {
+        let exported = export.document.pointer(pointer).unwrap();
+        assert_eq!(
+            exported["url"],
+            "https://example.invalid/?k1=&k2=&q=visivel"
+        );
+        assert_eq!(exported["params"], "K1=\nk2={{valor}}\nq=visivel");
+    }
+    for pointer in ["/collections/1/requests/0", "/drafts/2/request"] {
+        assert_eq!(export.document.pointer(pointer), Some(&request));
+    }
+    assert_eq!(export.stripped_count, 9);
+}
+
+#[test]
+fn export_removes_credentials_embedded_in_urls() {
+    let removed = [
+        (
+            "https://usuario:sintetico@example.invalid/a?b=1",
+            "https://example.invalid/a?b=1",
+        ),
+        (
+            "https://sintetico-token@example.invalid",
+            "https://example.invalid",
+        ),
+        (
+            "https://sintetico-token:@example.invalid",
+            "https://example.invalid",
+        ),
+        (
+            "https://u:sintetico@parte@example.invalid:8443/x#f",
+            "https://example.invalid:8443/x#f",
+        ),
+        (
+            "{{esquema}}://u:sintetico@{{host}}/p",
+            "{{esquema}}://{{host}}/p",
+        ),
+    ];
+    for (url, expected) in removed {
+        let doc = json!({
+            "url": url,
+            "environments": [{"variables": {"baseUrl": url}}]
+        });
+        let export = sanitize_workspace_for_export(&doc);
+        assert_eq!(export.document["url"], expected);
+        assert_eq!(
+            export.document["environments"][0]["variables"]["baseUrl"],
+            expected
+        );
+        assert_eq!(export.stripped_count, 2);
+    }
+
+    for url in [
+        "https://{{usuario}}:{{senha}}@example.invalid",
+        "https://admin:{{senha}}@example.invalid",
+        "https://{{token}}@example.invalid",
+        "https://example.invalid/@me",
+        "https://example.invalid?email=a@b",
+        "https://example.invalid#a@b",
+        "https://example.invalid/?next=https://u:p@h",
+        "{{base}}/p?next=https://u:p@h",
+        "contato@example.invalid",
+    ] {
+        let doc = json!({"url": url});
+        let export = sanitize_workspace_for_export(&doc);
+        assert_eq!(export.document["url"], url);
+        assert_eq!(export.stripped_count, 0);
+    }
+}
+
+#[test]
 fn export_redacts_inherited_api_headers_in_requests_and_drafts() {
     let doc = json!({
         "collections": [{
