@@ -49,7 +49,7 @@ fn headers_named<'a>(headers: &'a str, name: &'a str) -> impl Iterator<Item = Pa
     read_pair_lines(headers, ':').filter(move |line| line.name.eq_ignore_ascii_case(name))
 }
 
-/// Campos retirados de um rascunho que ainda faltam informar.
+/// Campos retirados de um rascunho desde o último salvamento do arquivo.
 #[derive(Default)]
 struct Missing {
     auth: bool,
@@ -79,19 +79,27 @@ impl Missing {
         !self.auth && self.headers.is_empty()
     }
 
-    /// Soma o que faltava no rascunho anterior e continua sem preencher.
-    fn keep_unfilled(&mut self, previous: Self, request: &Request) {
-        self.auth |= previous.auth && request.auth_value.trim().is_empty();
+    /// Se algum campo retirado do rascunho continua vazio.
+    fn unfilled(&self, request: &Request) -> bool {
+        (self.auth && request.auth_value.trim().is_empty())
+            || self.headers.iter().any(|name| {
+                let values: Vec<&str> = headers_named(&request.headers, name)
+                    .map(|line| line.value.trim())
+                    .collect();
+                values.is_empty() || values.iter().any(|value| value.is_empty())
+            })
+    }
+
+    /// Soma o que já tinha sido retirado no rascunho anterior, mesmo que preenchido depois: o
+    /// marcador só sai quando o arquivo é salvo.
+    fn keep_previous(&mut self, previous: Self) {
+        self.auth |= previous.auth;
         for name in previous.headers {
-            let values: Vec<&str> = headers_named(&request.headers, &name)
-                .map(|line| line.value.trim())
-                .collect();
-            let filled = !values.is_empty() && values.iter().all(|value| !value.is_empty());
             let listed = self
                 .headers
                 .iter()
                 .any(|other| other.eq_ignore_ascii_case(&name));
-            if !filled && !listed {
+            if !listed {
                 self.headers.push(name);
             }
         }
@@ -362,11 +370,11 @@ impl Store {
             };
             let mut missing = redact_unsaved(&mut request, saved);
             let redacted = !missing.is_empty();
-            // A aba recuperada voltou sem o que foi retirado; o aviso vale até preencher.
+            // A aba recuperada voltou sem o que foi retirado; o marcador segue até salvar o arquivo.
             if edit.base.is_some()
                 && let Some(previous) = previous.first()
             {
-                missing.keep_unfilled(Missing::read(&previous.request), &request);
+                missing.keep_previous(Missing::read(&previous.request));
             }
             if !missing.is_empty() {
                 request
@@ -445,8 +453,11 @@ impl Store {
                 continue;
             }
             let mut request = draft.request;
-            // O marcador fica só no arquivo, para não chegar à requisição salva.
-            any_redacted |= request.extra.remove(REDACTED_DRAFT).is_some();
+            // O marcador fica só no arquivo, para não chegar à requisição salva. O aviso vale
+            // só para o que ainda está vazio.
+            let missing = Missing::read(&request);
+            request.extra.remove(REDACTED_DRAFT);
+            any_redacted |= missing.unfilled(&request);
             recovered.push(Recovered {
                 draft_id: draft.id,
                 slot,
