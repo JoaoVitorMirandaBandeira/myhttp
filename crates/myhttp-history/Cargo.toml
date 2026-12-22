@@ -2,6 +2,7 @@
 name = "myhttp-history"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 # Repassa a escolha de runtime do `myhttp-secrets`; a janela a desliga.

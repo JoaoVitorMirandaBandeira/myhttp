@@ -2,6 +2,7 @@
 name = "myhttp-engine"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 myhttp-core = { path = "../myhttp-core" }

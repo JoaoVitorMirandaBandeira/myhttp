@@ -18,6 +18,7 @@ from tools.package_deb import (
     read_elf,
     read_version,
     render_inventory,
+    render_license_texts,
     system_dependencies,
     unlisted_libraries,
 )
@@ -48,13 +49,20 @@ def fake_elf(needed, extra=b"", machine=62):
     return header + load + dynamic + table + strings + extra
 
 
-def crate(name, version="1.0.0", license_name="MIT", license_file=None):
+def crate(
+    name,
+    version="1.0.0",
+    license_name="MIT",
+    license_file=None,
+    source="registry+https://github.com/rust-lang/crates.io-index",
+):
     return {
         "id": name,
         "name": name,
         "version": version,
         "license": license_name,
         "license_file": license_file,
+        "source": source,
     }
 
 
@@ -173,6 +181,145 @@ class InventoryTests(unittest.TestCase):
         self.assertNotIn("../", text)
 
 
+def license_metadata(root, packages):
+    return {
+        "packages": [crate("app"), *packages],
+        "resolve": {
+            "root": "app",
+            "nodes": [
+                node("app", *((package["id"], [None]) for package in packages)),
+                *(node(package["id"]) for package in packages),
+            ],
+        },
+    }
+
+
+def crate_with_manifest(
+    root, name, version="1.0.0", license_name="MIT", repository=None, license_file=None
+):
+    package = crate(name, version, license_name, license_file)
+    directory = Path(root) / name
+    directory.mkdir(parents=True, exist_ok=True)
+    package["manifest_path"] = str(directory / "Cargo.toml")
+    if repository is not None:
+        package["repository"] = repository
+    return package
+
+
+class LicenseTextTests(unittest.TestCase):
+    def test_groups_repeated_text_and_names_crates(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            alpha = crate_with_manifest(root, "alpha")
+            beta = crate_with_manifest(root, "beta")
+            gamma = crate_with_manifest(root, "gamma")
+            repeated = "Licença repetida para teste.\n"
+            (root / "alpha" / "LICENSE-MIT").write_text(repeated, encoding="utf-8")
+            (root / "beta" / "LICENSE").write_text(repeated, encoding="utf-8")
+            (root / "gamma" / "COPYING").write_text("Outro texto.\n", encoding="utf-8")
+            text = render_license_texts(license_metadata(root, [alpha, beta, gamma]))
+            self.assertEqual(text.count("Licença repetida para teste."), 1)
+            self.assertIn("- `alpha` 1.0.0 (`LICENSE-MIT`)", text)
+            self.assertIn("- `beta` 1.0.0 (`LICENSE`)", text)
+            self.assertIn("Outro texto.", text)
+
+    def test_lists_crate_without_text_and_mpl_source(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            sem_texto = crate_with_manifest(root, "sem-texto", license_name="Apache-2.0")
+            option_ext = crate_with_manifest(
+                root,
+                "option-ext",
+                "0.2.0",
+                "MPL-2.0",
+                repository="https://github.com/soc/option-ext.git",
+            )
+            (root / "option-ext" / "LICENSE.txt").write_text(
+                "Mozilla Public License.\n", encoding="utf-8"
+            )
+            metadata = license_metadata(root, [sem_texto, option_ext])
+            text = render_license_texts(metadata)
+            self.assertIn("Crates sem arquivo de texto", text)
+            self.assertIn(
+                "- `sem-texto` 1.0.0 — licença declarada: Apache-2.0", text
+            )
+            self.assertIn("https://github.com/soc/option-ext.git", text)
+
+            option_ext.pop("repository")
+            fallback = render_license_texts(metadata)
+            self.assertIn("https://crates.io/crates/option-ext/0.2.0", fallback)
+            self.assertNotIn("https://crates.io/crates/sem-texto/", fallback)
+
+    def test_order_is_stable(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = crate_with_manifest(root, "zebra")
+            second = crate_with_manifest(root, "alfa")
+            (root / "zebra" / "LICENSE").write_text("Texto Z.\n", encoding="utf-8")
+            (root / "alfa" / "LICENSE").write_text("Texto A.\n", encoding="utf-8")
+            normal = render_license_texts(license_metadata(root, [first, second]))
+            reversed_metadata = license_metadata(root, [second, first])
+            self.assertEqual(normal, render_license_texts(reversed_metadata))
+            self.assertLess(normal.index("`alfa`"), normal.index("`zebra`"))
+
+    def test_output_has_no_local_path(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "local")
+            file_path = root / "local" / "LICENCE.txt"
+            file_path.write_text("Texto local.\n", encoding="utf-8")
+            text = render_license_texts(license_metadata(root, [package]))
+            self.assertNotIn(str(root), text)
+            self.assertNotIn(str(file_path.parent), text)
+            self.assertIn("`LICENCE.txt`", text)
+
+    def test_includes_license_file_copyright_and_licenses_folder_without_repeats(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "extra", license_file="LICENSE")
+            directory_crate = root / "extra"
+            repeated = "Texto repetido.\n"
+            (directory_crate / "LICENSE").write_text(repeated, encoding="utf-8")
+            (directory_crate / "COPYRIGHT-extra").write_text("Direitos.\n", encoding="utf-8")
+            (directory_crate / "LICENSES").mkdir()
+            (directory_crate / "LICENSES" / "MIT.txt").write_text(
+                "Licença extra.\n", encoding="utf-8"
+            )
+            text = render_license_texts(license_metadata(root, [package]))
+            self.assertEqual(text.count("Texto repetido."), 1)
+            self.assertEqual(text.count("`LICENSE`"), 1)
+            self.assertIn("Direitos.", text)
+            self.assertIn("Licença extra.", text)
+
+    def test_ignores_license_file_outside_crate(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "externo", license_file="../fora.txt")
+            (root / "fora.txt").write_text("Fora do crate.\n", encoding="utf-8")
+            text = render_license_texts(license_metadata(root, [package]))
+            self.assertNotIn("Fora do crate.", text)
+            self.assertIn("- `externo` 1.0.0", text)
+
+    def test_skips_local_path_crate_in_missing_list(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "local")
+            package["source"] = None
+            text = render_license_texts(license_metadata(root, [package]))
+            self.assertNotIn("- `local`", text)
+            self.assertIn("Nenhum crate ficou sem arquivo de texto de licença.", text)
+
+    def test_non_utf8_license_error_names_crate_and_file(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "binario")
+            (root / "binario" / "LICENSE").write_bytes(b"\xff\xfe")
+            with self.assertRaises(ValueError) as context:
+                render_license_texts(license_metadata(root, [package]))
+            self.assertIn("binario", str(context.exception))
+            self.assertIn("LICENSE", str(context.exception))
+
+
 @unittest.skipUnless(which("dpkg-deb"), "dpkg-deb ausente")
 class PackageTests(unittest.TestCase):
     def build(self, directory, umask):
@@ -233,6 +380,7 @@ class PackageTests(unittest.TestCase):
                 "./usr/share/pixmaps/myhttp-desktop.png",
                 "./usr/share/doc/myhttp-desktop/copyright",
                 "./usr/share/doc/myhttp-desktop/dependencias.md",
+                "./usr/share/doc/myhttp-desktop/licencas.md",
                 "./usr/share/doc/myhttp-desktop/instalacao-linux.md",
             ):
                 self.assertEqual(entries[name], ("-rw-r--r--", "root/root"))
@@ -240,6 +388,16 @@ class PackageTests(unittest.TestCase):
             scripts = Path(directory) / "controle"
             subprocess.run(["dpkg-deb", "--control", str(package), str(scripts)], check=True)
             self.assertEqual(sorted(path.name for path in scripts.iterdir()), ["control", "md5sums"])
+
+    def test_copyright_contains_project_license(self):
+        with TemporaryDirectory() as directory:
+            package = self.build(directory, 0o022)
+            extracted = Path(directory) / "extraido"
+            subprocess.run(["dpkg-deb", "-x", str(package), str(extracted)], check=True)
+            copyright = (
+                extracted / "usr/share/doc/myhttp-desktop/copyright"
+            ).read_text(encoding="utf-8")
+            self.assertIn((ROOT / "LICENSE").read_text(encoding="utf-8").strip(), copyright)
 
 
 if __name__ == "__main__":
