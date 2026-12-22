@@ -58,7 +58,7 @@ KEYBOARD_BODY_FILTER = "corpo"
 KEYBOARD_BODY_PATH = "/corpo"
 KEYBOARD_BODY_PREFIX = '{"chave":'
 KEYBOARD_BODY_MARKER = '"corpo-atalho"}'
-KEYBOARD_BODY_SAVED = '{"chave":  "corpo-atalho"}'
+KEYBOARD_BODY_SAVED = '{"chave":    "corpo-atalho"}'
 KEYBOARD_BODY_TAB_TABS = 23
 KEYBOARD_BODY_EDITOR_TABS = 33
 # Fundo do selo de sucesso com o status 200 (SUCCESS_BG em theme.rs).

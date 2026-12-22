@@ -177,7 +177,7 @@ impl Redactor {
             // O filtro vem antes da leitura, que mudaria a forma de um segredo com escapes ou
             // com um trecho de JSON.
             return serde_json::from_str::<Value>(&(self.matcher)(text))
-                .and_then(|value| serde_json::to_string_pretty(&self.json(&value)))
+                .and_then(|value| pretty_json(&self.json(&value)))
                 .unwrap_or_else(|_| {
                     "Corpo JSON omitido: não foi possível mascará-lo com segurança.".to_owned()
                 });
@@ -218,6 +218,20 @@ impl Redactor {
             ),
         }
     }
+}
+
+fn pretty_json(value: &Value) -> Result<String, serde_json::Error> {
+    let pretty = serde_json::to_string_pretty(value)?;
+    let mut out = String::with_capacity(pretty.len() * 2);
+    for (index, line) in pretty.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let indent = line.bytes().take_while(|byte| *byte == b' ').count();
+        out.extend(std::iter::repeat_n(' ', indent * 2));
+        out.push_str(&line[indent..]);
+    }
+    Ok(out)
 }
 
 pub struct SentRequest {
@@ -406,7 +420,10 @@ mod tests {
         for secret in ["abcdef", "s=1", "valor/muito secreto"] {
             assert!(!debug.contains(secret), "{secret}: {debug}");
         }
-        let body: Value = serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
+        let raw = sent.body.as_deref().unwrap();
+        assert!(raw.contains("\n    \""), "{raw}");
+        assert!(!raw.contains("\n  \""), "{raw}");
+        let body: Value = serde_json::from_str(raw).unwrap();
         assert_eq!(
             body,
             serde_json::json!({"password": MASK, "nota": MASK, "n": 2})

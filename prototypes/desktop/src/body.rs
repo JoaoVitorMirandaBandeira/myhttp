@@ -12,7 +12,8 @@ use gpui_kit::{
 
 use crate::{
     Choice, ChoiceState, Workbench, action, choice,
-    json_format::{apply_format, diagnose_json},
+    completion::editor_with_completion,
+    json_format::{apply_format, diagnose_json, format_pasted_json},
     pairs::{PairEditor, PairKind},
     store::Form,
     theme::*,
@@ -95,7 +96,7 @@ impl BodyDraft {
                 EditorState::new(window, cx)
                     .language(language)
                     .tab_size(TabSize {
-                        tab_size: 2,
+                        tab_size: 4,
                         hard_tabs: false,
                     })
                     .line_number(false)
@@ -118,23 +119,47 @@ impl BodyDraft {
         let gql_variables = code_editor("{}", "", "json", window, cx);
         let raw_select = choice(&FORMATS.map(|format| format.0), raw_format, window, cx);
         let mut subscriptions = vec![
-            cx.subscribe(&raw, move |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.drafts[id].body.raw_format_error = None;
-                    this.touch(id, cx);
-                }
-            }),
-            cx.subscribe(&gql_query, move |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.touch(id, cx);
-                }
-            }),
-            cx.subscribe(&gql_variables, move |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.drafts[id].body.gql_format_error = None;
-                    this.touch(id, cx);
-                }
-            }),
+            cx.subscribe_in(
+                &raw,
+                window,
+                move |this, editor, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.drafts[id].body.raw_format_error = None;
+                        this.touch(id, cx);
+                        this.completion_editor_variables_changed(id, editor, cx);
+                        this.completion_refresh_anchor_after_paint(editor, window, cx);
+                    }
+                    InputEvent::Blur => this.completion_editor_blurred(editor, cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &gql_query,
+                window,
+                move |this, editor, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.touch(id, cx);
+                        this.completion_editor_variables_changed(id, editor, cx);
+                        this.completion_refresh_anchor_after_paint(editor, window, cx);
+                    }
+                    InputEvent::Blur => this.completion_editor_blurred(editor, cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &gql_variables,
+                window,
+                move |this, editor, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.drafts[id].body.gql_format_error = None;
+                        this.touch(id, cx);
+                        this.completion_editor_variables_changed(id, editor, cx);
+                        this.completion_refresh_anchor_after_paint(editor, window, cx);
+                    }
+                    InputEvent::Blur => this.completion_editor_blurred(editor, cx),
+                    _ => {}
+                },
+            ),
         ];
         subscriptions.push(cx.subscribe_in(
             &raw_select,
@@ -348,6 +373,7 @@ impl Workbench {
                     "Corpo raw",
                     &body.raw,
                     body.heights[0],
+                    body.raw_format == 0,
                     cx,
                 ))
                 .when_some(
@@ -389,6 +415,7 @@ impl Workbench {
                                     "Query",
                                     &body.gql_query,
                                     body.heights[1],
+                                    false,
                                     cx,
                                 )),
                         )
@@ -439,6 +466,7 @@ impl Workbench {
                                     "Variáveis GraphQL (JSON)",
                                     &body.gql_variables,
                                     body.heights[2],
+                                    true,
                                     cx,
                                 )),
                         ),
@@ -484,26 +512,43 @@ fn code_box(
     label: &'static str,
     state: &Entity<EditorState>,
     height: Pixels,
+    format_paste: bool,
     cx: &Context<Workbench>,
 ) -> Div {
+    let mut input = Editor::new(state)
+        .appearance(false)
+        .gutter_style(GutterStyle::default().with_gap(px(0.)))
+        .h(height)
+        .w_full()
+        .font_family(MONO)
+        .text_color(rgb(TEXT))
+        .text_size(px(CODE_SIZE))
+        .line_height(px(CODE_LINE))
+        .aria_label(label);
+    if format_paste {
+        let target = state.clone();
+        input = input.on_paste(move |item, window, cx| {
+            let Some(pasted) = item.text() else {
+                return false;
+            };
+            let (current, selection) = {
+                let state = target.read(cx);
+                (state.value().to_string(), state.selected_range())
+            };
+            let Some(formatted) = format_pasted_json(&current, selection, &pasted) else {
+                return false;
+            };
+            target.update(cx, |state, cx| state.replace_all(formatted, window, cx));
+            true
+        });
+    }
     div()
         .relative()
         .rounded(px(8.))
         .bg(rgb(BG_FIELD))
         .border_1()
         .border_color(rgb(BORDER_STRONG))
-        .child(
-            Editor::new(state)
-                .appearance(false)
-                .gutter_style(GutterStyle::default().with_gap(px(0.)))
-                .h(height)
-                .w_full()
-                .font_family(MONO)
-                .text_color(rgb(TEXT))
-                .text_size(px(CODE_SIZE))
-                .line_height(px(CODE_LINE))
-                .aria_label(label),
-        )
+        .child(editor_with_completion(state, cx, input))
         .child(
             div()
                 .id(("resize-textarea", editor))

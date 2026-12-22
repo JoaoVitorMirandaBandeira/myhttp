@@ -155,7 +155,7 @@ class FakeKeyboardSession:
         self.events.append((self.scale, "press", keystroke))
         self._advance_screen()
         if keystroke == "Tab" and self.body_draft is not None:
-            self.body_draft += "  "
+            self.body_draft += "    "
         elif keystroke == "ctrl+s":
             if self.save_workspace:
                 document = json.loads(self.workspace_path.read_text(encoding="utf-8"))
