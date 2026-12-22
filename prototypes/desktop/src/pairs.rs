@@ -13,7 +13,7 @@ use myhttp_core::{read_pair_lines, write_pair_line};
 use crate::store::{
     Row, carry_bare, continued, keep_origins, query_parts, query_string, sensitive_header,
 };
-use crate::{Workbench, action, field, theme::*};
+use crate::{Workbench, action, completion, field, theme::*};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PairKind {
@@ -209,7 +209,9 @@ impl PairEditor {
             })
         });
         let (request, kind) = (self.request, self.kind);
-        let subscriptions = [&key, &value, &description].map(|state| {
+        let key_state = key.clone();
+        let subscriptions = [(0u8, &key), (1, &value), (2, &description)].map(|(column, state)| {
+            let key_state = key_state.clone();
             cx.subscribe_in(
                 state,
                 window,
@@ -218,8 +220,26 @@ impl PairEditor {
                         this.pair_editor_mut(request, kind)
                             .mark_typed(input.entity_id(), cx);
                         this.pairs_changed(request, kind, window, cx);
+                        match (kind, column) {
+                            (PairKind::Headers, 0) => {
+                                this.completion_header_key_changed(request, input, cx);
+                            }
+                            (PairKind::Headers, 1) => {
+                                this.completion_header_value_changed(
+                                    request, input, &key_state, cx,
+                                );
+                            }
+                            (_, 0 | 1) => {
+                                this.completion_variables_changed(request, input, cx);
+                            }
+                            _ => {}
+                        }
                     }
-                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                    InputEvent::Focus => cx.notify(),
+                    InputEvent::Blur => {
+                        this.completion_blurred(input, cx);
+                        cx.notify();
+                    }
                     _ => {}
                 },
             )
@@ -516,25 +536,27 @@ impl PairEditor {
                                     })),
                             ),
                         )
-                        .child(input_cell(&row.key, 1., true, window, cx))
-                        .child(input_cell(&row.value, 1., true, window, cx).when(
-                            row.masked || row.revealed,
-                            |cell| {
-                                cell.child(
-                                    action("show-header")
-                                        .flex_none()
-                                        .px_1()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(ACCENT_TEXT))
-                                        .child(if row.revealed { "Ocultar" } else { "Mostrar" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let editor = this.pair_editor_mut(request, kind);
-                                            editor.rows[i].revealed = !editor.rows[i].revealed;
-                                            cx.notify();
-                                        })),
-                                )
-                            },
-                        ))
+                        .child(completion_input_cell(&row.key, 1., true, window, cx))
+                        .child(
+                            completion_input_cell(&row.value, 1., true, window, cx).when(
+                                row.masked || row.revealed,
+                                |cell| {
+                                    cell.child(
+                                        action("show-header")
+                                            .flex_none()
+                                            .px_1()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(ACCENT_TEXT))
+                                            .child(if row.revealed { "Ocultar" } else { "Mostrar" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let editor = this.pair_editor_mut(request, kind);
+                                                editor.rows[i].revealed = !editor.rows[i].revealed;
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            ),
+                        )
                         .child(input_cell(&row.description, 1.2, false, window, cx))
                         .child(
                             fixed_cell(40., true).child(
@@ -644,6 +666,28 @@ pub fn input_cell(
                 .w_full()
                 .when(mono, |input| input.font_family(MONO)),
         )
+}
+
+fn completion_input_cell(
+    state: &Entity<InputState>,
+    weight: f32,
+    mono: bool,
+    window: &Window,
+    cx: &Context<Workbench>,
+) -> Div {
+    flexible_cell(weight)
+        .when(state.read(cx).focus_handle(cx).is_focused(window), |cell| {
+            cell.bg(rgb(BG_RAISED))
+        })
+        .child(completion::input_with_completion(
+            state,
+            cx,
+            Input::new(state)
+                .appearance(false)
+                .text_size(px(BASE_SIZE))
+                .w_full()
+                .when(mono, |input| input.font_family(MONO)),
+        ))
 }
 
 /// Nome, valor e se está ativa, como o núcleo lê; `None` se alguma linha não tem nome.

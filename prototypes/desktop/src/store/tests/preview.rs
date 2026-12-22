@@ -1101,3 +1101,39 @@ fn credential_headers_are_recognized_by_name() {
         assert!(!sensitive_name(name), "{name}");
     }
 }
+
+#[test]
+fn available_variables_use_the_sending_precedence_and_mask_secrets() {
+    let (_dir, store) = scoped();
+    let scopes = store
+        .scopes(Some((0, 0)), None, None, &screen(&store))
+        .unwrap();
+    let available = scopes.available();
+    let find = |name: &str| {
+        available
+            .iter()
+            .find(|variable| variable.name == name)
+            .unwrap_or_else(|| panic!("{name} ausente em {available:?}"))
+    };
+    let host = find("host");
+    assert_eq!(host.origin, "Ambiente Local");
+    assert_eq!(host.value, "ambiente.test");
+    let base = find("base");
+    assert_eq!(base.origin, "Coleção Primeira");
+    assert_eq!(base.value, "http://ambiente.test");
+    // `cracha` é usado na autenticação e não pode mostrar "abc".
+    assert_eq!(find("cracha").value, MASK);
+    assert!(!format!("{available:?}").contains("abc"));
+
+    // Sem ambiente ativo, a pasta vence a coleção.
+    let mut none = screen(&store);
+    none.environment = None;
+    let scopes = store.scopes(Some((0, 0)), None, None, &none).unwrap();
+    let available = scopes.available();
+    let host = available
+        .iter()
+        .find(|variable| variable.name == "host")
+        .unwrap();
+    assert_eq!(host.origin, "Pasta Contas");
+    assert_eq!(host.value, "pasta.test");
+}

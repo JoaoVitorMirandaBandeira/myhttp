@@ -583,6 +583,42 @@ impl Scopes {
         names
     }
 
+    /// Todas as variáveis definidas nos escopos da requisição, na precedência do envio,
+    /// com a origem vencedora e o valor mascarado quando for segredo.
+    pub fn available(&self) -> Vec<UsedVariable> {
+        let mut names: Vec<&str> = self
+            .definitions()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| !name.is_empty())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let masked = self.values(true, None);
+        let sensitive = self.sensitive(None);
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let mut probe = blank(&self.request);
+                probe.url = "http://localhost/".to_owned();
+                probe.body_type = BodyType::Text;
+                probe.body = format!("{{{{{name}}}}}");
+                let workspace = self.with(probe);
+                let inspection = workspace.inspect(PREVIEW_ID).ok()?;
+                let (&winner, others) = inspection.variables.get(name)?.split_first()?;
+                Some(UsedVariable {
+                    name: name.to_owned(),
+                    value: masked.get(name).cloned().unwrap_or_default(),
+                    sensitive: sensitive.contains(name),
+                    origin: self.label(winner).0,
+                    overrides: others.iter().map(|&scope| self.label(scope).0).collect(),
+                })
+            })
+            .collect()
+    }
+
     /// Valor final de cada variável que resolve, para destacar e prever o texto na tela.
     pub fn values(&self, masked: bool, request: Option<&Request>) -> HashMap<String, String> {
         let mut scopes = self.clone();

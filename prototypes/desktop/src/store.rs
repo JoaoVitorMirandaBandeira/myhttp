@@ -30,7 +30,9 @@ pub use history::{
 };
 pub use import::{Import, Summary, read_import};
 pub use oauth::{FlowKind, Profile};
-pub use preview::{EffectiveAuth, Inspected, MASK, Screen, sensitive_header, sensitive_name};
+pub use preview::{
+    EffectiveAuth, Inspected, MASK, Scopes, Screen, UsedVariable, sensitive_header, sensitive_name,
+};
 pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
     scope_target, uses_name,

@@ -1,6 +1,7 @@
 mod auth;
 mod auth_response;
 mod body;
+mod completion;
 mod curl;
 mod demo;
 mod dialog;
@@ -388,11 +389,16 @@ impl Draft {
                     let url = input.read(cx).value();
                     this.drafts[index].parameters.read_url(&url, window, cx);
                     this.touch(index, cx);
+                    this.completion_variables_changed(index, input, cx);
                 }
                 InputEvent::PressEnter { .. } if this.active == Some(TabKey::Request(index)) => {
                     this.send(window, cx)
                 }
-                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                InputEvent::Blur => {
+                    this.completion_blurred(input, cx);
+                    cx.notify();
+                }
+                InputEvent::Focus => cx.notify(),
                 _ => {}
             },
         );
@@ -652,6 +658,7 @@ struct Workbench {
     history: HistoryPanel,
     network: NetworkPanel,
     oauth: oauth::OAuthPanel,
+    completion: completion::CompletionState,
     _filter_subscription: Subscription,
     _shortcut_subscription: Subscription,
 }
@@ -758,6 +765,7 @@ impl Workbench {
             history,
             network: NetworkPanel::new(network, window, cx),
             oauth: oauth::OAuthPanel::default(),
+            completion: completion::CompletionState::default(),
             _filter_subscription: filter_subscription,
             _shortcut_subscription: shortcuts,
         };
@@ -883,6 +891,7 @@ impl Workbench {
         {
             self.discard_custom_method(id);
         }
+        self.completion.dismiss();
         self.active = Some(key);
         self.oauth.visible = false;
         self.tab_scroll.scroll_to_item(position);
@@ -1923,7 +1932,9 @@ impl Workbench {
                                                 .children(segments),
                                         )
                                     })
-                                    .child(
+                                    .child(completion::input_with_completion(
+                                        &draft.url,
+                                        cx,
                                         Input::new(&draft.url)
                                             .appearance(false)
                                             .font_family(MONO)
@@ -1932,7 +1943,7 @@ impl Workbench {
                                                 input.text_color(transparent_black())
                                             })
                                             .w_full(),
-                                    ),
+                                    )),
                             ),
                     )
                     .when(!narrow, |row| {
@@ -2405,6 +2416,9 @@ impl Render for Workbench {
                     ),
             )
             .child(self.footer(narrow, side_by_side, cx))
+            .when_some(self.completion_view(window, cx), |workspace, list| {
+                workspace.child(list)
+            })
             .children(self.dialog_layer(cx))
     }
 }
