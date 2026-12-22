@@ -415,6 +415,14 @@ impl Workbench {
         let env = &self.environments[id];
         let active = self.active_environment == Some(id);
         let dirty = self.environment_dirty(id, cx);
+        let invalid_variable = env.variables.iter().find_map(|variable| {
+            let name = variable.key.read(cx).value().to_string();
+            if name.is_empty() {
+                None
+            } else {
+                store::variable_name_error(&name)
+            }
+        });
         let save_label = crate::save_label(dirty);
         div().id("environment-editor").flex_1().min_h_0().overflow_y_scroll().px_6().py_5()
             .child(div().flex().flex_col().gap_4()
@@ -464,6 +472,14 @@ impl Workbench {
                                     cx.notify();
                                 }))))
                     })))
+                .when_some(invalid_variable, |editor, notice| {
+                    editor.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(DANGER))
+                            .child(notice),
+                    )
+                })
                 .child(action("add-variable").self_start().text_color(rgb(ACCENT_TEXT)).child("+ Adicionar variável")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.environments[id].variables.push(Variable::new("", "", false, window, cx));

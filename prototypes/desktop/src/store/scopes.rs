@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use myhttp_core::{AuthType, Collection, Folder, Request, Workspace};
 
-use super::{Active, Form, NodeRef, Store, fresh_id, structure};
+use super::{Active, Form, NodeRef, Store, fresh_id, structure, variable_name_error};
 
 /// O mesmo mapa que o núcleo guarda em cada escopo.
 pub type Variables = BTreeMap<String, String>;
@@ -128,6 +128,9 @@ pub fn collect_variables<'a>(
                 continue;
             }
             return Err("Há uma variável com valor e sem nome.".to_owned());
+        }
+        if let Some(error) = variable_name_error(name) {
+            return Err(error);
         }
         if variables
             .insert(name.to_owned(), value.to_owned())
