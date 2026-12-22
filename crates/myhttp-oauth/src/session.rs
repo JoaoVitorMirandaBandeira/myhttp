@@ -67,6 +67,34 @@ pub enum TokenState {
     },
 }
 
+impl TokenMetadata {
+    /// Diagnóstico só pelos metadados, em segundos desde a época Unix. Não consulta o cofre.
+    pub fn state(&self, now: u64) -> TokenState {
+        let expired = self.expires_at.filter(|expires_at| now >= *expires_at);
+        let usable = self.access_token.is_some() && expired.is_none();
+        // Com um token que ainda serve, a falha fica só em `last_failure`.
+        if let Some(failure) = &self.last_failure
+            && (failure.requires_authorization || !usable)
+        {
+            let reason = failure.message.clone();
+            return if failure.requires_authorization {
+                TokenState::NeedsAuthorization { reason }
+            } else {
+                TokenState::Failed { reason }
+            };
+        }
+        if self.access_token.is_none() {
+            return TokenState::NoToken;
+        }
+        match expired {
+            Some(expires_at) => TokenState::Expired { expires_at },
+            None => TokenState::Valid {
+                expires_at: self.expires_at,
+            },
+        }
+    }
+}
+
 /// Autorização aberta: o servidor de retorno já escuta. Descartar o valor libera a porta.
 pub struct PendingAuthorization {
     /// Sessão que criou a autorização; só ela (ou um clone) pode concluí-la.
@@ -203,32 +231,8 @@ impl OAuthSession {
         if self.inner.busy.load(Ordering::SeqCst) {
             return TokenState::Refreshing;
         }
-        let shared = self.inner.shared();
-        let metadata = &shared.metadata;
-        let expired = metadata
-            .expires_at
-            .filter(|expires_at| self.inner.now() >= *expires_at);
-        let usable = metadata.access_token.is_some() && expired.is_none();
-        // Com um token que ainda serve, a falha fica só em `metadata().last_failure`.
-        if let Some(failure) = &metadata.last_failure
-            && (failure.requires_authorization || !usable)
-        {
-            let reason = failure.message.clone();
-            return if failure.requires_authorization {
-                TokenState::NeedsAuthorization { reason }
-            } else {
-                TokenState::Failed { reason }
-            };
-        }
-        if metadata.access_token.is_none() {
-            return TokenState::NoToken;
-        }
-        match expired {
-            Some(expires_at) => TokenState::Expired { expires_at },
-            None => TokenState::Valid {
-                expires_at: metadata.expires_at,
-            },
-        }
+        let now = self.inner.now();
+        self.inner.shared().metadata.state(now)
     }
 
     /// Abre o servidor de retorno e monta a URL de autorização com PKCE S256.
@@ -322,6 +326,27 @@ impl OAuthSession {
         &self,
         cancel: &CancellationToken,
     ) -> Result<SecretValue, OAuthError> {
+        self.token(cancel, false).await
+    }
+
+    /// Como [`Self::access_token`], mas pede um token novo mesmo que o atual ainda sirva.
+    ///
+    /// No Authorization Code sem `refresh_token`, devolve [`OAuthError::NeedsAuthorization`].
+    pub async fn renew(&self, cancel: &CancellationToken) -> Result<SecretValue, OAuthError> {
+        self.token(cancel, true).await
+    }
+
+    /// Espera terminar um pedido já enviado, inclusive um cuja espera foi cancelada. Depois,
+    /// [`Self::metadata`] traz o resultado dele.
+    pub async fn settled(&self) {
+        drop(self.inner.renewal.lock().await);
+    }
+
+    async fn token(
+        &self,
+        cancel: &CancellationToken,
+        force: bool,
+    ) -> Result<SecretValue, OAuthError> {
         if cancel.is_cancelled() {
             return Err(OAuthError::Cancelled);
         }
@@ -357,7 +382,7 @@ impl OAuthSession {
                 .is_some_and(|expires_at| now.saturating_add(margin) >= expires_at)
         };
         if let Some(token) = &access
-            && (renewed || !expires_within(RENEWAL_MARGIN.as_secs()))
+            && (renewed || !force && !expires_within(RENEWAL_MARGIN.as_secs()))
         {
             return Ok(token.clone());
         }
@@ -371,13 +396,20 @@ impl OAuthSession {
                     inner.shared().metadata.refresh_token = None;
                     // Sem como renovar, o token atual serve até vencer de fato.
                     return match access {
-                        Some(token) if !expires_within(0) => Ok(token),
+                        Some(token) if !force && !expires_within(0) => Ok(token),
                         _ => Err(OAuthError::NeedsAuthorization(
                             metadata
                                 .last_failure
                                 .filter(|failure| failure.requires_authorization)
                                 .map_or_else(
-                                    || "não há token válido nem como renová-lo.".to_owned(),
+                                    || {
+                                        if force {
+                                            "não há `refresh_token` para renovar sem o navegador."
+                                        } else {
+                                            "não há token válido nem como renová-lo."
+                                        }
+                                        .to_owned()
+                                    },
                                     |failure| failure.message,
                                 ),
                         )),

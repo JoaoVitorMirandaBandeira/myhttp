@@ -9,6 +9,51 @@ use myhttp_secrets::{
 use serde_json::json;
 
 #[test]
+fn delete_remove_do_cofre_e_da_sessao_ou_nao_remove_nada() {
+    let store = MemorySecretStore::new();
+    store.set("item", "item", &SecretValue::new("a")).unwrap();
+    let resolver = SecretResolver::new(Box::new(store), Box::new(MapEnv::default()));
+    let keyring = SecretRef::keyring("item").unwrap();
+    let session = SecretRef::session("item").unwrap();
+    resolver.set_session_secret("item", SecretValue::new("b"));
+    resolver.delete(&keyring).unwrap();
+    for reference in [&keyring, &session] {
+        assert!(matches!(
+            resolver.resolve(reference),
+            Err(SecretError::NotFound(_))
+        ));
+    }
+    assert!(resolver.delete(&SecretRef::env("TOKEN").unwrap()).is_err());
+
+    // Bloqueado, o cofre pode guardar uma cópia: a da sessão também fica.
+    let resolver = SecretResolver::new(
+        Box::new(UnavailableStore::locked()),
+        Box::new(MapEnv::default()),
+    );
+    resolver.set_session_secret("item", SecretValue::new("b"));
+    for reference in [&keyring, &session] {
+        assert!(matches!(
+            resolver.delete(reference),
+            Err(SecretError::VaultLocked { .. })
+        ));
+    }
+    assert_eq!(resolver.resolve(&session).unwrap().expose(), "b");
+
+    // Sem cofre nenhum, só o que está em memória pode ser apagado.
+    let resolver = SecretResolver::new(
+        Box::new(UnavailableStore::unavailable("sem cofre")),
+        Box::new(MapEnv::default()),
+    );
+    resolver.set_session_secret("item", SecretValue::new("b"));
+    assert!(matches!(
+        resolver.delete(&keyring),
+        Err(SecretError::VaultUnavailable { .. })
+    ));
+    resolver.delete(&session).unwrap();
+    assert!(resolver.resolve(&session).is_err());
+}
+
+#[test]
 fn reference_parsing_and_secret_value_redaction() {
     let keyring = SecretRef::parse("myhttp-secret://keyring/req:1:auth").unwrap();
     assert_eq!(keyring.to_string(), "myhttp-secret://keyring/req:1:auth");

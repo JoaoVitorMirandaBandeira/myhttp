@@ -6,8 +6,8 @@ A crate `myhttp-oauth` obtém, guarda e renova tokens. Ela não tem interface: q
 
 1. `OAuthSession::new(config, id, resolver, transport, metadata, clock)`. O `id` nomeia os itens `<id>.access` e `<id>.refresh` do cofre.
 2. Authorization Code: `begin_authorization(CallbackOptions)`, abrir `authorization_url()` e chamar `finish_authorization(pending, &cancel)`.
-3. `access_token(&cancel)` devolve um token utilizável. Em Client Credentials, também obtém o primeiro.
-4. `state()` dá o diagnóstico e `metadata()` a cópia a persistir.
+3. `access_token(&cancel)` devolve um token utilizável. Em Client Credentials, também obtém o primeiro. `renew(&cancel)` pede outro mesmo que o atual sirva.
+4. `state()` dá o diagnóstico e `metadata()` a cópia a persistir. `TokenMetadata::state(agora)` faz o mesmo sem criar a sessão, e `settled()` espera um pedido já enviado antes de persistir.
 
 `client_secret_basic` é o padrão e `client_secret_post`, opcional. Cliente público (sem segredo) só com PKCE.
 
@@ -24,6 +24,16 @@ O servidor escuta em `127.0.0.1`, em porta livre ou configurada (padrão: `/call
 - `invalid_grant` na renovação exige nova autorização.
 - Com o cofre fechado, Client Credentials pede outro token e o guarda na sessão; Authorization Code devolve o erro do cofre.
 
+## Na janela Rust
+
+A tela abre pelo botão "OAuth 2…" da aba Autorização. As configurações ficam em `desktop_oauth`, no arquivo do workspace, com as referências do cofre e os metadados; o segredo do cliente vai para `<id>.client`. A requisição usa o token como Bearer por `myhttp-secret://keyring/<id>.access`. Obter, renovar e esquecer exigem o modo HTTP real. Trocar fluxo, endpoints ou client ID apaga os tokens.
+
+- O envio não renova o token: use "Renovar".
+- Não há exclusão de uma configuração.
+- Fechar a janela durante um pedido pode deixar no cofre um token cujos metadados não foram gravados.
+- Se o token for renovado com o cofre bloqueado e já havia um no cofre, ao abrir o cofre a requisição volta a usar o antigo até a próxima renovação.
+- O que foi digitado e não salvo na tela se perde, sem aviso, ao trocar de configuração ou fechar a janela.
+
 ## Segurança
 
 - Autorização e token exigem `https`, salvo em loopback. O endpoint de token `http` nunca passa pelo proxy.
@@ -32,7 +42,7 @@ O servidor escuta em `127.0.0.1`, em porta livre ou configurada (padrão: `/call
 
 ## Limites
 
-- Não há logout nem revogação: `SecretResolver` não remove itens, e referências descartadas deixam o valor no cofre até ser sobrescrito.
+- Não há logout nem revogação no provedor. `SecretResolver::delete` apaga o item local; uma referência descartada sem essa chamada deixa o valor no cofre até ser sobrescrito.
 - Cancelar `access_token` encerra a espera, mas a renovação já iniciada segue até o fim (para não perder um `refresh_token` rotacionado). O acesso ao cofre não é cancelável.
 - `state()` não consulta o cofre: uma referência de sessão perdida só aparece no próximo `access_token`.
 - Quem chama deve manter um clone do `Arc<SecretResolver>` fora do contexto assíncrono, e o runtime Tokio vivo até a renovação em segundo plano terminar.
