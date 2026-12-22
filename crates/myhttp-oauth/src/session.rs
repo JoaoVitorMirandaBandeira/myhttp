@@ -1,11 +1,11 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use myhttp_secrets::{SecretError, SecretRef, SecretResolver, SecretValue};
+use myhttp_secrets::{SecretError, SecretRef, SecretResolver, SecretValue, StoredIn};
 use myhttp_transport::{RedirectPolicy, TransportClient, TransportOptions};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -69,6 +69,8 @@ pub enum TokenState {
 
 /// Autorização aberta: o servidor de retorno já escuta. Descartar o valor libera a porta.
 pub struct PendingAuthorization {
+    /// Sessão que criou a autorização; só ela (ou um clone) pode concluí-la.
+    owner: Weak<Inner>,
     listener: TcpListener,
     authorization_url: Url,
     redirect_uri: String,
@@ -149,9 +151,23 @@ impl OAuthSession {
         clock: Clock,
     ) -> Result<Self, OAuthError> {
         config.validate()?;
-        for suffix in ["access", "refresh"] {
-            SecretRef::keyring(format!("{id}.{suffix}"))
+        for (suffix, reference) in [
+            ("access", &metadata.access_token),
+            ("refresh", &metadata.refresh_token),
+        ] {
+            let item = format!("{id}.{suffix}");
+            SecretRef::keyring(item.as_str())
                 .map_err(|error| OAuthError::Config(error.to_string()))?;
+            let own = match reference {
+                None => true,
+                Some(SecretRef::Keyring { id } | SecretRef::Session { id }) => *id == item,
+                Some(SecretRef::Env { .. }) => false,
+            };
+            if !own {
+                return Err(OAuthError::Config(format!(
+                    "a referência do token `{suffix}` nos metadados não é desta sessão (esperado o item `{item}`)."
+                )));
+            }
         }
         transport.redirect_policy = RedirectPolicy::None;
         transport.max_body_bytes = transport.max_body_bytes.min(MAX_TOKEN_BODY_BYTES);
@@ -252,6 +268,7 @@ impl OAuthSession {
             }
         }
         Ok(PendingAuthorization {
+            owner: Arc::downgrade(&self.inner),
             listener,
             authorization_url: url,
             redirect_uri,
@@ -268,6 +285,11 @@ impl OAuthSession {
         pending: PendingAuthorization,
         cancel: &CancellationToken,
     ) -> Result<(), OAuthError> {
+        if !Weak::ptr_eq(&pending.owner, &Arc::downgrade(&self.inner)) {
+            return Err(OAuthError::Config(
+                "esta autorização foi iniciada em outra sessão.".into(),
+            ));
+        }
         let expected = Expected {
             path: pending.path,
             state: pending.state,
@@ -485,12 +507,20 @@ impl Inner {
         let id = self.id.clone();
         let (access_ref, refresh_ref) = self
             .vault(move |resolver| {
-                let store = |suffix: &str, value| {
+                let store = |suffix: &str, value: SecretValue| -> Result<SecretRef, SecretError> {
                     let item = format!("{id}.{suffix}");
                     let label = format!("myhttp OAuth 2 ({item})");
-                    resolver
-                        .store_or_session(&item, &label, value)
-                        .map(|(reference, _)| reference)
+                    let (reference, stored) =
+                        resolver.store_or_session(&item, &label, value.clone())?;
+                    // Uma cópia antiga em memória voltaria a valer com o cofre bloqueado.
+                    if stored == StoredIn::Keyring
+                        && resolver
+                            .resolve(&SecretRef::session(item.as_str())?)
+                            .is_ok()
+                    {
+                        resolver.set_session_secret(&item, value);
+                    }
+                    Ok(reference)
                 };
                 // A renovação é gravada primeiro: é a que não se recupera se algo falhar.
                 let refresh_ref = refresh.map(|value| store("refresh", value)).transpose()?;

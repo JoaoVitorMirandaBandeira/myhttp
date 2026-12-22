@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -954,6 +954,155 @@ async fn nova_autorizacao_falha_sem_invalidar_o_token_atual() {
 
     harness.advance(100);
     assert!(failed_reason(harness.session.state()).contains("access_denied"));
+}
+
+#[tokio::test]
+async fn metadados_com_referencias_de_outra_sessao_sao_recusados() {
+    let provider = Provider::start(|_, _| tokens("acesso-1", None, 100)).await;
+    let restore = |access_token: Option<SecretRef>, refresh_token: Option<SecretRef>| {
+        let resolver = SecretResolver::new(
+            Box::new(MemorySecretStore::new()),
+            Box::new(MapEnv::default()),
+        );
+        OAuthSession::new(
+            provider.code_config(),
+            "api",
+            Arc::new(resolver),
+            TransportOptions::default(),
+            TokenMetadata {
+                access_token,
+                refresh_token,
+                ..TokenMetadata::default()
+            },
+            Arc::new(|| UNIX_EPOCH),
+        )
+    };
+    let keyring = |id: &str| Some(SecretRef::keyring(id).unwrap());
+    let session = |id: &str| Some(SecretRef::session(id).unwrap());
+
+    restore(keyring("api.access"), keyring("api.refresh")).unwrap();
+    restore(session("api.access"), session("api.refresh")).unwrap();
+    for (access, refresh) in [
+        (keyring("outra.access"), None),
+        (session("outra.access"), None),
+        (None, keyring("outra.refresh")),
+        (None, session("outra.refresh")),
+        (keyring("api.refresh"), None),
+        (None, keyring("api.access")),
+        (Some(SecretRef::env("TOKEN").unwrap()), None),
+        (None, Some(SecretRef::env("TOKEN").unwrap())),
+    ] {
+        let error = restore(access, refresh).unwrap_err();
+        assert!(
+            matches!(&error, OAuthError::Config(message) if message.contains("não é desta sessão")),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn autorizacao_so_e_concluida_pela_sessao_que_a_iniciou() {
+    let first = Provider::start(|_, _| tokens("acesso-1", None, 100)).await;
+    let second = Provider::start(|_, _| tokens("acesso-2", None, 100)).await;
+    // As duas usam o mesmo `id`: o vínculo é com a sessão, não com o nome.
+    let owner = Harness::new(first.code_config());
+    let other = Harness::new(second.code_config());
+
+    let pending = owner.begin().await;
+    let redirect_uri = pending.redirect_uri().to_owned();
+    assert!(matches!(
+        other.finish(pending).await,
+        Err(OAuthError::Config(_))
+    ));
+    assert_port_free(&redirect_uri);
+    assert_eq!(other.session.metadata(), TokenMetadata::default());
+    assert!(first.requests().is_empty() && second.requests().is_empty());
+
+    let pending = owner.begin().await;
+    let target = callback(&pending, "code=codigo-1");
+    let clone = owner.session.clone();
+    let cancel = CancellationToken::new();
+    let (result, _) = tokio::join!(clone.finish_authorization(pending, &cancel), visit(&target));
+    result.unwrap();
+    assert_eq!(first.requests().len(), 1);
+}
+
+/// Cofre em memória que o teste bloqueia e desbloqueia.
+struct LockableStore {
+    open: MemorySecretStore,
+    closed: UnavailableStore,
+    locked: Arc<AtomicBool>,
+}
+
+impl LockableStore {
+    fn current(&self) -> &dyn SecretStore {
+        if self.locked.load(Ordering::SeqCst) {
+            &self.closed
+        } else {
+            &self.open
+        }
+    }
+}
+
+impl SecretStore for LockableStore {
+    fn status(&self) -> VaultStatus {
+        self.current().status()
+    }
+
+    fn get(&self, id: &str) -> Result<Option<SecretValue>, SecretError> {
+        self.current().get(id)
+    }
+
+    fn set(&self, id: &str, label: &str, value: &SecretValue) -> Result<(), SecretError> {
+        self.current().set(id, label, value)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), SecretError> {
+        self.current().delete(id)
+    }
+}
+
+fn lockable(config: OAuthConfig) -> (Harness, Arc<AtomicBool>) {
+    let locked = Arc::new(AtomicBool::new(false));
+    let store = LockableStore {
+        open: MemorySecretStore::new(),
+        closed: UnavailableStore::locked(),
+        locked: Arc::clone(&locked),
+    };
+    (Harness::with_store(config, Box::new(store)), locked)
+}
+
+#[tokio::test]
+async fn gravar_no_cofre_atualiza_a_copia_em_memoria() {
+    let provider = Provider::start(|index, _| {
+        tokens(
+            &format!("acesso-{index}"),
+            Some(&format!("renovacao-{index}")),
+            100,
+        )
+    })
+    .await;
+    let (harness, locked) = lockable(provider.code_config());
+
+    locked.store(true, Ordering::SeqCst);
+    harness.authorize().await.unwrap();
+    locked.store(false, Ordering::SeqCst);
+    harness.authorize().await.unwrap();
+    let metadata = harness.session.metadata();
+    assert!(matches!(
+        metadata.access_token,
+        Some(SecretRef::Keyring { .. })
+    ));
+
+    locked.store(true, Ordering::SeqCst);
+    assert_eq!(harness.token().await.unwrap(), "acesso-1");
+    assert_eq!(harness.stored(metadata.refresh_token), "renovacao-1");
+
+    // Sem cópia anterior, gravar no cofre não cria uma.
+    let (harness, locked) = lockable(provider.code_config());
+    harness.authorize().await.unwrap();
+    locked.store(true, Ordering::SeqCst);
+    assert!(matches!(harness.token().await, Err(OAuthError::Vault(_))));
 }
 
 /// Imita o cofre do Linux, que roda um runtime próprio dentro de cada operação.
