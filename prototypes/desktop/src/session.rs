@@ -8,6 +8,7 @@ use gpui_kit::{prelude::*, *};
 use crate::{
     Draft, TabKey, Workbench,
     dialog::Dialog,
+    environments::Environment,
     response::ResponseState,
     store::{self, Change, DraftState, Edit, NodeRef},
 };
@@ -29,10 +30,17 @@ impl CloseWarning {
         self.0 = false;
     }
 
-    /// Devolve se pode fechar, dadas as abas de requisição sem rascunho e as de pasta ou
-    /// coleção com alterações; o primeiro pedido com algo a perder só avisa.
-    pub fn allow(&mut self, lost: &[usize], scopes: &[usize]) -> bool {
-        if lost.is_empty() && scopes.is_empty() {
+    /// Devolve se pode fechar, dadas as abas de requisição sem rascunho, as de pasta ou
+    /// coleção e os ambientes com alterações, e se a troca do ambiente ativo não foi
+    /// gravada; o primeiro pedido com algo a perder só avisa.
+    pub fn allow(
+        &mut self,
+        lost: &[usize],
+        scopes: &[usize],
+        environments: &[usize],
+        active_environment: bool,
+    ) -> bool {
+        if lost.is_empty() && scopes.is_empty() && environments.is_empty() && !active_environment {
             return true;
         }
         std::mem::replace(&mut self.0, true)
@@ -155,11 +163,18 @@ impl Workbench {
         {
             lost.push(id);
         }
-        // Pasta e coleção não têm rascunho.
+        // Pasta, coleção e ambiente não têm rascunho.
         let scopes: Vec<_> = (0..self.scopes.len())
             .filter(|&id| self.scope_dirty(id, cx))
             .collect();
-        if self.close_warning.allow(&lost, &scopes) {
+        let environments: Vec<_> = (0..self.environments.len())
+            .filter(|&id| self.environment_dirty(id, cx))
+            .collect();
+        let active = self.active_environment_unsaved();
+        if self
+            .close_warning
+            .allow(&lost, &scopes, &environments, active)
+        {
             return true;
         }
         let names: Vec<_> = lost
@@ -170,9 +185,15 @@ impl Workbench {
                     .into_iter()
                     .map(|id| format!("\"{}\"", self.scope_name(id))),
             )
+            .chain(
+                environments
+                    .into_iter()
+                    .map(|id| format!("ambiente \"{}\"", self.environments[id].label(cx))),
+            )
+            .chain(active.then(|| "troca do ambiente ativo".to_owned()))
             .collect();
         self.save_error = Some(format!(
-            "Há alterações sem rascunho em {}. Salve, ou feche de novo para sair e perdê-las.",
+            "Há alterações sem rascunho: {}. Salve, ou feche de novo para sair e perdê-las.",
             names.join(", ")
         ));
         false
@@ -223,8 +244,7 @@ impl Workbench {
                 unsaved
             }
             TabKey::Scope(id) => self.scope_dirty(id, cx),
-            // O ambiente continua na barra lateral com o que foi digitado.
-            TabKey::Environment(_) => false,
+            TabKey::Environment(id) => self.environment_dirty(id, cx),
         };
         if unsaved {
             self.open_dialog(
@@ -266,7 +286,7 @@ impl Workbench {
         let saved = match tab {
             TabKey::Request(id) => self.save_request(id, window, cx),
             TabKey::Scope(id) => self.save_scope(id, cx),
-            TabKey::Environment(_) => false,
+            TabKey::Environment(id) => self.save_environment(id, cx),
         };
         if saved {
             self.close_tab(tab, cx);
@@ -275,10 +295,18 @@ impl Workbench {
 
     /// Descarta o rascunho e a edição; a aba de uma requisição salva volta ao arquivo.
     pub fn discard_and_close(&mut self, tab: TabKey, window: &mut Window, cx: &mut Context<Self>) {
-        // Fechada, a aba de pasta ou coleção é recriada do arquivo na próxima abertura.
-        let TabKey::Request(id) = tab else {
-            self.close_tab(tab, cx);
-            return;
+        let id = match tab {
+            TabKey::Request(id) => id,
+            // Fechada, a aba de pasta ou coleção é recriada do arquivo na próxima abertura.
+            TabKey::Scope(_) => {
+                self.close_tab(tab, cx);
+                return;
+            }
+            TabKey::Environment(id) => {
+                self.close_tab(tab, cx);
+                self.discard_environment(id, window, cx);
+                return;
+            }
         };
         if let Err(error) = self.store.discard_draft(&self.drafts[id].draft_id) {
             self.save_error = Some(format!("O rascunho não foi descartado. {error}"));
@@ -294,6 +322,27 @@ impl Workbench {
                 self.drafts[id] = Draft::new(id, Some((collection, request)), &saved, window, cx);
             }
             None => self.drafts[id].removed = true,
+        }
+        cx.notify();
+    }
+
+    /// O ambiente volta ao arquivo; o que nunca foi salvo sai da lista.
+    fn discard_environment(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(slot) = self.environments[id].slot {
+            let form = store::env_form(&self.store.workspace().environments[slot]);
+            self.environments[id] = Environment::new(&form, Some(slot), window, cx);
+        } else {
+            self.environments[id].removed = true;
+            // Sem o escolhido, o ativo volta a ser o do arquivo.
+            if self.active_environment == Some(id) {
+                let workspace = self.store.workspace();
+                self.active_environment = self.environments.iter().position(|environment| {
+                    environment.slot.is_some_and(|slot| {
+                        workspace.environments[slot].id == workspace.active_environment
+                    })
+                });
+                self.active_environment_touched = false;
+            }
         }
         cx.notify();
     }
@@ -382,23 +431,28 @@ mod tests {
 
     #[test]
     fn closing_warns_only_when_something_would_be_lost() {
-        assert!(CloseWarning::default().allow(&[], &[]));
-        for (lost, scopes) in [(&[0][..], &[][..]), (&[], &[0])] {
+        assert!(CloseWarning::default().allow(&[], &[], &[], false));
+        for (lost, scopes, environments, active) in [
+            (&[0][..], &[][..], &[][..], false),
+            (&[], &[0], &[], false),
+            (&[], &[], &[0], false),
+            (&[], &[], &[], true),
+        ] {
             let mut warning = CloseWarning::default();
-            assert!(!warning.allow(lost, scopes));
-            assert!(warning.allow(lost, scopes));
+            assert!(!warning.allow(lost, scopes, environments, active));
+            assert!(warning.allow(lost, scopes, environments, active));
         }
     }
 
     #[test]
     fn saving_another_tab_makes_the_close_warning_come_back() {
         let mut warning = CloseWarning::default();
-        assert!(!warning.allow(&[0], &[]));
+        assert!(!warning.allow(&[0], &[], &[], false));
         warning.saved();
-        assert!(!warning.allow(&[0], &[]));
-        assert!(warning.allow(&[0], &[]));
-        assert!(warning.allow(&[], &[]));
+        assert!(!warning.allow(&[0], &[], &[], false));
+        assert!(warning.allow(&[0], &[], &[], false));
+        assert!(warning.allow(&[], &[], &[], false));
         warning.edited();
-        assert!(!warning.allow(&[0], &[]));
+        assert!(!warning.allow(&[0], &[], &[], false));
     }
 }

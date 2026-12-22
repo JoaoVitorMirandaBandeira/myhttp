@@ -24,6 +24,8 @@ pub struct Environment {
     variables: Vec<Variable>,
     /// Posição no arquivo; ausente até o primeiro salvamento.
     pub slot: Option<usize>,
+    /// Descartado sem nunca ter sido salvo. Continua na lista porque o índice o identifica.
+    pub removed: bool,
     _subscription: Subscription,
 }
 
@@ -51,7 +53,10 @@ fn input(
 }
 
 fn watch(state: &Entity<InputState>, cx: &mut Context<Workbench>) -> Subscription {
-    cx.subscribe(state, |_, _, event: &InputEvent, cx| {
+    cx.subscribe(state, |this, _, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            this.close_warning.edited();
+        }
         if matches!(
             event,
             InputEvent::Change | InputEvent::Focus | InputEvent::Blur
@@ -104,6 +109,7 @@ impl Environment {
                 })
                 .collect(),
             slot,
+            removed: false,
             _subscription: subscription,
         }
     }
@@ -185,13 +191,14 @@ impl Workbench {
         let form = store::env_form(&store::new_environment());
         self.environments
             .push(Environment::new(&form, None, window, cx));
+        self.close_warning.edited();
         self.section = Section::Environments;
         self.open_tab(TabKey::Environment(id), cx);
     }
 
     pub fn environment_list(&self, cx: &Context<Self>) -> Div {
         div().flex().flex_col()
-            .children(self.environments.iter().enumerate().map(|(id, env)| {
+            .children(self.environments.iter().enumerate().filter(|(_, env)| !env.removed).map(|(id, env)| {
                 let active = self.active_environment == Some(id);
                 action(("open-environment", id)).accessibility_label(env.label(cx)).justify_start().gap(px(10.)).px(px(10.)).py_2()
                     .when(self.active == Some(TabKey::Environment(id)), |row| row.bg(rgb(BG_SELECTED)))
@@ -248,6 +255,7 @@ impl Workbench {
                                 self.environments
                                     .iter()
                                     .enumerate()
+                                    .filter(|(_, env)| !env.removed)
                                     .map(|(id, env)| (Some(id), env.label(cx))),
                             )
                             .enumerate()
@@ -444,7 +452,9 @@ impl Workbench {
                         .text_color(rgb(if dirty { TEXT } else { TEXT_MUTED }))
                         .child(Icon::new(IconName::Save).size(px(14.)))
                         .child(save_label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.save_environment(id, cx)))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_environment(id, cx);
+                        }))))
                 .child(div().max_w(px(720.)).line_height(px(20.)).text_color(rgb(TEXT_MUTED))
                     .child("Use {{variável}} em qualquer campo da requisição. Variáveis desativadas são ignoradas; valores secretos aparecem mascarados e não vão para o histórico."))
                 .child(table().child(table_header().child(fixed_cell(40., false))
@@ -455,6 +465,7 @@ impl Workbench {
                             .child(fixed_cell(40., false).child(Checkbox::new("enabled").accessibility_label("Ativar variável")
                                 .checked(v.enabled).on_change(cx.listener(move |this, checked, _, cx| {
                                     this.environments[id].variables[i].enabled = *checked;
+                                    this.close_warning.edited();
                                     cx.notify();
                                 }))))
                             .child(input_cell(&v.key, 1., true, window, cx))
@@ -464,11 +475,13 @@ impl Workbench {
                                     let variable = &mut this.environments[id].variables[i];
                                     variable.secret = *checked;
                                     variable.value.update(cx, |s, cx| s.set_masked(*checked, window, cx));
+                                    this.close_warning.edited();
                                     cx.notify();
                                 }))))
                             .child(fixed_cell(40., true).child(action("remove").size(px(28.)).child("×")
                                 .accessibility_label("Remover variável").on_click(cx.listener(move |this, _, _, cx| {
                                     this.environments[id].variables.remove(i);
+                                    this.close_warning.edited();
                                     cx.notify();
                                 }))))
                     })))
