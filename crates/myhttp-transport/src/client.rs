@@ -105,10 +105,16 @@ impl TransportClient {
                 ));
             }
 
+            // Os cookies do jar valem só para este salto e não entram em `headers`.
+            let mut hop_headers = headers.clone();
+            if let Some(jar) = &self.options.cookie_jar {
+                jar.apply(&current_url, &mut hop_headers);
+            }
+
             let (hyper_req, via_http_proxy) = build_hyper_request(
                 &method,
                 &current_url,
-                &headers,
+                &hop_headers,
                 body.as_deref(),
                 self.proxy.as_deref(),
             )?;
@@ -121,6 +127,9 @@ impl TransportClient {
             let status = response.status().as_u16();
             if via_http_proxy && status == 407 {
                 return Err(TransportError::proxy_auth_refused());
+            }
+            if let Some(jar) = &self.options.cookie_jar {
+                jar.store_response(&current_url, response.headers());
             }
 
             if let RedirectPolicy::Follow { max_redirects } = self.options.redirect_policy

@@ -16,8 +16,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use myhttp_core::PreparedRequest;
 use myhttp_transport::{
-    CancelHandle, ClientIdentity, ErrorKind, HttpResponse, HttpRuntime, HttpVersion, ProxyOptions,
-    RedirectPolicy, TlsOptions, TransportClient, TransportError, TransportOptions,
+    CancelHandle, ClientIdentity, CookieJar, ErrorKind, HttpResponse, HttpRuntime, HttpVersion,
+    ProxyOptions, RedirectPolicy, TlsOptions, TransportClient, TransportError, TransportOptions,
 };
 use rustls::RootCertStore;
 use rustls::crypto::CryptoProvider;
@@ -1398,4 +1398,402 @@ fn debug_and_errors_redact_private_keys_and_proxy_credentials() {
     let socks = ProxyOptions::new("socks5://127.0.0.1:1080");
     let error = creation_error(TlsOptions::default(), Some(socks));
     assert_eq!(error.kind(), ErrorKind::InvalidRequest);
+}
+
+/// Lista de sufixos públicos mínima, no formato de `public_suffix_list.dat`.
+const SUFFIX_LIST: &str = "// ===BEGIN ICANN DOMAINS===\ncom\nbr\ncom.br\n";
+
+/// Define os cookies de `x-set` (separados por `|`), redireciona para `x-location` quando o
+/// caminho é `/redirect` e devolve no corpo cada cabeçalho `Cookie` recebido, um por linha.
+///
+/// Também serve de proxy HTTP, o que permite testar domínios fictícios sem sair do loopback.
+async fn cookie_handler(req: Request<Incoming>) -> Response<BoxedBody> {
+    let received: Vec<&str> = req
+        .headers()
+        .get_all(http::header::COOKIE)
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect();
+    let mut response = Response::builder();
+    let path = req.uri().path();
+    if (path.ends_with("/set") || path == "/redirect")
+        && let Some(cookies) = req.headers().get("x-set")
+    {
+        for cookie in cookies.to_str().unwrap().split('|') {
+            response = response.header("Set-Cookie", cookie);
+        }
+    }
+    if path == "/redirect" {
+        response = response
+            .status(StatusCode::FOUND)
+            .header("Location", req.headers()["x-location"].clone());
+    }
+    response.body(full_body(received.join("\n"))).unwrap()
+}
+
+fn jar_client(jar: &CookieJar, proxy: Option<&TestServer>) -> TransportClient {
+    TransportClient::new(TransportOptions {
+        redirect_policy: RedirectPolicy::Follow { max_redirects: 4 },
+        proxy: proxy.map(|server| ProxyOptions::new(server.base_url())),
+        cookie_jar: Some(jar.clone()),
+        ..TransportOptions::default()
+    })
+    .unwrap()
+}
+
+/// Envia um GET e devolve os cabeçalhos `Cookie` vistos pelo servidor final.
+fn exchange(client: &TransportClient, url: &str, headers: Vec<(&str, &str)>) -> String {
+    let request = prepare(Method::GET, url, headers, None);
+    let response = runtime()
+        .send_blocking(client, &request, CancelHandle::new())
+        .unwrap();
+    String::from_utf8(response.body).unwrap()
+}
+
+fn sent(client: &TransportClient, url: &str) -> String {
+    exchange(client, url, vec![])
+}
+
+fn define(client: &TransportClient, url: &str, cookies: &str) {
+    exchange(client, url, vec![("x-set", cookies)]);
+}
+
+fn names(jar: &CookieJar) -> Vec<String> {
+    jar.list().into_iter().map(|cookie| cookie.name).collect()
+}
+
+#[test]
+fn cookie_jars_are_isolated_and_absent_by_default() {
+    let server = TestServer::http1(cookie_handler);
+    let base = server.base_url();
+    let (first, second) = (CookieJar::new(), CookieJar::new());
+    let first_client = jar_client(&first, None);
+    let second_client = jar_client(&second, None);
+
+    define(&first_client, &format!("{base}/set"), "workspace=um");
+    assert_eq!(sent(&first_client, &base), "workspace=um");
+    assert_eq!(sent(&second_client, &base), "");
+    assert!(second.list().is_empty());
+
+    // Clientes que recebem clones do mesmo jar compartilham o conteúdo.
+    assert_eq!(
+        sent(&jar_client(&first.clone(), None), &base),
+        "workspace=um"
+    );
+    assert_ne!(first, second);
+
+    // Sem jar nada é guardado nem acrescentado, e o `Cookie` manual segue como foi escrito.
+    let plain = client(TlsOptions::default(), None);
+    assert!(plain.options().cookie_jar.is_none());
+    define(&plain, &format!("{base}/set"), "solto=1");
+    assert_eq!(sent(&plain, &base), "");
+    assert_eq!(
+        exchange(&plain, &base, vec![("cookie", "a=1"), ("cookie", "b=2")]),
+        "a=1\nb=2"
+    );
+}
+
+#[test]
+fn cookie_path_domain_and_expiration_rules() {
+    let server = TestServer::http1(cookie_handler);
+    let jar = CookieJar::new();
+    let client = jar_client(&jar, Some(&server));
+    let origin = "http://app.exemplo.com";
+
+    define(
+        &client,
+        &format!("{origin}/api/set"),
+        "padrao=1|raiz=2; Path=/|alheio=3; Domain=outro.com|\
+         vencido=4; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    );
+    assert_eq!(names(&jar), ["raiz", "padrao"]);
+    // Caminho padrão `/api`, com o mais específico enviado primeiro.
+    assert_eq!(
+        sent(&client, &format!("{origin}/api/x")),
+        "padrao=1; raiz=2"
+    );
+    assert_eq!(sent(&client, &format!("{origin}/apix")), "raiz=2");
+    assert_eq!(sent(&client, &format!("{origin}/outro")), "raiz=2");
+    // Cookie sem `Domain` não vale para outro host.
+    assert_eq!(sent(&client, "http://outro.com/api/x"), "");
+    assert_eq!(sent(&client, "http://sub.app.exemplo.com/api/x"), "");
+
+    // `Max-Age=0` apaga um cookie existente.
+    define(
+        &client,
+        &format!("{origin}/set"),
+        "raiz=; Path=/; Max-Age=0",
+    );
+    assert_eq!(names(&jar), ["padrao"]);
+
+    define(
+        &client,
+        &format!("{origin}/set"),
+        "curto=5; Path=/; Max-Age=1",
+    );
+    assert_eq!(sent(&client, &format!("{origin}/")), "curto=5");
+    assert!(jar.list().iter().any(|cookie| cookie.expires.is_some()));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(sent(&client, &format!("{origin}/")), "");
+    assert_eq!(names(&jar), ["padrao"]);
+    assert_eq!(jar.value("app.exemplo.com", "/", "curto"), None);
+}
+
+#[test]
+fn secure_cookies_require_https() {
+    let (_dir, ca_der, acceptor) = generate_ca_and_server_tls(true);
+    let tls_server = TestServer::http2_tls(acceptor, cookie_handler);
+    let server = TestServer::http1(cookie_handler);
+    let jar = CookieJar::new();
+    let secure_client = TransportClient::new(TransportOptions {
+        tls: trust(&ca_der, None),
+        cookie_jar: Some(jar.clone()),
+        ..TransportOptions::default()
+    })
+    .unwrap();
+    let https = tls_server.https_url();
+
+    define(
+        &secure_client,
+        &format!("{https}/set"),
+        "seguro=1; Secure; HttpOnly; Path=/|comum=2; Path=/",
+    );
+    // Em HTTP/2 o conjunto também chega num único cabeçalho.
+    assert_eq!(sent(&secure_client, &https), "comum=2; seguro=1");
+    // Mesmo em loopback, `Secure` não vai por `http`; a porta não separa cookies.
+    assert_eq!(sent(&secure_client, &server.base_url()), "comum=2");
+
+    let listed = jar.list();
+    let flags: Vec<_> = listed
+        .iter()
+        .map(|cookie| (cookie.name.as_str(), cookie.secure, cookie.http_only))
+        .collect();
+    assert_eq!(flags, [("comum", false, false), ("seguro", true, true)]);
+    assert_eq!(listed[0].domain, "127.0.0.1");
+    assert_eq!(listed[0].path, "/");
+    assert!(listed[0].host_only);
+    assert_eq!(listed[0].expires, None);
+}
+
+#[test]
+fn cookie_domain_needs_the_public_suffix_list() {
+    let server = TestServer::http1(cookie_handler);
+    let cookies = "sufixo=1; Domain=com.br|amplo=2; Domain=.exemplo.com.br|\
+                   proprio=3; Domain=app.exemplo.com.br";
+    let set_url = "http://app.exemplo.com.br/set";
+
+    // Sem a lista, só `Domain` igual ao host é aceito, e sem alcançar subdomínios.
+    let strict = CookieJar::new();
+    let client = jar_client(&strict, Some(&server));
+    define(&client, set_url, cookies);
+    assert_eq!(names(&strict), ["proprio"]);
+    assert!(strict.list()[0].host_only);
+    assert_eq!(
+        sent(&client, "http://sub.app.exemplo.com.br/"),
+        "",
+        "cookie só do host"
+    );
+    define(&client, "http://com.br/set", "raiz=4; Domain=com.br");
+    assert_eq!(sent(&client, "http://outra.com.br/"), "");
+
+    let listed = CookieJar::with_public_suffix_list(SUFFIX_LIST).unwrap();
+    let client = jar_client(&listed, Some(&server));
+    define(&client, set_url, cookies);
+    assert_eq!(names(&listed), ["proprio", "amplo"]);
+    assert_eq!(sent(&client, "http://api.exemplo.com.br/"), "amplo=2");
+    assert_eq!(sent(&client, "http://loja.com.br/"), "");
+    // O próprio sufixo pode ter cookie, restrito a ele.
+    define(&client, "http://com.br/set", "raiz=4; Domain=com.br");
+    assert_eq!(sent(&client, "http://com.br/"), "raiz=4");
+    assert_eq!(sent(&client, "http://loja.com.br/"), "");
+
+    let error = CookieJar::with_public_suffix_list("isto não é uma lista").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidRequest);
+}
+
+#[test]
+fn redirects_store_and_send_cookies_on_every_hop() {
+    let server = TestServer::http1(cookie_handler);
+    let other = TestServer::http1(cookie_handler);
+    let jar = CookieJar::new();
+    let client = jar_client(&jar, None);
+    let destination = format!("{}/fim", other.base_url());
+
+    // Outra porta é outra origem: o `Cookie` manual some, mas o do jar (por host) segue.
+    let received = exchange(
+        &client,
+        &format!("{}/redirect", server.base_url()),
+        vec![
+            ("x-set", "sessao=nova; Path=/"),
+            ("x-location", &destination),
+            ("cookie", "manual=1"),
+        ],
+    );
+    assert_eq!(received, "sessao=nova");
+
+    // Entre hosts, cada salto leva só os cookies do próprio destino.
+    let proxy = TestServer::http1(cookie_handler);
+    let jar = CookieJar::new();
+    let client = jar_client(&jar, Some(&proxy));
+    define(&client, "http://b.exemplo.com/set", "destino=b; Path=/");
+    let hop = |location| vec![("x-set", "origem=a; Path=/"), ("x-location", location)];
+    let received = exchange(
+        &client,
+        "http://a.exemplo.com/redirect",
+        hop("http://b.exemplo.com/fim"),
+    );
+    assert_eq!(received, "destino=b");
+    assert_eq!(sent(&client, "http://a.exemplo.com/"), "origem=a");
+
+    // O 3xx devolvido sem ser seguido também guarda o `Set-Cookie`.
+    let jar = CookieJar::new();
+    let no_follow = TransportClient::new(TransportOptions {
+        cookie_jar: Some(jar.clone()),
+        ..TransportOptions::default()
+    })
+    .unwrap();
+    let url = format!("{}/redirect", server.base_url());
+    exchange(&no_follow, &url, hop("/fim"));
+    assert_eq!(names(&jar), ["origem"]);
+}
+
+#[test]
+fn manual_cookie_takes_precedence_over_the_jar() {
+    let server = TestServer::http1(cookie_handler);
+    let base = server.base_url();
+    let jar = CookieJar::new();
+    let client = jar_client(&jar, None);
+    define(&client, &format!("{base}/set"), "a=jar|b=jar");
+
+    let received = exchange(
+        &client,
+        &base,
+        vec![("cookie", "a=manual; "), ("cookie", "c=manual")],
+    );
+    assert_eq!(received, "a=manual; c=manual; b=jar");
+    // A precedência vale só para a requisição: o jar não muda.
+    assert_eq!(sent(&client, &base), "a=jar; b=jar");
+
+    // No redirecionamento da mesma origem, o manual continua e não se duplica.
+    let received = exchange(
+        &client,
+        &format!("{base}/redirect"),
+        vec![("x-location", "/fim"), ("cookie", "a=manual")],
+    );
+    assert_eq!(received, "a=manual; b=jar");
+}
+
+#[test]
+fn cookie_jar_can_be_disabled_and_emptied() {
+    let server = TestServer::http1(cookie_handler);
+    let base = server.base_url();
+    let jar = CookieJar::new();
+    let client = jar_client(&jar, None);
+    define(&client, &format!("{base}/set"), "a=1|b=2|c=3");
+
+    jar.set_enabled(false);
+    assert!(!jar.is_enabled());
+    define(&client, &format!("{base}/set"), "d=4|a=trocado");
+    assert_eq!(sent(&client, &base), "");
+    assert_eq!(
+        exchange(&client, &base, vec![("cookie", "m=1"), ("cookie", "n=2")]),
+        "m=1\nn=2"
+    );
+    assert_eq!(names(&jar), ["a", "b", "c"]);
+    assert_eq!(jar.value("127.0.0.1", "/", "a").as_deref(), Some("1"));
+
+    jar.set_enabled(true);
+    assert_eq!(sent(&client, &base), "a=1; b=2; c=3");
+
+    assert!(jar.remove("127.0.0.1", "/", "b"));
+    assert!(!jar.remove("127.0.0.1", "/", "b"));
+    assert_eq!(sent(&client, &base), "a=1; c=3");
+
+    jar.clear();
+    assert!(jar.list().is_empty());
+    assert_eq!(sent(&client, &base), "");
+}
+
+#[test]
+fn cookie_json_round_trip_keeps_only_persistent_cookies_and_reapplies_rules() {
+    let server = TestServer::http1(cookie_handler);
+    let jar = CookieJar::with_public_suffix_list(SUFFIX_LIST).unwrap();
+    let client = jar_client(&jar, Some(&server));
+    define(
+        &client,
+        "http://app.exemplo.com.br/set",
+        "sessao=s; Path=/|host=h; Path=/; Max-Age=600; Secure; HttpOnly|\
+         amplo=d; Path=/; Max-Age=600; Domain=exemplo.com.br",
+    );
+    let json = jar.to_json().unwrap();
+    assert!(!json.contains("sessao"));
+    let persistent: Vec<_> = jar
+        .list()
+        .into_iter()
+        .filter(|cookie| cookie.expires.is_some())
+        .collect();
+    assert_eq!(persistent.len(), 2);
+
+    let restored = CookieJar::with_public_suffix_list(SUFFIX_LIST).unwrap();
+    restored.load_json(&json).unwrap();
+    let loaded = restored.list();
+    assert_eq!(loaded.len(), 2);
+    for (before, after) in persistent.iter().zip(&loaded) {
+        assert_eq!(
+            (&before.domain, &before.path, &before.name),
+            (&after.domain, &after.path, &after.name)
+        );
+        assert_eq!(
+            (before.host_only, before.secure, before.http_only),
+            (after.host_only, after.secure, after.http_only)
+        );
+    }
+    assert_eq!(
+        restored.value("app.exemplo.com.br", "/", "host").as_deref(),
+        Some("h")
+    );
+
+    // Sem a lista, o cookie de domínio não é carregado.
+    let strict = CookieJar::new();
+    strict.load_json(&json).unwrap();
+    assert_eq!(names(&strict), ["host"]);
+
+    // Uma lista que passou a tratar o domínio como sufixo restringe o cookie ao próprio nome.
+    let newer =
+        CookieJar::with_public_suffix_list(&format!("{SUFFIX_LIST}exemplo.com.br\n")).unwrap();
+    newer.load_json(&json).unwrap();
+    let narrowed = jar_client(&newer, Some(&server));
+    assert_eq!(sent(&narrowed, "http://api.exemplo.com.br/"), "");
+
+    // Conteúdo inválido não altera o jar nem aparece no erro.
+    let broken = json.replace('{', "[");
+    let error = restored.load_json(&broken).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidRequest);
+    assert!(!error.message().contains("host=h"));
+    assert_eq!(restored.list().len(), 2);
+}
+
+#[test]
+fn cookie_debug_output_has_no_values() {
+    let server = TestServer::http1(cookie_handler);
+    let jar = CookieJar::new();
+    let client = jar_client(&jar, None);
+    define(
+        &client,
+        &format!("{}/set", server.base_url()),
+        "token=VALOR-SECRETO; Max-Age=600",
+    );
+    assert_eq!(
+        jar.value("127.0.0.1", "/", "token").as_deref(),
+        Some("VALOR-SECRETO")
+    );
+
+    for rendered in [
+        format!("{jar:?}"),
+        format!("{jar:#?}"),
+        format!("{:?}", jar.list()),
+        format!("{:?}", client.options()),
+    ] {
+        assert!(!rendered.contains("VALOR-SECRETO"), "{rendered}");
+    }
 }
