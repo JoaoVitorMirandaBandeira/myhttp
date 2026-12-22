@@ -9,6 +9,7 @@ use super::*;
 mod import;
 mod organize;
 mod preview;
+mod upload;
 
 impl Store {
     /// Salva um formulário direto numa posição, como uma aba sem rascunho recuperado.
@@ -391,7 +392,7 @@ fn content_that_the_file_cannot_represent_is_refused() {
         enabled: false,
         ..Row::new("a", "1")
     };
-    let refused: [fn(&mut Form, Row); 8] = [
+    let refused: [fn(&mut Form, Row); 7] = [
         |form, disabled| form.headers = vec![disabled],
         |form, disabled| form.params = vec![disabled],
         |form, disabled| {
@@ -399,8 +400,10 @@ fn content_that_the_file_cannot_represent_is_refused() {
             form.urlencoded = vec![disabled];
         },
         |form, _| form.headers = vec![Row::new("", "sem nome")],
-        |form, _| form.body_kind = BodyKind::FormData,
-        |form, _| form.body_kind = BodyKind::Binary,
+        |form, _| {
+            form.body_kind = BodyKind::FormData;
+            form.multipart = vec![MultipartRow::text("", "sem nome")];
+        },
         |form, _| form.body_kind = BodyKind::GraphQl,
         |form, _| {
             form.body_kind = BodyKind::Raw;

@@ -466,11 +466,11 @@ fn a_recovered_draft_can_return_to_the_authentication_of_the_file() {
 fn what_cannot_be_saved_does_not_become_a_draft() {
     let (dir, mut store) = opened();
     let bytes = fs::read(dir.file()).unwrap();
-    let mut form_data = changed(&store, (0, 0));
-    form_data.form.body_kind = BodyKind::FormData;
+    let mut graphql = changed(&store, (0, 0));
+    graphql.form.body_kind = BodyKind::GraphQl;
     let mut disabled = changed(&store, (0, 1));
     disabled.form.headers[0].enabled = false;
-    let states = store.store_drafts(&[form_data, disabled]).unwrap();
+    let states = store.store_drafts(&[graphql, disabled]).unwrap();
     assert!(
         states
             .iter()

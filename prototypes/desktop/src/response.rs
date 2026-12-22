@@ -108,14 +108,21 @@ impl Workbench {
                 }
                 let PreparedSend {
                     request,
+                    upload,
                     auth,
                     credentials,
                 } = prepared?;
                 let authorization = describe_auth(&request, &auth);
                 let exchange = if live_http {
                     cx.background_executor()
-                        .spawn(live_http::send(request, request_cancel))
+                        .spawn(live_http::send(request, upload, request_cancel))
                         .await?
+                } else if upload.is_some() {
+                    Err(SendError {
+                        title: "Simulação não envia arquivos",
+                        detail: "Ative o modo HTTP real na barra superior para enviar arquivo ou multipart."
+                            .to_owned(),
+                    })?
                 } else {
                     simulate_prepared(&request)?
                 };

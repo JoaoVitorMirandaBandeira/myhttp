@@ -15,6 +15,7 @@ mod session;
 mod store;
 mod theme;
 mod tree;
+mod upload;
 
 use std::{borrow::Cow, collections::VecDeque, fmt};
 
@@ -490,6 +491,16 @@ impl Draft {
             raw: self.body.raw.read(cx).value().to_string(),
             urlencoded: if self.body.kind == BodyKind::UrlEncoded {
                 rows(&self.body.urlencoded, "corpo urlencoded")?
+            } else {
+                Vec::new()
+            },
+            file_path: if self.body.kind == BodyKind::Binary {
+                self.body.binary_path().to_owned()
+            } else {
+                String::new()
+            },
+            multipart: if self.body.kind == BodyKind::FormData {
+                self.body.multipart.snapshot(cx)
             } else {
                 Vec::new()
             },
@@ -1845,7 +1856,6 @@ impl Workbench {
         match kind {
             PairKind::Params => &draft.parameters,
             PairKind::Headers => &draft.headers,
-            PairKind::FormData => &draft.body.form,
             PairKind::UrlEncoded => &draft.body.urlencoded,
         }
     }
@@ -1855,7 +1865,6 @@ impl Workbench {
         match kind {
             PairKind::Params => &mut draft.parameters,
             PairKind::Headers => &mut draft.headers,
-            PairKind::FormData => &mut draft.body.form,
             PairKind::UrlEncoded => &mut draft.body.urlencoded,
         }
     }
