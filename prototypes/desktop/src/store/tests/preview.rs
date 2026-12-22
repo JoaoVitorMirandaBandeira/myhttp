@@ -1,5 +1,17 @@
 //! Envio, inspeção e escopos.
 
+use std::time::Duration;
+
+use myhttp_secrets::{
+    MapEnv, MemorySecretStore, SecretResolver, SecretStore, SecretValue, UnavailableStore,
+};
+use myhttp_transport::{HttpResponse, HttpVersion, ResponseTiming};
+
+use crate::{
+    auth_response::{contextualize, describe_auth},
+    demo::Exchange,
+};
+
 use super::{
     super::{
         keep_origins,
@@ -101,6 +113,26 @@ fn sending_uses_the_precedence_and_authentication_of_the_core() {
 }
 
 #[test]
+fn sensitive_variables_are_listed_wherever_they_are_sent() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    // Marcada como secreta, com nome comum e usada num corpo.
+    let variables = &mut screen.environment.as_mut().unwrap().variables;
+    let host = variables
+        .iter_mut()
+        .find(|variable| variable.name == "host");
+    host.unwrap().secret = true;
+    let mut post = tab(&store, 0);
+    post.form.method = "POST".into();
+    post.form.body_kind = BodyKind::Raw;
+    post.form.raw = "{\"nota\": \"{{host}}\"}".into();
+    let prepared = store.prepare(&post, &screen).ok().unwrap();
+    assert!(prepared.secrets.contains(&"ambiente.test".to_owned()));
+    // `cracha` vem da autenticação herdada da coleção.
+    assert!(prepared.secrets.contains(&"abc".to_owned()));
+}
+
+#[test]
 fn variables_of_the_request_win_over_the_environment() {
     let (_dir, mut store) = scoped();
     let mut next = store.workspace().clone();
@@ -117,6 +149,58 @@ fn variables_of_the_request_win_over_the_environment() {
     let inspected = store.inspect(&tab(&store, 0), &screen(&store)).unwrap();
     assert_eq!(used(&inspected, "base").origin, "Requisição");
     assert_eq!(used(&inspected, "base").overrides, ["Coleção Primeira"]);
+}
+
+#[test]
+fn a_saved_invalid_name_only_blocks_the_requests_that_use_it() {
+    let (_dir, mut store) = scoped();
+    let mut next = store.workspace().clone();
+    let variables = &mut next.environments[0].variables;
+    variables.insert("a\"b".into(), "x".into());
+    variables.insert(" solto ".into(), "y".into());
+    variables.insert(String::new(), "sem nome".into());
+    variables.insert("via".into(), "{{a\"b}}".into());
+    store.write(next).unwrap();
+
+    let screen = screen(&store);
+    assert!(store.prepare(&tab(&store, 0), &screen).is_ok());
+
+    for reference in ["{{a\"b}}", "{{via}}", "{{solto}}"] {
+        let mut edit = tab(&store, 0);
+        edit.form.headers = vec![Row::new("X-Uso", reference)];
+        let error = refusal(&store, &edit, &screen);
+        assert!(
+            error.detail.contains("Nome de variável inválido"),
+            "{reference}: {}",
+            error.detail
+        );
+        let inspected = store.inspect(&edit, &screen).unwrap();
+        assert!(inspected.errors.contains(&error.detail), "{reference}");
+    }
+
+    // Digitado na tela e ainda não salvo, continua recusado.
+    let mut typed = screen.clone();
+    let variables = &mut typed.environment.as_mut().unwrap().variables;
+    variables.push(Variable {
+        name: "novo\"".into(),
+        value: "z".into(),
+        enabled: true,
+        secret: false,
+    });
+    assert!(store.prepare(&tab(&store, 0), &typed).is_err());
+
+    // Salvar o ambiente também continua recusando.
+    let mut form = screen.environment.unwrap();
+    form.name = "Outro nome".into();
+    let error = store
+        .save_environment(Some(0), &form, Active::Keep)
+        .unwrap_err();
+    assert!(error.contains("sem nome"), "{error}");
+    form.variables.retain(|variable| !variable.name.is_empty());
+    let error = store
+        .save_environment(Some(0), &form, Active::Keep)
+        .unwrap_err();
+    assert!(error.contains("Nome de variável inválido"), "{error}");
 }
 
 #[test]
@@ -533,8 +617,309 @@ fn a_vault_reference_is_never_sent_as_text() {
     let (_dir, store) = scoped();
     let mut screen = screen(&store);
     screen.environment.as_mut().unwrap().variables[0].value = "myhttp-secret://env/TOKEN".into();
+    // O cofre falso está vazio: sem o valor, nada é enviado.
     let error = refusal(&store, &tab(&store, 0), &screen);
-    assert_eq!(error.title, "Credencial não suportada");
+    assert_eq!(error.title, "Credencial indisponível");
+    assert!(error.detail.contains("TOKEN"), "{}", error.detail);
+
+    let vault = vault_with(&[], &[("TOKEN", "valor-do-ambiente")]);
+    let sent = send_with(&store, &tab(&store, 0), &screen, &vault)
+        .ok()
+        .unwrap();
+    assert_eq!(
+        header(&sent.request, "authorization"),
+        "Bearer valor-do-ambiente"
+    );
+}
+
+/// Cofre em memória e ambiente falso.
+fn vault_with(keyring: &[(&str, &str)], env: &[(&str, &str)]) -> SecretResolver {
+    let store = MemorySecretStore::new();
+    for (id, value) in keyring {
+        store.set(id, id, &SecretValue::new(*value)).unwrap();
+    }
+    let env = MapEnv(
+        env.iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+    );
+    SecretResolver::new(Box::new(store), Box::new(env))
+}
+
+fn send_with(
+    store: &Store,
+    edit: &Edit,
+    screen: &Screen,
+    vault: &SecretResolver,
+) -> Result<Prepared, crate::demo::SendError> {
+    store
+        .outgoing(edit, screen)?
+        .prepare(|reference| vault.resolve(reference))
+}
+
+const KEY: &str = "myhttp-secret://keyring/chave";
+
+#[test]
+fn references_are_resolved_like_the_send_command() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    screen.environment.as_mut().unwrap().variables[0].value = KEY.into();
+    let mut edit = tab(&store, 0);
+    edit.form.headers = vec![
+        Row::new("X-Direto", "myhttp-secret://env/OUTRO"),
+        Row::new("X-Esquema", "Basic myhttp-secret://env/OUTRO"),
+        Row::new("X-Composto", "id-{{cracha}}"),
+        Row::new("X-Livre", "texto"),
+    ];
+    let vault = vault_with(
+        &[("chave", "valor-do-keyring")],
+        &[("OUTRO", "outro-valor")],
+    );
+    let mut reads = Vec::new();
+    let sent = store
+        .outgoing(&edit, &screen)
+        .ok()
+        .unwrap()
+        .prepare(|reference| {
+            reads.push(reference.to_string());
+            vault.resolve(reference)
+        })
+        .ok()
+        .unwrap();
+    // Uma leitura por referência, mesmo usada várias vezes.
+    assert_eq!(reads, ["myhttp-secret://env/OUTRO", KEY]);
+    for (name, value) in [
+        ("x-direto", "outro-valor"),
+        ("x-esquema", "Basic outro-valor"),
+        ("x-composto", "id-valor-do-keyring"),
+        ("authorization", "Bearer valor-do-keyring"),
+        ("x-livre", "texto"),
+    ] {
+        let found = sent.request.headers.iter().find(|(key, _)| key == name);
+        let (_, found) = found.unwrap_or_else(|| panic!("{name} ausente"));
+        assert_eq!(found.as_bytes(), value.as_bytes(), "{name}");
+        assert_eq!(found.is_sensitive(), name != "x-livre", "{name}");
+    }
+    assert_eq!(
+        sent.redactor
+            .redact_text("falha em valor-do-keyring e outro-valor"),
+        "falha em [REDACTED] e [REDACTED]"
+    );
+}
+
+#[test]
+fn a_misplaced_or_invalid_reference_is_refused_without_reading_the_vault() {
+    let (_dir, store) = scoped();
+    for value in [
+        "prefixo myhttp-secret://env/TOKEN",
+        "Token myhttp-secret://env/TOKEN",
+        "myhttp-secret://outro/TOKEN",
+    ] {
+        let mut edit = tab(&store, 0);
+        edit.form.auth = AuthType::None;
+        edit.form.headers = vec![Row::new("X-Chave", value)];
+        let result = store
+            .outgoing(&edit, &screen(&store))
+            .ok()
+            .unwrap()
+            .prepare(|_| panic!("o cofre não deveria ser lido: {value}"));
+        assert_eq!(
+            result.err().unwrap().title,
+            "Credencial indisponível",
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_request_without_references_never_reads_the_vault() {
+    let (_dir, store) = scoped();
+    let sent = store
+        .outgoing(&tab(&store, 0), &screen(&store))
+        .ok()
+        .unwrap()
+        .prepare(|_| panic!("o cofre não deveria ser lido"));
+    assert!(sent.is_ok());
+}
+
+#[test]
+fn a_vault_failure_is_a_send_error_without_any_value() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    screen.environment.as_mut().unwrap().variables[0].value = KEY.into();
+    let locked = SecretResolver::new(
+        Box::new(UnavailableStore::locked()),
+        Box::<MapEnv>::default(),
+    );
+    let error = send_with(&store, &tab(&store, 0), &screen, &locked)
+        .err()
+        .unwrap();
+    assert_eq!(error.title, "Credencial indisponível");
+    assert!(error.detail.contains("bloqueado"), "{}", error.detail);
+
+    // O que já tinha sido lido não vai para a mensagem da falha seguinte.
+    let mut edit = tab(&store, 0);
+    edit.form.auth = AuthType::None;
+    edit.form.headers = vec![
+        Row::new("X-Um", "{{cracha}}"),
+        Row::new("X-Dois", "myhttp-secret://env/AUSENTE"),
+    ];
+    let vault = vault_with(&[("chave", "valor-do-keyring")], &[]);
+    let error = send_with(&store, &edit, &screen, &vault).err().unwrap();
+    assert!(error.detail.contains("AUSENTE"), "{}", error.detail);
+    assert!(
+        !error.detail.contains("valor-do-keyring"),
+        "{}",
+        error.detail
+    );
+}
+
+#[test]
+fn the_simulation_checks_the_reference_but_sends_a_placeholder() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    screen.environment.as_mut().unwrap().variables[0].value = KEY.into();
+    let sent = store
+        .outgoing(&tab(&store, 0), &screen)
+        .ok()
+        .unwrap()
+        .prepare(simulated_vault)
+        .ok()
+        .unwrap();
+    assert_eq!(
+        header(&sent.request, "authorization"),
+        "Bearer valor-do-cofre"
+    );
+}
+
+#[test]
+fn a_credential_from_the_vault_never_reaches_the_authentication_panel() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    screen.environment.as_mut().unwrap().variables[0].value = KEY.into();
+    let vault = vault_with(
+        &[("chave", "valor-do-keyring")],
+        &[
+            ("USUARIO", "usuario-do-cofre"),
+            ("CORPO", "segredo-do-corpo"),
+        ],
+    );
+    // O corpo não tem nome de credencial: só a lista do cofre alcança o valor.
+    let mut bearer = tab(&store, 0);
+    bearer.form.method = "POST".into();
+    bearer.form.body_kind = BodyKind::Raw;
+    bearer.form.raw = "myhttp-secret://env/CORPO".into();
+    // A senha do Basic é composta, e o servidor a devolve já decodificada.
+    let mut basic = tab(&store, 0);
+    basic.form.auth = AuthType::Basic;
+    basic.form.auth_name = "myhttp-secret://env/USUARIO".into();
+    basic.form.auth_value = "prefixo-{{cracha}}".into();
+
+    for (edit, echo, masked) in [
+        (
+            &bearer,
+            "valor-do-keyring e segredo-do-corpo",
+            "•••• e ••••",
+        ),
+        (
+            &basic,
+            "usuario-do-cofre:prefixo-valor-do-keyring",
+            "••••:••••",
+        ),
+    ] {
+        let sent = send_with(&store, edit, &screen, &vault).ok().unwrap();
+        let body = format!(r#"{{"message":"Recusado {echo}"}}"#);
+        let response = Exchange::from_http(HttpResponse {
+            status: 401,
+            reason: None,
+            version: HttpVersion::Http11,
+            final_url: sent.request.url.clone(),
+            redirects: Vec::new(),
+            headers: vec![("www-authenticate".into(), format!("Basic realm=\"{echo}\""))],
+            body: body.clone().into_bytes(),
+            content_type: None,
+            timing: ResponseTiming {
+                ttfb: Duration::ZERO,
+                total: Duration::ZERO,
+            },
+        });
+        let authorization = describe_auth(&sent.request, &sent.auth, &sent.redactor);
+        let context = contextualize(&response, &authorization, "Local", &sent.credentials).unwrap();
+        assert_eq!(context.message, Some(format!("Recusado {masked}")));
+        assert_eq!(context.challenges, [format!("Basic realm=\"{masked}\"")]);
+        assert!(!context.authorization.contains("valor-do"));
+        // O corpo recebido não muda.
+        assert_eq!(response.original, body);
+        assert_eq!(response.bytes.as_deref(), Some(body.as_bytes()));
+    }
+}
+
+#[test]
+fn the_preview_says_the_value_comes_from_the_vault() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    let variables = &mut screen.environment.as_mut().unwrap().variables;
+    variables[0].value = KEY.into();
+    // Um nome sem cara de credencial também não mostra a referência como valor.
+    variables[1].value = "myhttp-secret://env/SERVIDOR".into();
+
+    let inspected = store.inspect(&tab(&store, 0), &screen).unwrap();
+    for name in ["cracha", "host"] {
+        assert_eq!(used(&inspected, name).value, FROM_VAULT, "{name}");
+        assert!(used(&inspected, name).sensitive, "{name}");
+    }
+    assert!(!inspected.auth.from_vault);
+
+    let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+    for masked in [true, false] {
+        let values = scopes.values(masked, None);
+        assert_eq!(values["cracha"], FROM_VAULT);
+        assert_eq!(values["base"], format!("http://{FROM_VAULT}"));
+    }
+
+    let mut direct = tab(&store, 0);
+    direct.form.auth = AuthType::Bearer;
+    direct.form.token = KEY.into();
+    assert!(store.inspect(&direct, &screen).unwrap().auth.from_vault);
+}
+
+#[test]
+fn the_rule_line_follows_what_is_on_screen() {
+    let (_dir, mut store) = scoped();
+    let rule = |store: &Store, edit: &Edit, screen: &Screen| {
+        let edited = store.edited(edit).unwrap();
+        store
+            .scopes(edit.slot, None, edit.base.as_ref(), screen)
+            .unwrap()
+            .rule(edit.form.auth, Some(&edited))
+    };
+    let typed = |store: &Store, token: &str| {
+        let mut edit = tab(store, 0);
+        edit.form.auth = AuthType::Bearer;
+        edit.form.token = token.into();
+        edit
+    };
+    let none = Screen::default();
+    assert!(rule(&store, &typed(&store, KEY), &none).from_vault);
+
+    // O que está salvo tem a referência, mas a tela já mostra outro texto.
+    let mut next = store.workspace().clone();
+    next.collections[0].requests[0].auth_type = AuthType::Bearer;
+    next.collections[0].requests[0].auth_value = KEY.into();
+    store.write(next).unwrap();
+    assert!(!rule(&store, &typed(&store, "texto"), &none).from_vault);
+
+    // Regra herdada com a referência escrita direto na coleção.
+    let node = NodeRef::Collection("c1".into());
+    let mut form = store.scope_form(&node).unwrap();
+    form.auth_fields.token = KEY.into();
+    let mut screen = screen(&store);
+    screen.scopes.push((node, form));
+    let inherited = store
+        .scopes(Some((0, 1)), None, None, &screen)
+        .unwrap()
+        .rule(AuthType::Inherit, None);
+    assert!(inherited.from_vault);
 }
 
 #[test]
@@ -665,6 +1050,9 @@ fn credential_headers_are_recognized_by_name() {
         "X-Api-Key",
         "X-Auth-Token",
         "Client-Secret",
+        "X-Goog-Api-Key",
+        "Private-Key",
+        "session_cookie",
     ] {
         assert!(sensitive_name(name), "{name}");
     }

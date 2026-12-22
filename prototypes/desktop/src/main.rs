@@ -1,15 +1,24 @@
 mod auth;
 mod auth_response;
 mod body;
+mod curl;
 mod demo;
 mod dialog;
 mod environments;
+mod history;
 mod import;
 mod inspection;
 mod json_format;
 mod live_http;
+mod network;
+mod network_tab;
+mod oauth;
+mod oauth_flow;
 mod pairs;
+mod redaction;
 mod response;
+mod response_model;
+mod response_view;
 mod scope_tab;
 mod session;
 mod store;
@@ -17,7 +26,7 @@ mod theme;
 mod tree;
 mod upload;
 
-use std::{borrow::Cow, collections::VecDeque, fmt};
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use auth::AuthInputs;
 use body::{BodyDraft, BodyKind};
@@ -31,7 +40,7 @@ use gpui_kit::{
     base::Button,
     component::{
         IndexPath, TITLE_BAR_HEIGHT, TitleBar,
-        input::{Escape as InputEscape, Input, InputEvent, InputState},
+        input::{Escape as InputEscape, Input, InputEvent, InputState, Paste as InputPaste},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         select::{Select, SelectEvent, SelectItem, SelectState},
         tooltip::Tooltip,
@@ -40,8 +49,11 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+use history::HistoryPanel;
+use network::Network;
+use network_tab::NetworkPanel;
 use pairs::{PairEditor, PairKind};
-use response::{HistoryEntry, ResponseState, ResponseTab, ResponseView};
+use response::{ResponseState, ResponseTab, ResponseView};
 use scope_tab::ScopeTab;
 use session::CloseWarning;
 use store::{Active, Form, Store, auth_label};
@@ -315,6 +327,8 @@ struct Draft {
     removed: bool,
     /// Por que a edição não está guardada como rascunho.
     draft_notice: Option<String>,
+    /// Avisos ou erro da última colagem ou cópia de cURL.
+    curl_notice: Vec<String>,
     _name_subscription: Subscription,
     method: HttpMethod,
     method_select: MethodSelectState,
@@ -452,6 +466,7 @@ impl Draft {
             edited: false,
             removed: false,
             draft_notice: None,
+            curl_notice: Vec::new(),
             _name_subscription: name_subscription,
             method,
             method_select,
@@ -517,6 +532,7 @@ enum Section {
     Collections,
     Environments,
     History,
+    Network,
 }
 
 impl Section {
@@ -525,6 +541,7 @@ impl Section {
             Self::Collections => "Coleções",
             Self::Environments => "Ambientes",
             Self::History => "Histórico",
+            Self::Network => "Rede",
         }
     }
 }
@@ -534,6 +551,7 @@ enum TabKey {
     Request(usize),
     Environment(usize),
     Scope(usize),
+    Network,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -623,13 +641,20 @@ struct Workbench {
     side_by_side: bool,
     live_http: bool,
     stacked_panels: [StackedPanel; RequestTab::ALL.len()],
-    history: VecDeque<HistoryEntry>,
+    history: HistoryPanel,
+    network: NetworkPanel,
+    oauth: oauth::OAuthPanel,
     _filter_subscription: Subscription,
     _shortcut_subscription: Subscription,
 }
 
 impl Workbench {
-    fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        store: Store,
+        network: Arc<Network>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let filter = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Buscar por nome, método, pasta ou URL")
         });
@@ -656,8 +681,10 @@ impl Workbench {
             }
             let _ = workbench.update(cx, |this, cx| {
                 let search_focused = this.filter.read(cx).focus_handle(cx).is_focused(window);
+                // Os atalhos das abas não valem com a tela de OAuth no lugar delas.
+                let covered = this.dialog.is_some() || this.oauth.visible;
                 if let Some(shortcut) =
-                    workspace_shortcut(&event.keystroke, this.dialog.is_some(), search_focused)
+                    workspace_shortcut(&event.keystroke, covered, search_focused)
                 {
                     this.tree.close_menu();
                     this.environment_popup = None;
@@ -684,6 +711,9 @@ impl Workbench {
             .collections
             .iter()
             .position(|collection| !collection.requests.is_empty());
+        let history = HistoryPanel::new(
+            store.history_file(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME")),
+        );
         let mut workbench = Self {
             filter,
             store,
@@ -715,7 +745,9 @@ impl Workbench {
                 preferred: None,
                 resized: false,
             }),
-            history: VecDeque::new(),
+            history,
+            network: NetworkPanel::new(network, window, cx),
+            oauth: oauth::OAuthPanel::default(),
             _filter_subscription: filter_subscription,
             _shortcut_subscription: shortcuts,
         };
@@ -724,6 +756,7 @@ impl Workbench {
         {
             workbench.open_request(collection, 0, window, cx);
         }
+        workbench.open_history(cx);
         workbench
     }
 
@@ -835,6 +868,7 @@ impl Workbench {
             self.discard_custom_method(id);
         }
         self.active = Some(key);
+        self.oauth.visible = false;
         self.tab_scroll.scroll_to_item(position);
         self.narrow_sidebar = false;
         self.environment_popup = None;
@@ -1050,6 +1084,7 @@ impl Workbench {
                     (Section::Collections, IconName::Folder),
                     (Section::Environments, IconName::List),
                     (Section::History, IconName::Clock),
+                    (Section::Network, IconName::Globe),
                 ]
                 .into_iter()
                 .enumerate()
@@ -1084,6 +1119,7 @@ impl Workbench {
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> Div {
+        let can_add = matches!(self.section, Section::Collections | Section::Environments);
         div()
             .flex()
             .flex_col()
@@ -1138,7 +1174,7 @@ impl Workbench {
                                     })),
                             )
                     })
-                    .when(self.section != Section::History, |heading| {
+                    .when(can_add, |heading| {
                         let collections = self.section == Section::Collections;
                         heading.child(
                             action("add-sidebar")
@@ -1172,6 +1208,8 @@ impl Workbench {
                     .pb_3()
                     .child(if self.section == Section::Environments {
                         self.environment_list(cx).into_any_element()
+                    } else if self.section == Section::Network {
+                        self.network_list(cx).into_any_element()
                     } else {
                         self.history_list(cx).into_any_element()
                     })
@@ -1226,6 +1264,15 @@ impl Workbench {
                                     .text_color(rgb(TEXT_MUTED))
                                     .child("VAR"),
                                 self.scope_dirty(id, cx),
+                            ),
+                            TabKey::Network => (
+                                "Rede".into(),
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(10.))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("NET"),
+                                self.network_dirty(cx),
                             ),
                         };
                         let active = self.active == Some(key);
@@ -1386,9 +1433,15 @@ impl Workbench {
             Some(TabKey::Request(id)) => {
                 self.save_request(id, window, cx);
             }
-            Some(TabKey::Environment(id)) => self.save_environment(id, cx),
+            Some(TabKey::Environment(id)) => {
+                self.save_environment(id, cx);
+            }
             Some(TabKey::Scope(id)) => {
                 self.save_scope(id, cx);
+            }
+            Some(TabKey::Network) => {
+                self.save_network(cx);
+                self.save_active_environment(cx);
             }
             None => self.save_active_environment(cx),
         }
@@ -1406,12 +1459,14 @@ impl Workbench {
         let saves_active = active != Active::Keep;
         let draft = &self.drafts[id];
         let name = draft.name.read(cx).value();
+        let mut notice = None;
         let result = draft
             .edit(cx)
             .and_then(|edit| self.store.save_edit(&edit, active))
-            .map(|slot| {
+            .map(|outcome| {
                 let draft = &mut self.drafts[id];
-                draft.slot = Some(slot);
+                draft.slot = Some(outcome.slot);
+                notice = outcome.notice;
                 draft.settle();
                 if saves_active {
                     self.active_environment_touched = false;
@@ -1424,10 +1479,33 @@ impl Workbench {
             self.schedule_autosave(cx);
         }
         self.report_save(result, cx);
+        if let Some(notice) = notice {
+            self.show_saved_credentials(id, window, cx);
+            self.save_error = Some(notice);
+        }
         saved
     }
 
-    fn save_environment(&mut self, id: usize, cx: &mut Context<Self>) {
+    /// Mostra o que o salvamento manteve do arquivo; o campo vazio na tela o apagaria no
+    /// próximo. Recriar os campos não conta como edição.
+    fn show_saved_credentials(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((collection, request)) = self.drafts[id].slot else {
+            return;
+        };
+        let saved = &self.store.workspace().collections[collection].requests[request];
+        let form = store::form_from_request(saved);
+        self.drafts[id].auth = AuthInputs::new(
+            TabKey::Request(id),
+            form.auth,
+            &form.auth_fields(),
+            window,
+            cx,
+        );
+        self.drafts[id].headers = PairEditor::new(id, PairKind::Headers, &form.headers, window, cx);
+    }
+
+    /// Salva o ambiente e devolve se deu certo.
+    fn save_environment(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
         let active = if self.active_environment_touched && self.active_environment == Some(id) {
             Active::Saved
         } else {
@@ -1446,7 +1524,9 @@ impl Workbench {
                 }
             })
             .map_err(|error| format!("Ambiente \"{}\" não foi salvo. {error}", form.name));
+        let saved = result.is_ok();
         self.report_save(result, cx);
+        saved
     }
 
     fn save_active_environment(&mut self, cx: &mut Context<Self>) {
@@ -1472,6 +1552,7 @@ impl Workbench {
     fn choose_environment(&mut self, id: Option<usize>) {
         self.active_environment = id;
         self.active_environment_touched = true;
+        self.close_warning.edited();
     }
 
     /// O ambiente ativo a gravar junto. Um ambiente que ainda não está no arquivo não é
@@ -1497,10 +1578,12 @@ impl Workbench {
 
     fn environment_dirty(&self, id: usize, cx: &App) -> bool {
         let environment = &self.environments[id];
-        environment.slot.is_none_or(|slot| {
-            let saved = &self.store.workspace().environments[slot];
-            store::apply_env_form(saved, &environment.form(cx)).map_or(true, |next| next != *saved)
-        })
+        !environment.removed
+            && environment.slot.is_none_or(|slot| {
+                let saved = &self.store.workspace().environments[slot];
+                store::apply_env_form(saved, &environment.form(cx))
+                    .map_or(true, |next| next != *saved)
+            })
     }
 
     fn breadcrumb(&self, draft: &Draft) -> String {
@@ -1523,6 +1606,7 @@ impl Workbench {
             .or_else(|| self.store.load_error())
             .into_iter()
             .chain(self.draft_error.as_deref())
+            .chain(self.history.error())
             .collect()
     }
 
@@ -1553,7 +1637,7 @@ impl Workbench {
         )
     }
 
-    fn request_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn request_bar(&self, window: &Window, narrow: bool, cx: &mut Context<Self>) -> Div {
         let request_id = self.current_request().expect("aba de requisição");
         let draft = &self.drafts[request_id];
         let method_width = if draft.editing_custom_method {
@@ -1593,6 +1677,31 @@ impl Workbench {
         if end < url.len() {
             segments.push(div().flex_none().child(url[end..].to_owned()));
         }
+        let copy_button = action("copy-curl")
+            .accessibility_label("Copiar como cURL")
+            .h(px(30.))
+            .px(px(14.))
+            .gap(px(6.))
+            .flex_none()
+            .border_1()
+            .border_color(rgb(BORDER_STRONG))
+            .child(Icon::new(IconName::Copy).size(px(14.)))
+            .child("Copiar como cURL")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.copy_curl(request_id, window, cx);
+            }));
+        let save_button = action("save-request")
+            .accessibility_label(save_label)
+            .h(px(30.))
+            .px(px(14.))
+            .gap(px(6.))
+            .flex_none()
+            .border_1()
+            .border_color(rgb(BORDER_STRONG))
+            .text_color(rgb(if draft.dirty { TEXT } else { TEXT_MUTED }))
+            .child(Icon::new(IconName::Save).size(px(14.)))
+            .child(save_label)
+            .on_click(cx.listener(|this, _, window, cx| this.save_current(window, cx)));
         div()
             .flex()
             .flex_col()
@@ -1602,40 +1711,48 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(48.))
                     .px_5()
+                    .when(narrow, |row| row.flex_wrap().min_h(px(40.)).py_1())
+                    .when(!narrow, |row| row.h(px(48.)))
                     .child(
                         div()
-                            .flex_none()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(self.breadcrumb(draft)),
-                    )
-                    .child(div().text_color(rgb(TEXT_SUBTLE)).child("/"))
-                    .child(
-                        div().w(px(280.)).min_w_0().child(
-                            Input::new(&draft.name)
-                                .appearance(false)
-                                .aria_label("Nome da requisição")
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD),
-                        ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        action("save-request")
-                            .accessibility_label(save_label)
-                            .h(px(30.))
-                            .px(px(14.))
-                            .gap(px(6.))
-                            .flex_none()
-                            .border_1()
-                            .border_color(rgb(BORDER_STRONG))
-                            .text_color(rgb(if draft.dirty { TEXT } else { TEXT_MUTED }))
-                            .child(Icon::new(IconName::Save).size(px(14.)))
-                            .child(save_label)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.save_current(window, cx)),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .when(narrow, |row| row.flex_1().min_w(px(320.)))
+                            .child(
+                                div()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .when(narrow, |crumb| crumb.flex_1().min_w_0().truncate())
+                                    .when(!narrow, |crumb| crumb.flex_none())
+                                    .child(self.breadcrumb(draft)),
+                            )
+                            .child(div().flex_none().text_color(rgb(TEXT_SUBTLE)).child("/"))
+                            .child(
+                                div()
+                                    .w(px(280.))
+                                    .when(narrow, |name| name.min_w(px(250.)).flex_none())
+                                    .when(!narrow, |name| name.min_w_0())
+                                    .child(
+                                        Input::new(&draft.name)
+                                            .appearance(false)
+                                            .aria_label("Nome da requisição")
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    ),
                             ),
+                    )
+                    .when(!narrow, |row| row.child(div().flex_1()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(narrow, |actions| actions.flex_none().ml_auto())
+                            .when(!narrow, |actions| actions.flex_none())
+                            .child(copy_button)
+                            .child(save_button),
                     ),
             )
             .child(
@@ -1645,13 +1762,14 @@ impl Workbench {
                     .px_5()
                     .pb_3()
                     .flex_none()
+                    .when(narrow, |row| row.flex_wrap())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .h(px(40.))
-                            .flex_1()
-                            .min_w_0()
+                            .when(narrow, |field| field.w_full().min_w(px(360.)))
+                            .when(!narrow, |field| field.flex_1().min_w_0())
                             .rounded(px(8.))
                             .bg(rgb(BG_FIELD))
                             .border_1()
@@ -1748,6 +1866,14 @@ impl Workbench {
                                     .relative()
                                     .overflow_hidden()
                                     .font_family(MONO)
+                                    // Antes do campo, que juntaria as linhas do comando.
+                                    .capture_action(cx.listener(
+                                        move |this, _: &InputPaste, window, cx| {
+                                            if this.paste_curl(request_id, window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
                                     .when(styled_url, |url| {
                                         url.child(
                                             div()
@@ -1772,42 +1898,50 @@ impl Workbench {
                                     ),
                             ),
                     )
+                    .when(!narrow, |row| {
+                        row.child(
+                            div()
+                                .id("send-environment")
+                                .flex()
+                                .items_center()
+                                .flex_none()
+                                .max_w(px(180.))
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(if self.active_environment.is_some() {
+                                    SUCCESS
+                                } else {
+                                    TEXT_MUTED
+                                }))
+                                .child(self.environment_name(cx)),
+                        )
+                    })
                     .child(
                         div()
-                            .id("send-environment")
-                            .flex()
-                            .items_center()
-                            .flex_none()
-                            .max_w(px(180.))
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(rgb(if self.active_environment.is_some() {
-                                SUCCESS
-                            } else {
-                                TEXT_MUTED
-                            }))
-                            .child(self.environment_name(cx)),
-                    )
-                    .child(
-                        action("send")
-                            .accessibility_label(send_label)
-                            .h(px(40.))
-                            .min_w(px(112.))
-                            .px(px(14.))
-                            .flex_none()
-                            .rounded(px(8.))
-                            .bg(rgb(if sending { BG_SEGMENT_ON } else { ACCENT }))
-                            .text_color(rgb(if sending { TEXT } else { ON_ACCENT }))
-                            .hover(move |style| {
-                                style.bg(rgb(if sending { BG_RAISED } else { ACCENT_TEXT }))
-                            })
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(send_label)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.send_or_cancel(window, cx)),
+                            .when(narrow, |row| row.w_full().flex().justify_end())
+                            .when(!narrow, |row| row.flex_none())
+                            .child(
+                                action("send")
+                                    .accessibility_label(send_label)
+                                    .h(px(40.))
+                                    .min_w(px(112.))
+                                    .px(px(14.))
+                                    .flex_none()
+                                    .rounded(px(8.))
+                                    .bg(rgb(if sending { BG_SEGMENT_ON } else { ACCENT }))
+                                    .text_color(rgb(if sending { TEXT } else { ON_ACCENT }))
+                                    .hover(move |style| {
+                                        style.bg(rgb(if sending { BG_RAISED } else { ACCENT_TEXT }))
+                                    })
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(send_label)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_or_cancel(window, cx)
+                                    })),
                             ),
                     ),
             )
+            .children(self.history_notice(request_id, cx))
             .when_some(draft.draft_notice.clone(), |bar, reason| {
                 let notice = format!("Sem rascunho automático destas alterações. {reason}");
                 bar.child(
@@ -1822,6 +1956,7 @@ impl Workbench {
                         .child(notice),
                 )
             })
+            .children(self.curl_notice(request_id, cx))
             .when_some(draft.method_error.clone(), |bar, error| {
                 bar.child(
                     div()
@@ -1912,6 +2047,7 @@ impl Workbench {
             .gap_3()
             .child(self.auth_editor(TabKey::Request(id), &self.drafts[id].auth, cx))
             .child(self.effective_rule(id, cx))
+            .child(self.oauth_entry(cx))
             .child(div().text_size(px(12.)).text_color(rgb(TEXT_MUTED)).child(
                 "A regra em vigor substitui um cabeçalho ou parâmetro de mesmo nome \
                          informado na requisição.",
@@ -2014,11 +2150,24 @@ impl Render for Workbench {
         let has_draft_notice = self
             .current_request()
             .is_some_and(|id| self.drafts[id].draft_notice.is_some());
+        let curl_lines = self
+            .current_request()
+            .map_or(0, |id| self.drafts[id].curl_notice.len());
+        // Como no banner: a margem do bloco e uma linha por aviso do histórico.
+        let history_height = match self
+            .current_request()
+            .map_or(0, |id| self.history_notices(id, cx).len())
+        {
+            0 => 0.,
+            count => 10. + 18. * count as f32,
+        };
         let extra = px(24.
             * (usize::from(missing_url)
                 + usize::from(has_method_error)
-                + usize::from(has_draft_notice)) as f32
-            + banner_height);
+                + usize::from(has_draft_notice)
+                + curl_lines) as f32
+            + banner_height
+            + history_height);
         let title_height = if client_decorated {
             TITLE_BAR_HEIGHT
         } else {
@@ -2098,6 +2247,11 @@ impl Render for Workbench {
                 if this.dismiss_menu(window, cx) {
                     return;
                 }
+                if this.oauth.visible {
+                    this.oauth.visible = false;
+                    cx.notify();
+                    return;
+                }
                 if let Some(id) = this.current_request()
                     && this.drafts[id].editing_custom_method
                 {
@@ -2151,8 +2305,9 @@ impl Render for Workbench {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(self.open_requests(cx))
+                            .children((!self.oauth.visible).then(|| self.open_requests(cx)))
                             .child(match self.active {
+                                _ if self.oauth.visible => self.oauth_screen(cx).into_any_element(),
                                 None => div()
                                     .flex_1()
                                     .flex()
@@ -2179,6 +2334,7 @@ impl Render for Workbench {
                                 Some(TabKey::Scope(id)) => {
                                     self.scope_editor(id, window, cx).into_any_element()
                                 }
+                                Some(TabKey::Network) => self.network_editor(cx).into_any_element(),
                                 Some(TabKey::Request(_)) => div()
                                     .id("workbench")
                                     .flex()
@@ -2187,7 +2343,7 @@ impl Render for Workbench {
                                     .min_w_0()
                                     .min_h_0()
                                     .overflow_y_scroll()
-                                    .child(self.request_bar(window, cx))
+                                    .child(self.request_bar(window, narrow, cx))
                                     .child(
                                         div()
                                             .flex_1()
@@ -2282,6 +2438,7 @@ fn panel() -> Div {
 fn tabs() -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .flex_none()
         .gap_1()
@@ -2294,6 +2451,7 @@ fn tab_button(id: impl Into<ElementId>, title: &'static str, selected: bool) -> 
     Button::new(id)
         .accessibility_label(title)
         .flex()
+        .flex_none()
         .items_center()
         .h(px(39.))
         .border_b_2()
@@ -2310,11 +2468,14 @@ fn tab_button(id: impl Into<ElementId>, title: &'static str, selected: bool) -> 
 }
 
 fn main() {
-    let store = Store::open(store::file_path(
-        std::env::args_os().nth(1),
-        std::env::var_os("XDG_DATA_HOME"),
-        std::env::var_os("HOME"),
-    ));
+    let data_home = std::env::var_os("XDG_DATA_HOME");
+    let home = std::env::var_os("HOME");
+    let workspace = store::file_path(std::env::args_os().nth(1), data_home.clone(), home.clone());
+    // Sempre no diretório de dados, mesmo quando o workspace vem por argumento.
+    let network_directory =
+        store::file_path(None, data_home, home).and_then(|file| Some(file.parent()?.join("rede")));
+    let network = Arc::new(Network::open(network_directory, workspace.as_deref()));
+    let store = Store::open(workspace);
     application().with_assets(Assets).run(|cx| {
         gpui_kit::init(cx);
         theme::apply(cx);
@@ -2345,7 +2506,7 @@ fn main() {
             cx,
             |window, cx| {
                 cx.new(|cx| {
-                    let view = Workbench::new(store, window, cx);
+                    let view = Workbench::new(store, network, window, cx);
                     view.focus.focus(window, cx);
                     let workbench = cx.weak_entity();
                     window.on_window_should_close(cx, move |window, cx| {

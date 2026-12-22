@@ -9,6 +9,51 @@ use myhttp_secrets::{
 use serde_json::json;
 
 #[test]
+fn delete_remove_do_cofre_e_da_sessao_ou_nao_remove_nada() {
+    let store = MemorySecretStore::new();
+    store.set("item", "item", &SecretValue::new("a")).unwrap();
+    let resolver = SecretResolver::new(Box::new(store), Box::new(MapEnv::default()));
+    let keyring = SecretRef::keyring("item").unwrap();
+    let session = SecretRef::session("item").unwrap();
+    resolver.set_session_secret("item", SecretValue::new("b"));
+    resolver.delete(&keyring).unwrap();
+    for reference in [&keyring, &session] {
+        assert!(matches!(
+            resolver.resolve(reference),
+            Err(SecretError::NotFound(_))
+        ));
+    }
+    assert!(resolver.delete(&SecretRef::env("TOKEN").unwrap()).is_err());
+
+    // Bloqueado, o cofre pode guardar uma cópia: a da sessão também fica.
+    let resolver = SecretResolver::new(
+        Box::new(UnavailableStore::locked()),
+        Box::new(MapEnv::default()),
+    );
+    resolver.set_session_secret("item", SecretValue::new("b"));
+    for reference in [&keyring, &session] {
+        assert!(matches!(
+            resolver.delete(reference),
+            Err(SecretError::VaultLocked { .. })
+        ));
+    }
+    assert_eq!(resolver.resolve(&session).unwrap().expose(), "b");
+
+    // Sem cofre nenhum, só o que está em memória pode ser apagado.
+    let resolver = SecretResolver::new(
+        Box::new(UnavailableStore::unavailable("sem cofre")),
+        Box::new(MapEnv::default()),
+    );
+    resolver.set_session_secret("item", SecretValue::new("b"));
+    assert!(matches!(
+        resolver.delete(&keyring),
+        Err(SecretError::VaultUnavailable { .. })
+    ));
+    resolver.delete(&session).unwrap();
+    assert!(resolver.resolve(&session).is_err());
+}
+
+#[test]
 fn reference_parsing_and_secret_value_redaction() {
     let keyring = SecretRef::parse("myhttp-secret://keyring/req:1:auth").unwrap();
     assert_eq!(keyring.to_string(), "myhttp-secret://keyring/req:1:auth");
@@ -37,6 +82,17 @@ fn reference_parsing_and_secret_value_redaction() {
     let long = SecretValue::new("tok_live_secret_9876");
     assert_eq!(long.masked(), "••••9876");
     assert!(!format!("{long:?}").contains("tok_live_secret_9876"));
+}
+
+#[test]
+fn a_redactor_with_more_secrets_keeps_the_previous_ones_and_the_longest_first() {
+    let base = Redactor::new(["chave".to_owned()]);
+    let both = base.with(["prefixo-chave".to_owned()]);
+    assert_eq!(
+        both.redact_text("prefixo-chave e chave"),
+        "[REDACTED] e [REDACTED]"
+    );
+    assert_eq!(base.redact_text("prefixo-chave"), "prefixo-[REDACTED]");
 }
 
 #[test]
@@ -310,6 +366,71 @@ fn reviewable_migration_plans_applies_selectively_and_preserves_on_vault_failure
 
     let third = apply_workspace_migration(&workspace_path, None, &store).unwrap();
     assert_eq!(third.migrated_count, 0);
+}
+
+/// Cofre que falha a partir da segunda gravação ou, se `edit` existir, altera esse arquivo.
+#[derive(Default)]
+struct FailingStore {
+    inner: MemorySecretStore,
+    ids: std::sync::Mutex<Vec<String>>,
+    edit: Option<std::path::PathBuf>,
+}
+
+impl SecretStore for FailingStore {
+    fn status(&self) -> VaultStatus {
+        self.inner.status()
+    }
+
+    fn get(&self, id: &str) -> Result<Option<SecretValue>, SecretError> {
+        self.inner.get(id)
+    }
+
+    fn set(&self, id: &str, label: &str, value: &SecretValue) -> Result<(), SecretError> {
+        let mut ids = self.ids.lock().unwrap();
+        match &self.edit {
+            Some(path) => std::fs::write(path, b"{}").unwrap(),
+            None if !ids.is_empty() => return Err(SecretError::Backend("falha".into())),
+            None => {}
+        }
+        ids.push(id.to_owned());
+        self.inner.set(id, label, value)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), SecretError> {
+        self.inner.delete(id)
+    }
+}
+
+#[test]
+fn failed_migration_removes_vault_items_and_leaves_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let bytes = serde_json::to_vec(&json!({
+        "version": 2,
+        "environments": [{"id": "e", "variables": {"token": "sintetico-um", "senha": "sintetico-dois"}}]
+    }))
+    .unwrap();
+
+    for edit in [None, Some(path.clone())] {
+        std::fs::write(&path, &bytes).unwrap();
+        let store = FailingStore {
+            edit: edit.clone(),
+            ..FailingStore::default()
+        };
+        let error = apply_workspace_migration(&path, None, &store).unwrap_err();
+        let expected = if edit.is_some() {
+            assert!(matches!(error, SecretError::WorkspaceChanged));
+            b"{}".to_vec()
+        } else {
+            assert!(matches!(error, SecretError::Backend(_)));
+            bytes.clone()
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        let ids = store.ids.lock().unwrap();
+        assert!(!ids.is_empty());
+        assert!(ids.iter().all(|id| store.get(id).unwrap().is_none()));
+        assert!(!dir.path().join("workspace.json.bak").exists());
+    }
 }
 
 #[test]

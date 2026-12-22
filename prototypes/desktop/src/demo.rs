@@ -1,5 +1,7 @@
+use std::time::Duration;
+
 use myhttp_core::PreparedRequest;
-use myhttp_transport::{DEFAULT_PREVIEW_BYTES, HttpResponse};
+use myhttp_transport::{DEFAULT_PREVIEW_BYTES, HttpResponse, RedirectHop};
 use serde_json::{Value, json};
 
 pub const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
@@ -68,6 +70,14 @@ pub struct Exchange {
     pub is_binary: bool,
     pub is_json: bool,
     pub clipped: bool,
+    /// Ausente na simulação.
+    pub transport: Option<Transport>,
+}
+
+pub struct Transport {
+    pub ttfb: Duration,
+    pub final_url: url::Url,
+    pub redirects: Vec<RedirectHop>,
 }
 
 pub struct SendError {
@@ -243,11 +253,21 @@ impl Exchange {
             is_binary: preview.is_binary,
             is_json,
             clipped: preview.clipped || format_clipped,
+            transport: Some(Transport {
+                ttfb: response.timing.ttfb,
+                final_url: response.final_url,
+                redirects: response.redirects,
+            }),
         }
     }
 
+    /// O corpo inteiro, como foi recebido.
+    pub fn body(&self) -> &[u8] {
+        self.bytes.as_deref().unwrap_or(self.original.as_bytes())
+    }
+
     pub fn body_len(&self) -> usize {
-        self.bytes.as_ref().map_or(self.original.len(), Vec::len)
+        self.body().len()
     }
 
     fn new(status: u16, body: Option<Value>) -> Self {
@@ -298,6 +318,7 @@ impl Exchange {
             is_binary: false,
             is_json: body.is_some(),
             clipped: false,
+            transport: None,
         }
     }
 }
@@ -306,7 +327,38 @@ impl Exchange {
 mod tests {
     use super::*;
     use myhttp_transport::{HttpVersion, ResponseTiming};
-    use std::time::Duration;
+
+    #[test]
+    fn real_response_keeps_first_byte_time_redirects_and_final_url() {
+        let hop = RedirectHop {
+            status: 302,
+            location: "/b".into(),
+            target_url: "http://localhost/b".into(),
+        };
+        let exchange = Exchange::from_http(HttpResponse {
+            status: 200,
+            reason: None,
+            version: HttpVersion::Http2,
+            final_url: "http://localhost/b".parse().unwrap(),
+            redirects: vec![hop.clone()],
+            headers: Vec::new(),
+            body: vec![0, 1, 2],
+            content_type: None,
+            timing: ResponseTiming {
+                ttfb: Duration::from_millis(5),
+                total: Duration::from_millis(9),
+            },
+        });
+        assert_eq!(exchange.body(), [0, 1, 2]);
+        let transport = exchange.transport.unwrap();
+        assert_eq!(transport.ttfb, Duration::from_millis(5));
+        assert_eq!(transport.final_url.as_str(), "http://localhost/b");
+        assert_eq!(transport.redirects, [hop]);
+
+        let simulated = Exchange::new(200, Some(json!({"a": 1})));
+        assert_eq!(simulated.body(), br#"{"a":1}"#);
+        assert!(simulated.transport.is_none());
+    }
 
     #[test]
     fn real_response_keeps_raw_bytes_repeated_headers_and_preview() {

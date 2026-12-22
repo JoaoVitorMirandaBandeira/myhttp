@@ -407,6 +407,44 @@ fn mascara_nomes_exatos_de_assinatura_e_chave() {
     assert!(!copy(&original).masked);
 }
 
+/// Um nome que só se conhece no envio pode ser o de uma credencial.
+#[test]
+fn mascara_valores_cujo_nome_usa_variavel() {
+    type Change = fn(&mut Request);
+    let cases: &[Change] = &[
+        |r| r.headers = format!("{{{{cabecalho}}}}: {SECRET}"),
+        |r| r.headers = format!("X-{{{{sufixo}}}}: {SECRET}"),
+        |r| r.params = format!("{{{{nome}}}}={SECRET}"),
+        |r| r.url.push_str("?{{nome}}=s3ntinela"),
+        |r| {
+            r.body_type = BodyType::Form;
+            r.body = format!("{{{{nome}}}}={SECRET}");
+        },
+        |r| {
+            r.body_type = BodyType::Json;
+            r.body = format!(r#"{{"{{{{nome}}}}":"{SECRET}"}}"#);
+        },
+    ];
+    for (index, change) in cases.iter().enumerate() {
+        let mut original = request();
+        original.method = "POST".into();
+        change(&mut original);
+        let copied = copy(&original);
+        assert!(
+            !copied.command.contains(SECRET),
+            "{index}: {}",
+            copied.command
+        );
+        assert!(copied.masked, "{index}");
+    }
+
+    // Só o que é literal é mascarado.
+    let mut original = request();
+    original.headers = "{{cabecalho}}: {{valor}}".into();
+    let copied = copy(&original);
+    assert!(!copied.masked, "{}", copied.command);
+}
+
 #[test]
 fn corpo_nao_analisavel_e_mantido_e_sinalizado() {
     for (body_type, headers, body) in [
