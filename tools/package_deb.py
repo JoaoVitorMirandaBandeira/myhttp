@@ -19,7 +19,7 @@ ICON = "prototypes/desktop/assets/myhttp.png"
 GUIDE = "docs/instalacao-linux.md"
 LICENSE_FILE = "LICENSE"
 LICENSE_DOCUMENT = "licencas.md"
-LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE")
+LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT")
 PACKAGE = "myhttp-desktop"
 CRATE_BINARY = "myhttp-desktop-prototype"
 # Precisa ser igual ao app_id da janela para o menu reconhecer o aplicativo aberto.
@@ -102,9 +102,6 @@ dependencias.md lista os identificadores declarados por elas. O arquivo licencas
 reproduz os textos encontrados nas pastas dos crates e lista os crates sem arquivo
 de texto, com a licença declarada.
 """
-
-
-COPYRIGHT = copyright_text((ROOT / LICENSE_FILE).read_text(encoding="utf-8"))
 
 
 def read_version(manifest):
@@ -261,11 +258,31 @@ def _license_files(package):
     directory = Path(manifest).parent
     if not directory.is_dir():
         return []
-    return [
-        path
-        for path in sorted(directory.iterdir(), key=lambda path: path.name)
-        if path.is_file() and path.name.upper().startswith(LICENSE_PREFIXES)
-    ]
+    root = directory.resolve()
+    found = {}
+
+    def add(path):
+        try:
+            resolved = path.resolve()
+            relative = resolved.relative_to(root)
+        except (OSError, ValueError):
+            return
+        if resolved.is_file():
+            found.setdefault(relative, path)
+
+    for path in directory.iterdir():
+        if path.name.upper().startswith(LICENSE_PREFIXES):
+            add(path)
+    license_file = package.get("license_file")
+    if license_file:
+        add(directory / license_file)
+    for folder_name in ("LICENSES", "licenses"):
+        folder = directory / folder_name
+        if folder.is_dir():
+            for path in folder.rglob("*"):
+                if path.is_file():
+                    add(path)
+    return [found[key] for key in sorted(found)]
 
 
 def _normalize_license_text(text):
@@ -296,10 +313,18 @@ def render_license_texts(metadata):
     for package in reachable_packages(metadata):
         files = _license_files(package)
         if not files:
+            if package.get("source") is None:
+                continue
             missing.append(package)
             continue
         for path in files:
-            text = _normalize_license_text(path.read_text(encoding="utf-8"))
+            try:
+                text = _normalize_license_text(path.read_text(encoding="utf-8"))
+            except UnicodeDecodeError as error:
+                raise ValueError(
+                    f"texto de licença não é UTF-8 no crate {package['name']} "
+                    f"{package['version']}, arquivo {path.name}"
+                ) from error
             refs = groups.setdefault(text, {})
             key = (package["name"], package["version"])
             entry = refs.setdefault(key, {"package": package, "files": set()})
