@@ -449,6 +449,46 @@ fn segredo_codificado_na_url_enviada_nao_e_gravado() {
 }
 
 #[test]
+fn segredo_codificado_na_url_do_workspace_nao_e_gravado() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.json");
+    let history = History::new(&path);
+    // O valor de "token" coincide com o nome da variável usada na URL, que não revela nada.
+    let collection = collection("c", json!({"variables": {"token": "segredo"}}));
+    let redactor = Redactor::new(["demo/abc".into()]);
+    let encoded = "https://example.invalid/demo%2Fabc";
+    let template = "https://example.invalid/{{segredo}}";
+    let harmless = "https://example.invalid/x";
+
+    for (saved, sent, url, draft) in [
+        (encoded, encoded, "[REDACTED]", "[REDACTED]"),
+        (encoded, harmless, harmless, "[REDACTED]"),
+        (template, encoded, template, template),
+    ] {
+        let request = request(json!({ "url": saved }));
+        history
+            .record(
+                Execution {
+                    collection: &collection,
+                    request: &request,
+                    environment: None,
+                    url: sent,
+                    outcome: response(200),
+                    duration: Duration::ZERO,
+                },
+                &redactor,
+                at(1),
+            )
+            .unwrap();
+        let entry = entries(&history).remove(0);
+        assert_eq!(entry.url, url);
+        assert_eq!(entry.draft().url, draft);
+        assert_eq!(entry.redacted, saved == encoded);
+    }
+    assert!(!fs::read_to_string(&path).unwrap().contains("demo"));
+}
+
+#[test]
 fn credencial_em_texto_claro_expandida_na_url_nao_e_gravada() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("h.json");

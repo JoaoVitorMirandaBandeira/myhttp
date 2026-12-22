@@ -121,7 +121,12 @@ impl Entry {
         restore_variables(&mut copy, &masked);
         // Se a URL enviada ainda revela um segredo, fica a do workspace, com `{{variaveis}}`.
         let known = known_secrets(execution);
-        let sent_url = if hides_secret(&sent_url, redactor) || hides_secret(&sent_url, &known) {
+        let reveals = |url: &str| hides_secret(url, redactor) || hides_secret(url, &known);
+        // A do workspace também pode trazê-lo codificado. Os nomes das variáveis não contam.
+        if reveals(&without_variables(&copy.url)) {
+            copy.url = "[REDACTED]".to_owned();
+        }
+        let sent_url = if reveals(&sent_url) {
             copy.url.clone()
         } else {
             sent_url
