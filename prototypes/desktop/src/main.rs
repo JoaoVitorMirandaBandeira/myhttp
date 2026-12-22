@@ -56,7 +56,7 @@ use network_tab::NetworkPanel;
 use pairs::{PairEditor, PairKind};
 use response::{ResponseState, ResponseTab, ResponseView};
 use scope_tab::ScopeTab;
-use session::{CloseWarning, tab_opens};
+use session::CloseWarning;
 use store::{Active, Form, Store, auth_label};
 use tree::TreeState;
 
@@ -648,8 +648,11 @@ struct Workbench {
     autosave: Option<Task<()>>,
     /// Escolha e leitura do arquivo a importar.
     importing: Option<Task<()>>,
-    /// Falha ao guardar os rascunhos; fica até uma gravação dar certo.
+    /// Falha ao guardar os rascunhos; fica até uma gravação dar certo ou até ser dispensada.
     draft_error: Option<String>,
+    /// O erro de abertura do arquivo saiu da faixa com o `×`; ele continua bloqueando o
+    /// salvamento.
+    load_error_hidden: bool,
     /// O fechamento da janela já foi segurado uma vez; salvar no meio faz avisar de novo.
     close_warning: CloseWarning,
     side_by_side: bool,
@@ -754,6 +757,7 @@ impl Workbench {
             autosave: None,
             importing: None,
             draft_error: None,
+            load_error_hidden: false,
             close_warning: CloseWarning::default(),
             side_by_side: false,
             live_http: false,
@@ -873,12 +877,6 @@ impl Workbench {
     }
 
     fn open_tab(&mut self, key: TabKey, cx: &mut Context<Self>) {
-        // Um ambiente descartado (nunca salvo) não volta a ter aba: o menu é o caminho.
-        if !tab_opens(key, |id| self.environments[id].removed) {
-            self.environment_popup = Some(EnvironmentPopup::Menu);
-            cx.notify();
-            return;
-        }
         let position = match self.open_tabs.iter().position(|&tab| tab == key) {
             Some(position) => position,
             None => {
@@ -1624,29 +1622,52 @@ impl Workbench {
         }
     }
 
-    /// Erros de abertura, de salvamento e de rascunho. Um não esconde o outro.
+    /// Erros de abertura, de salvamento e de rascunho. Um não esconde o outro. Só aparecem
+    /// os que não foram dispensados.
     fn error_messages(&self) -> Vec<&str> {
         self.save_error
             .as_deref()
-            .or_else(|| self.store.load_error())
+            .or_else(|| self.store.load_error().filter(|_| !self.load_error_hidden))
             .into_iter()
             .chain(self.draft_error.as_deref())
             .chain(self.history.error())
             .collect()
     }
 
+    /// Dispensa a faixa do topo. Os erros que voltarem aparecem de novo, porque o estado de
+    /// cada um foi limpo. O de abertura só sai da tela: o salvamento continua bloqueado.
+    fn dismiss_errors(&mut self, cx: &mut Context<Self>) {
+        self.save_error = None;
+        self.draft_error = None;
+        self.history.dismiss_error();
+        self.load_error_hidden = true;
+        // Sem a faixa, o próximo fechamento volta a segurar e avisar.
+        self.close_warning.edited();
+        cx.notify();
+    }
+
     /// Sempre em texto.
-    fn error_banner(&self) -> Option<Stateful<Div>> {
+    fn error_banner(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let messages = self.error_messages();
         if messages.is_empty() {
             return None;
         }
         let label = messages.join(" ");
+        let dismiss = action("dismiss-error")
+            .flex_none()
+            .h(px(18.))
+            .px_2()
+            .child("×")
+            .accessibility_label("Dispensar erro")
+            .on_click(cx.listener(|this, _, _, cx| this.dismiss_errors(cx)));
         Some(
             div()
                 .id("file-error")
                 .role(Role::Status)
                 .aria_label(label)
+                .flex()
+                .items_start()
+                .gap_3()
                 .flex_none()
                 .px_4()
                 .py_2()
@@ -1654,11 +1675,14 @@ impl Workbench {
                 .border_b_1()
                 .border_color(rgb(DANGER_BANNER_BORDER))
                 .text_color(rgb(DANGER_BANNER_TEXT))
-                .children(
-                    messages
-                        .into_iter()
-                        .map(|message| div().child(format!("Erro: {message}"))),
-                ),
+                .child(
+                    div().flex_1().min_w_0().children(
+                        messages
+                            .into_iter()
+                            .map(|message| div().child(format!("Erro: {message}"))),
+                    ),
+                )
+                .child(dismiss),
         )
     }
 
@@ -2192,7 +2216,7 @@ impl Render for Workbench {
         let has_method_error = self
             .current_request()
             .is_some_and(|id| self.drafts[id].method_error.is_some());
-        let banner = self.error_banner();
+        let banner = self.error_banner(cx);
         // 36 px para a primeira mensagem e uma linha para cada outra.
         let banner_height = match self.error_messages().len() {
             0 => 0.,

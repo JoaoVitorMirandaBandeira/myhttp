@@ -57,7 +57,7 @@ Também é possível abrir a janela pelo terminal em uma sessão gráfica Linux:
 CARGO_TARGET_DIR=target/desktop-prototype cargo run --locked --manifest-path prototypes/desktop/Cargo.toml
 ```
 
-Para detalhes de uso, workspace, variáveis, autenticação, painel de 401 e 403, atalhos e limites, veja o [guia da janela Rust](docs/guia-janela-rust.md).
+Para detalhes de uso, workspace, variáveis, autenticação, atalhos e limites, veja o [guia da janela Rust](docs/guia-janela-rust.md).
 
 Na árvore lateral, crie coleções, pastas e requisições e use o menu de contexto para renomear, duplicar, mover, reordenar ou excluir. Abra requisições, ambientes e configurações de coleção ou pasta em abas. Edite parâmetros e cabeçalhos na tabela ou use **Edição em lote**. Em **Ambientes**, edite as variáveis de cada ambiente e escolha o ativo; em **Autorização** da requisição e em **Variáveis e autenticação** de coleções e pastas, escolha Herdar, Bearer, Basic ou API key no cabeçalho ou na URL. Clique em **Enviar**. No modo HTTP real, o envio vai para o **Histórico**, sem corpo nem credenciais; dali é possível filtrar, abrir uma cópia para revisão em uma aba nova, apagar e ajustar a retenção. Em uma janela larga, use **Lado a lado** no rodapé. Em janelas estreitas, os painéis ficam empilhados e o trilho abre as seções.
 

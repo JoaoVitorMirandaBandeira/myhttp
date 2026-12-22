@@ -122,7 +122,7 @@ impl Workbench {
         let draft = &mut self.drafts[id];
         let view = draft.response_view;
         match &mut draft.response {
-            ResponseState::Complete(exchange, _, inspection) => Some((exchange, view, inspection)),
+            ResponseState::Complete(exchange, inspection) => Some((exchange, view, inspection)),
             _ => None,
         }
     }
