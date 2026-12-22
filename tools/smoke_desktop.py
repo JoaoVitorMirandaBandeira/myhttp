@@ -465,8 +465,11 @@ class XvfbDriver:
             with self._log_path.open("wb") as log_handle:
                 self._process = subprocess.Popen(
                     [
+                        # Sem -noreset, o Xvfb reinicia ao último cliente sair e a janela pode
+                        # conectar no meio do reset e falhar com "Unknown connection error".
                         self.tools["xvfb"], "-displayfd", str(write_fd), "-screen", "0", XVFB_SCREEN,
-                        "-nolisten", "tcp", "-ac", "+extension", "RANDR", "+extension", "RENDER", "+extension", "GLX",
+                        "-nolisten", "tcp", "-noreset", "-ac", "+extension", "RANDR",
+                        "+extension", "RENDER", "+extension", "GLX",
                     ],
                     stdin=subprocess.DEVNULL, stdout=log_handle, stderr=subprocess.STDOUT,
                     pass_fds=(write_fd,), start_new_session=True,
