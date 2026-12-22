@@ -28,6 +28,8 @@ pub struct Snapshot {
 pub struct Dispatch {
     pub url: String,
     pub credentials: Vec<String>,
+    /// O do envio preparado, que conhece os valores lidos do cofre.
+    pub redactor: Redactor,
     pub sent_at: SystemTime,
 }
 
@@ -41,8 +43,9 @@ impl Snapshot {
         now: SystemTime,
     ) -> Result<(), HistoryError> {
         // O núcleo do histórico só reconhece variáveis pelo nome. Uma marcada como secreta
-        // na janela, com nome comum, precisa chegar pelo redator.
-        let redactor = Redactor::new(
+        // na janela, ou lida do cofre, com nome comum, precisa chegar pelo redator. Um só
+        // redator, para o segredo mais longo ser apagado antes dos que estão dentro dele.
+        let redactor = dispatch.redactor.with(
             self.secrets
                 .iter()
                 .chain(&dispatch.credentials)
@@ -203,13 +206,7 @@ impl Store {
         screen: &Screen,
         environment_id: &str,
     ) -> Result<Snapshot, String> {
-        let request = self.edited(edit)?;
-        let scopes = self.scopes(
-            edit.slot,
-            edit.collection_id.as_deref(),
-            edit.base.as_ref(),
-            screen,
-        )?;
+        let (scopes, request) = self.edited_scopes(edit, screen)?;
         let values = scopes.values(false, Some(&request));
         let secrets = scopes
             .sensitive(Some(&request))

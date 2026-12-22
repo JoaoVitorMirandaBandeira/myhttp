@@ -4205,6 +4205,7 @@ dependencies = [
  "http",
  "myhttp-core",
  "myhttp-history",
+ "myhttp-secrets",
  "myhttp-transport",
  "regex",
  "serde_json",

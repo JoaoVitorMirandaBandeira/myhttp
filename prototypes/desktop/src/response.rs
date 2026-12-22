@@ -15,7 +15,7 @@ use crate::{
     demo::{Exchange, SendError, simulate_prepared},
     environments::EnvironmentPopup,
     live_http,
-    store::{Dispatch, PreparedSend},
+    store::{Dispatch, Prepared, simulated_vault, system_vault},
     tab_button,
     theme::*,
 };
@@ -79,14 +79,7 @@ impl Workbench {
             Ok(edit) if live_http => self.history_snapshot(edit, &screen, cx),
             _ => None,
         };
-        let prepared = edit
-            .and_then(|edit| self.store.prepare(&edit, &screen))
-            .map_err(|mut error| {
-                if error.title == "Variável não definida" {
-                    error.detail = format!("{} Ambiente: {environment_name}.", error.detail);
-                }
-                error
-            });
+        let outgoing = edit.and_then(|edit| self.store.outgoing(&edit, &screen));
         let environment_id = self.active_environment;
         let cancel = CancelHandle::new();
         let request_cancel = cancel.clone();
@@ -97,17 +90,37 @@ impl Workbench {
                         .timer(Duration::from_millis(650))
                         .await;
                 }
-                let PreparedSend {
+                let outgoing = outgoing?;
+                // A leitura do cofre pode bloquear: fica fora da thread da interface.
+                let Prepared {
                     request,
                     auth,
                     credentials,
-                } = prepared?;
-                let authorization = describe_auth(&request, &auth);
+                    redactor,
+                } = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if live_http {
+                            outgoing.prepare(system_vault())
+                        } else {
+                            outgoing.prepare(simulated_vault)
+                        }
+                    })
+                    .await
+                    .map_err(|mut error| {
+                        if error.title == "Variável não definida" {
+                            error.detail =
+                                format!("{} Ambiente: {environment_name}.", error.detail);
+                        }
+                        error
+                    })?;
+                let authorization = describe_auth(&request, &auth, &redactor);
                 let exchange = if live_http {
                     let recording = snapshot.map(|snapshot| {
                         let dispatch = Dispatch {
                             url: request.url.to_string(),
                             credentials: credentials.clone(),
+                            redactor: redactor.clone(),
                             sent_at: SystemTime::now(),
                         };
                         Workbench::record_dispatch(snapshot, dispatch, view.clone(), cx)
@@ -123,7 +136,10 @@ impl Workbench {
                             .map(|exchange| Duration::from_millis(exchange.duration_ms as u64));
                         recording.finish(sent, duration);
                     }
-                    result?
+                    result.map_err(|mut error| {
+                        error.detail = redactor.redact_text(&error.detail);
+                        error
+                    })?
                 } else {
                     simulate_prepared(&request)?
                 };
@@ -136,7 +152,7 @@ impl Workbench {
                         (exchange, context.map(Box::new))
                     })
                     .await;
-                Ok(response)
+                Ok::<_, SendError>(response)
             }
             .await;
             let _ = view.update(cx, |this, cx| {

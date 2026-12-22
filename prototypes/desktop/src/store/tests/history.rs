@@ -7,6 +7,7 @@ use std::{
 };
 
 use myhttp_history::{ErrorKind, Filter, History, HttpVersion, Outcome};
+use myhttp_secrets::SecretValue;
 
 use super::{
     super::history::{Dispatch, Recording, environment_warning, load_history, prune_history},
@@ -68,6 +69,7 @@ fn record(store: &Store, history: &History, outcome: Outcome) {
     let dispatch = Dispatch {
         url: sent.request.url.to_string(),
         credentials: sent.credentials,
+        redactor: sent.redactor,
         sent_at: SystemTime::now(),
     };
     assert!(dispatch.url.contains("valor-secreto"), "{}", dispatch.url);
@@ -114,6 +116,71 @@ fn the_history_file_has_no_credentials_secrets_or_body() {
     assert!(entry.body_omitted);
     assert!(entry.redacted);
     assert!(entry.url.contains("/itens/"), "{}", entry.url);
+}
+
+#[test]
+fn a_vault_value_in_the_path_never_reaches_the_history_file() {
+    const REFERENCE: &str = "myhttp-secret://keyring/codigo";
+    let (dir, mut store) = sensitive_store();
+    let mut next = store.workspace().clone();
+    // Nome neutro e sem a marca de secreta: só o envio preparado conhece o valor.
+    let environment = &mut next.environments[0];
+    environment
+        .variables
+        .insert("codigo".into(), REFERENCE.into());
+    environment.extra.remove(SECRETS);
+    store.write(next).unwrap();
+    let tab = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let screen = screen(&store);
+
+    // O segundo valor vai codificado na URL.
+    for (case, (secret, in_url)) in [
+        ("lido-do-cofre", "lido-do-cofre"),
+        ("lição-do-cofre", "li%C3%A7%C3%A3o-do-cofre"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Sem as credenciais, resta o redator do envio; com elas, é o que a janela faz.
+        for with_credentials in [false, true] {
+            let sent = store
+                .outgoing(&tab, &screen)
+                .ok()
+                .unwrap()
+                .prepare(|_| Ok(SecretValue::new(secret)))
+                .ok()
+                .unwrap();
+            let dispatch = Dispatch {
+                url: sent.request.url.to_string(),
+                credentials: if with_credentials {
+                    sent.credentials
+                } else {
+                    Vec::new()
+                },
+                redactor: sent.redactor,
+                sent_at: SystemTime::now(),
+            };
+            assert!(dispatch.url.contains(in_url), "{}", dispatch.url);
+            let path = dir.0.join(format!("cofre-{case}-{with_credentials}.json"));
+            store
+                .history_snapshot(&tab, &screen, "e1")
+                .unwrap()
+                .record(
+                    &History::new(&path),
+                    &dispatch,
+                    OK,
+                    Duration::from_millis(12),
+                    SystemTime::now(),
+                )
+                .unwrap();
+
+            let written = fs::read_to_string(&path).unwrap();
+            for plain in [secret, in_url] {
+                assert!(!written.contains(plain), "{plain} em {written}");
+            }
+            assert!(written.contains("/itens/"), "{written}");
+        }
+    }
 }
 
 #[test]

@@ -373,7 +373,9 @@ impl Workbench {
                                     .min_w_0()
                                     .truncate()
                                     .text_color(rgb(TEXT_SECONDARY))
-                                    .child(if secret {
+                                    .child(if store::from_vault(&value) {
+                                        store::FROM_VAULT.into()
+                                    } else if secret {
                                         "••••••••".into()
                                     } else if value.is_empty() {
                                         "(vazio)".into()

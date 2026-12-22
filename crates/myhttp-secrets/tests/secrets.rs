@@ -40,6 +40,17 @@ fn reference_parsing_and_secret_value_redaction() {
 }
 
 #[test]
+fn a_redactor_with_more_secrets_keeps_the_previous_ones_and_the_longest_first() {
+    let base = Redactor::new(["chave".to_owned()]);
+    let both = base.with(["prefixo-chave".to_owned()]);
+    assert_eq!(
+        both.redact_text("prefixo-chave e chave"),
+        "[REDACTED] e [REDACTED]"
+    );
+    assert_eq!(base.redact_text("prefixo-chave"), "prefixo-[REDACTED]");
+}
+
+#[test]
 fn redactor_and_export_sanitization_strip_plaintext_but_keep_references() {
     let secret = "sk_live_super_secret_token_999";
     let redactor = Redactor::new([secret.to_owned(), "short".to_owned()]);

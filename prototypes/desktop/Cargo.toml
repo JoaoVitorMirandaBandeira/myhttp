@@ -12,6 +12,7 @@ http = "1"
 myhttp-core = { path = "../../crates/myhttp-core" }
 # Sem o runtime tokio: no Linux, o GPUI já liga o `oo7` com async-io.
 myhttp-history = { path = "../../crates/myhttp-history", default-features = false }
+myhttp-secrets = { path = "../../crates/myhttp-secrets", default-features = false }
 myhttp-transport = { path = "../../crates/myhttp-transport" }
 serde_json = "1"
 regex = "1"
