@@ -1,0 +1,72 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Catálogo sintético", "version": "1" },
+  "servers": [{ "url": "https://api.catalogo.test" }],
+  "security": [{ "chave": [] }],
+  "paths": {
+    "/itens/{id}": {
+      "servers": [{ "url": "https://leitura.catalogo.test/base" }],
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": { "type": "integer", "examples": [7] }
+        }
+      ],
+      "put": {
+        "summary": "Atualizar item",
+        "servers": [{ "url": "https://escrita.catalogo.test" }],
+        "parameters": [
+          { "name": "api_key", "in": "query", "example": "sintetico-nao-copiar" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/merge-patch+json": {
+              "schema": {
+                "$ref": "#/components/schemas/a~1b~0c%20d",
+                "default": { "origem": "irmão do ref" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "lerItem",
+        "security": [{ "chaveCabecalho": [] }]
+      }
+    },
+    "/notas": {
+      "post": {
+        "summary": "Criar nota",
+        "security": [{ "chave": [], "chaveCabecalho": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "text/plain": { "schema": { "type": "string" } } }
+        }
+      },
+      "patch": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/a~1b~0c%20d" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {
+    "itemCriado": { "post": { "summary": "Aviso" } }
+  },
+  "components": {
+    "schemas": {
+      "a/b~c d": { "type": "object", "example": { "nome": "exemplo" } }
+    },
+    "securitySchemes": {
+      "chave": { "type": "apiKey", "in": "query", "name": "api_key" },
+      "chaveCabecalho": { "type": "apiKey", "in": "header", "name": "X-API-Key" }
+    }
+  }
+}
