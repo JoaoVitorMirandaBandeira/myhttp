@@ -37,3 +37,7 @@ O ELF local tem como `NEEDED` no `readelf -d` `libxcb.so.1`, `libxkbcommon.so.0`
 - O RSS mediano na abertura ficou entre 231,8 e 238,0 MiB (232,5 MiB no Wayland nativo); a interface ainda não foi medida por tamanho de coleção.
 - O binário foi medido apenas no perfil `dev` com `debug = 0` (167,6 MiB; 98,3 MiB após `strip`), não em release.
 - A fala do Orca e uma sessão dedicada do Xorg ainda não foram validadas.
+
+## Pastas e rascunhos no formato v2
+
+No núcleo, `Collection` passou a carregar `folders: Vec<Folder>` para dar identidade e ordem às pastas declaradas; `Request.folder` continua sendo o caminho textual separado por `" / "`, e pastas referenciadas só por requisições continuam válidas na árvore. O módulo `organize` concentra as operações de coleção, pasta, requisição e rascunho, preservando IDs em renomear/mover, gerando IDs novos em duplicações e rejeitando com erro tipado (sem alteração parcial) casos como ID inexistente ou ambíguo, nome vazio, nome de pasta com `" / "`, colisão de caminho e mover pasta para dentro de si mesma. Rascunhos reconhecidos ficam em `workspace.extra["drafts"]` como lista `{ id, collection_id?, request }`; entradas desconhecidas ou em outro formato são preservadas, e operações de exclusão/aplicação só removem os rascunhos reconhecidos correspondentes.

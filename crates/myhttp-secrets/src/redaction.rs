@@ -1,5 +1,5 @@
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::reference::SecretRef;
 
@@ -119,6 +119,9 @@ pub fn sanitize_workspace_for_export(document: &Value) -> SanitizedExport {
 }
 
 fn sanitize_document(node: &mut Value, location: &str, export: &mut SanitizedExport) {
+    if let Value::Object(fields) = node {
+        sanitize_query_fields(fields, location, export);
+    }
     match node {
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
@@ -160,6 +163,137 @@ fn sanitize_document(node: &mut Value, location: &str, export: &mut SanitizedExp
         }
         _ => {}
     }
+}
+
+/// Esvazia parâmetros sensíveis de `params` e de `url`, sem recodificar o restante.
+fn sanitize_query_fields(
+    fields: &mut Map<String, Value>,
+    location: &str,
+    export: &mut SanitizedExport,
+) {
+    let auth_name = fields
+        .get("auth_type")
+        .and_then(Value::as_str)
+        .filter(|kind| *kind == "API key na URL")
+        .and_then(|_| fields.get("auth_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let auth_name = auth_name.as_deref();
+
+    if let Some(Value::String(params)) = fields.get_mut("params") {
+        let location = format!("{location}.params");
+        let lines: Vec<String> = params
+            .split('\n')
+            .map(|line| sanitize_pair(line, false, auth_name, &location, export))
+            .collect();
+        *params = lines.join("\n");
+    }
+
+    if let Some(Value::String(url)) = fields.get_mut("url") {
+        let location = format!("{location}.url");
+        let mut query_part = |query: &str, in_fragment: bool| {
+            let pairs: Vec<String> = query
+                .split('&')
+                .map(|pair| sanitize_pair(pair, in_fragment, auth_name, &location, export))
+                .collect();
+            pairs.join("&")
+        };
+        let (address, fragment) = match url.split_once('#') {
+            Some((address, fragment)) => (address, Some(fragment)),
+            None => (url.as_str(), None),
+        };
+        let mut sanitized = match address.split_once('?') {
+            Some((base, query)) => format!("{base}?{}", query_part(query, false)),
+            None => address.to_owned(),
+        };
+        // O fragmento também pode levar credenciais, como em `#access_token=...`.
+        if let Some(fragment) = fragment {
+            sanitized.push('#');
+            sanitized.push_str(&query_part(fragment, true));
+        }
+        *url = sanitized;
+    }
+}
+
+/// Trata um `nome=valor`, mantendo o nome como foi escrito.
+fn sanitize_pair(
+    pair: &str,
+    in_fragment: bool,
+    auth_name: Option<&str>,
+    location: &str,
+    export: &mut SanitizedExport,
+) -> String {
+    let Some((name, value)) = pair.split_once('=') else {
+        return pair.to_owned();
+    };
+    // Num fragmento, o que vem antes do último `?` é a rota, não parte do nome.
+    let checked = match name.rsplit_once('?') {
+        Some((_, after_route)) if in_fragment => after_route,
+        _ => name,
+    };
+    if is_sensitive_query_name(checked, auth_name) {
+        if is_header_reference(&percent_decode(value)) {
+            export.preserved_references += 1;
+        // Sem decodificar: o preparo do envio trata `%7B%7Bx%7D%7D` como texto literal.
+        } else if !is_only_variables(value) {
+            record_removal(location, export);
+            return format!("{name}=");
+        }
+    }
+    pair.to_owned()
+}
+
+fn is_sensitive_query_name(raw: &str, auth_name: Option<&str>) -> bool {
+    // `# ` marca uma linha desativada.
+    let name = raw.trim().trim_start_matches('#').trim();
+    let decoded = percent_decode(name);
+    [name, decoded.trim()].into_iter().any(|name| {
+        is_sensitive_variable_name(name)
+            || is_sensitive_header_name(name)
+            || auth_name.is_some_and(|custom| name.eq_ignore_ascii_case(custom))
+    })
+}
+
+/// Decodifica `%XX` e `+` só para comparar; o texto exportado continua como foi escrito.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let hex = |index: usize| {
+        bytes
+            .get(index)
+            .and_then(|&byte| char::from(byte).to_digit(16))
+    };
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match (bytes[index], hex(index + 1), hex(index + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+            (b'+', ..) => decoded.push(b' '),
+            (byte, ..) => decoded.push(byte),
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Indica um valor vazio ou formado só por `{{variaveis}}`, sem texto literal.
+fn is_only_variables(value: &str) -> bool {
+    let mut rest = value.trim();
+    while let Some((name, tail)) = rest
+        .strip_prefix("{{")
+        .and_then(|after| after.split_once("}}"))
+    {
+        if name.contains(['{', '}']) {
+            return false;
+        }
+        rest = tail.trim_start();
+    }
+    rest.is_empty()
 }
 
 fn sanitize_headers(
