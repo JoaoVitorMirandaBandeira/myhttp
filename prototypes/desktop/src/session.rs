@@ -127,10 +127,6 @@ impl Workbench {
                         match state {
                             DraftState::Stored => draft.draft_notice = None,
                             DraftState::Clean => draft.settle(),
-                            DraftState::Redacted(reason) => {
-                                draft.draft_notice = Some(reason);
-                                kept_out.push(id);
-                            }
                             DraftState::Blocked(reason) => {
                                 draft.draft_notice = Some(reason);
                                 kept_out.push(id);
@@ -139,6 +135,11 @@ impl Workbench {
                     }
                 }
                 Err(error) => {
+                    // Sem gravação, cada aba avisa em uma linha; o detalhe fica na faixa do topo.
+                    for &id in &ids {
+                        self.drafts[id].draft_notice =
+                            Some("O arquivo não pôde ser gravado.".to_owned());
+                    }
                     self.draft_error = Some(format!(
                         "Os rascunhos não foram guardados. {error} As edições continuam na janela."
                     ));
