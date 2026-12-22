@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::{HttpMethod, body::BodyKind, demo::EXAMPLES};
 
 mod drafts;
+mod history;
 mod import;
 mod preview;
 mod scopes;
@@ -21,6 +22,9 @@ mod upload;
 mod vault;
 
 pub use drafts::{DraftState, Edit, new_id};
+pub use history::{
+    Dispatch, Listing, Recording, Snapshot, environment_warning, load_history, prune_history,
+};
 pub use import::{Import, Summary, read_import};
 pub use preview::{EffectiveAuth, Inspected, Screen, sensitive_header, sensitive_name};
 pub use scopes::{

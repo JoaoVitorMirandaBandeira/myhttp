@@ -103,7 +103,7 @@ pub struct Inspected {
 #[derive(Clone)]
 pub struct Scopes {
     /// Uma coleção sem requisições e o ambiente ativo.
-    workspace: Workspace,
+    pub(super) workspace: Workspace,
     /// Pasta e variáveis próprias da requisição.
     request: Request,
     secrets: HashSet<String>,
@@ -205,7 +205,11 @@ impl Store {
     }
 
     /// A requisição que a aba gravaria, e os escopos dela.
-    fn edited_scopes(&self, edit: &Edit, screen: &Screen) -> Result<(Scopes, Request), String> {
+    pub(super) fn edited_scopes(
+        &self,
+        edit: &Edit,
+        screen: &Screen,
+    ) -> Result<(Scopes, Request), String> {
         let request = self.edited(edit)?;
         let scopes = self.scopes(
             edit.slot,
@@ -414,7 +418,7 @@ impl Scopes {
 
     /// Variáveis marcadas como secretas, com nome de credencial ou usadas num campo
     /// sensível, e tudo o que elas referenciam.
-    fn sensitive(&self, request: Option<&Request>) -> HashSet<String> {
+    pub(super) fn sensitive(&self, request: Option<&Request>) -> HashSet<String> {
         let collection = &self.workspace.collections[0];
         let mut names = self.secrets.clone();
         for (name, value) in self.definitions() {

@@ -401,6 +401,44 @@ fn all_export_paths_sanitize_sensitive_upload_text_fields() {
 }
 
 #[test]
+fn secrets_apply_without_approval_or_with_unknown_id_writes_nothing() {
+    let fixture = include_bytes!("../../myhttp-core/tests/fixtures/workspace-v1.json");
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace.json");
+    std::fs::write(&workspace, fixture).unwrap();
+    // Nenhum dos casos chega a abrir o cofre do sistema.
+    let apply = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_myhttp-engine"))
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(["secrets", "apply"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let output = apply(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Nada foi gravado"), "{stdout}");
+    assert!(!stdout.contains("segredo-de-teste"));
+
+    let output = apply(&["nao-existe"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("fora do plano"), "{stderr}");
+    assert!(!stderr.contains("segredo-de-teste"));
+
+    assert!(!apply(&["nao-existe", "--all"]).status.success());
+    assert_eq!(std::fs::read(&workspace).unwrap(), fixture);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn check_resolves_inherited_auth_and_reports_missing_variables_without_values() {
     let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../myhttp-core/tests/fixtures/workspace-v1.json"

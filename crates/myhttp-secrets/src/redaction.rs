@@ -22,6 +22,11 @@ impl Redactor {
         Self { secrets: unique }
     }
 
+    /// Um redator com os segredos deste e mais os recebidos.
+    pub fn with(&self, secrets: impl IntoIterator<Item = String>) -> Self {
+        Self::new(self.secrets.iter().cloned().chain(secrets))
+    }
+
     pub fn redact_text(&self, input: &str) -> String {
         let mut output = input.to_owned();
         for secret in &self.secrets {
