@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::pairs::{is_disabled_line, read_pair_lines, write_pair_line};
+use crate::secret_refs::neutralize_items;
 use crate::workspace::{
     AuthType, BodyType, Collection, Environment, Folder, Request, Variables, new_id,
 };
@@ -41,6 +42,9 @@ pub enum FieldKind {
     FormFields,
     Variables,
     PathVariables,
+    Auth,
+    Url,
+    Body,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +71,7 @@ pub enum ImportIssue {
     ExtraBaseEnvironment,
     RenamedEnvironment,
     UnsupportedResource(&'static str),
+    SecretReference(FieldKind, usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +90,9 @@ impl fmt::Display for FieldKind {
             Self::FormFields => "campos de formulário",
             Self::Variables => "variáveis",
             Self::PathVariables => "variáveis de caminho",
+            Self::Auth => "autenticação",
+            Self::Url => "URL",
+            Self::Body => "corpo",
         })
     }
 }
@@ -156,6 +164,10 @@ impl fmt::Display for ImportIssue {
             Self::UnsupportedResource(kind) => {
                 write!(formatter, "Recurso sem suporte ignorado ({kind}).")
             }
+            Self::SecretReference(field, count) => write!(
+                formatter,
+                "Referências ao cofre vindas do arquivo removidas em {field}: {count}."
+            ),
         }
     }
 }
@@ -189,6 +201,12 @@ pub fn import_postman(bytes: &[u8]) -> Result<PostmanImport, ImportError> {
 }
 
 pub fn import_postman_value(data: &Value) -> Result<PostmanImport, ImportError> {
+    let mut import = read_postman_value(data)?;
+    neutralize_items(std::slice::from_mut(&mut import.item), &mut import.notes);
+    Ok(import)
+}
+
+fn read_postman_value(data: &Value) -> Result<PostmanImport, ImportError> {
     let root = data.as_object().ok_or(ImportError::NotObject)?;
     let mut walk = Walk::default();
     let mut issues = Vec::new();

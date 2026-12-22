@@ -44,7 +44,8 @@ O fluxo em duas etapas evita sobrescrever credenciais sem revisão prévia:
 
 ## Limites
 
-- O corpo da requisição não é migrado. Na exportação, só os campos de formulário com nome sensível são esvaziados; o corpo JSON e o de texto não são verificados, porque não há como distinguir credencial de dado.
+- O corpo da requisição não é migrado. Na exportação, só os campos de formulário com nome sensível são esvaziados; o corpo JSON e o de texto não são verificados, porque não há como distinguir credencial de dado. Uma variável de nome comum usada como senha também sai como está. Os dois comandos de exportação avisam disso no stderr.
+- Os importadores removem as referências que vierem no arquivo. Um workspace copiado de terceiros e aberto diretamente as mantém: revise a origem antes de enviar.
 - A migração só lê `headers` em texto, o formato que o envio usa, e não propõe credenciais escritas em `params` ou na URL.
 - Nomes de API key escritos como `{{variável}}` em `auth_name` não são expandidos ao procurar cabeçalhos e parâmetros.
 - Uma senha com `/`, `?` ou `#` sem codificação torna a URL inválida e não é reconhecida pela exportação.

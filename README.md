@@ -96,6 +96,10 @@ O comando grava o backup `copia.json.v1.bak` com os bytes originais e substitui 
 
 O protótipo aberto por `./run` exige um arquivo v1. O workspace e seus backups podem conter credenciais e ficam com permissão `0600` quando gravados pelo migrador.
 
+### Referências ao cofre em arquivos importados
+
+Os importadores de Postman, Insomnia, OpenAPI e cURL do motor em Rust removem as referências `myhttp-secret://` que vierem no arquivo, porque o envio mandaria o valor local ao endereço definido por quem o escreveu. O relatório diz onde estavam, sem repetir o nome. Só a referência sai do texto; uma linha de cabeçalho, parâmetro ou formulário que fique sem nome é removida. Isso vale também ao reimportar um arquivo exportado por você: refaça as referências depois. Nomes de requisições, pastas, coleções e ambientes não são alterados, pois não são resolvidos no envio. Abrir um workspace existente não muda nada. O **Importar Postman** do protótipo em Python não faz essa limpeza: revise o arquivo antes de importar por ele.
+
 ### Importar um arquivo do Postman
 
 A opção `import-postman` cria um workspace v2 novo a partir de uma coleção Postman v2.1 ou de um ambiente exportado. Indique um caminho de destino que ainda não exista.
@@ -119,7 +123,7 @@ cargo run --locked -p myhttp-engine -- --workspace /caminho/workspace.json expor
 
 Cada workspace vira uma coleção, com pastas, variáveis e autenticação Bearer, Basic e API key. O ambiente base vira as variáveis da coleção, e cada subambiente vira um ambiente; ele só fica ativo se for o único. `{{ _.nome }}` vira `{{nome}}`. Tags `{% %}` ficam como texto e nunca são executadas. O relatório lista o que foi ignorado ou ajustado. No myhttp o ambiente vence a pasta; nomes definidos nos dois são informados, e vale conferir o valor usado em cada ferramenta.
 
-A exportação escreve o JSON no stdout e as perdas no stderr. Credenciais de autenticação e variáveis, cabeçalhos e parâmetros reconhecidos como sensíveis são sempre removidos. Em autenticação e em variáveis de nome sensível, referências como `{{senha}}` também saem vazias. O corpo das requisições, o caminho das URLs e variáveis com outros nomes **não** são verificados: revise o arquivo antes de compartilhar.
+A exportação escreve o JSON no stdout e as perdas no stderr. Credenciais de autenticação e variáveis, cabeçalhos e parâmetros reconhecidos como sensíveis são sempre removidos. Em autenticação e em variáveis de nome sensível, referências como `{{senha}}` também saem vazias. O corpo JSON e o de texto, o caminho das URLs e variáveis com outros nomes **não** são verificados: revise o arquivo antes de compartilhar. `export-insomnia` e `secrets sanitize-export` repetem esse aviso no stderr.
 
 ### Referência do protótipo
 

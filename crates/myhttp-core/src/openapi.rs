@@ -15,6 +15,7 @@ use thiserror::Error;
 use url::{Url, form_urlencoded};
 
 use crate::pairs::write_pair_line;
+use crate::secret_refs::{SECRET_REF_PREFIX, hide_references, neutralize_collection};
 use crate::workspace::{AuthType, BodyType, Collection, Folder, Request, Variables, new_id};
 
 /// Tamanho máximo do documento de origem.
@@ -38,8 +39,6 @@ const MAX_TOKEN_BYTES: usize = 256;
 
 // Mesmo separador de `organize`.
 const FOLDER_SEP: &str = " / ";
-// Mesmo prefixo de `myhttp-secrets`, do qual o núcleo não depende.
-const SECRET_PREFIX: &str = "myhttp-secret://";
 const BASE_URL: &str = "baseUrl";
 const OPERATION_BASE_URL: &str = "baseUrlOperacao";
 const METHODS: [&str; 8] = [
@@ -494,18 +493,36 @@ impl<'a> Importer<'a> {
         let root_auth = self
             .root_auth
             .unwrap_or_else(|| Auth::plain(AuthType::Inherit));
+        let mut collection = Collection {
+            id: new_id(),
+            name: title,
+            folders: self.folders,
+            requests: self.requests.into_iter().map(|item| item.request).collect(),
+            variables: self.variables,
+            auth_type: root_auth.kind,
+            auth_name: root_auth.name,
+            auth_value: root_auth.value,
+            extra: Default::default(),
+        };
+        let mut removed = Vec::new();
+        neutralize_collection(&mut collection, &mut removed);
+        self.notes
+            .extend(removed.iter().map(|note| note.to_string()));
+        // O relatório cita caminhos e nomes de parâmetro do documento.
+        for entry in &mut self.report {
+            entry.path = hide_references(&entry.path);
+            match &mut entry.status {
+                OperationStatus::Imported => {}
+                OperationStatus::Incomplete(reasons) => {
+                    for reason in reasons {
+                        *reason = hide_references(reason);
+                    }
+                }
+                OperationStatus::Ignored(reason) => *reason = hide_references(reason),
+            }
+        }
         Ok(OpenApiImport {
-            collection: Collection {
-                id: new_id(),
-                name: title,
-                folders: self.folders,
-                requests: self.requests.into_iter().map(|item| item.request).collect(),
-                variables: self.variables,
-                auth_type: root_auth.kind,
-                auth_name: root_auth.name,
-                auth_value: root_auth.value,
-                extra: Default::default(),
-            },
+            collection,
             report: self.report,
             notes: self.notes,
         })
@@ -765,7 +782,7 @@ impl<'a> Importer<'a> {
             }
         };
         if address.contains("{{")
-            || address.contains(SECRET_PREFIX)
+            || address.contains(SECRET_REF_PREFIX)
             || address
                 .chars()
                 .any(|ch| ch.is_control() || ch == ' ' || ch == '\\')
@@ -1480,7 +1497,7 @@ impl<'a> Importer<'a> {
             },
             _ => self.text(example, false)?,
         };
-        if text.contains("{{") || text.contains(SECRET_PREFIX) {
+        if text.contains("{{") || text.contains(SECRET_REF_PREFIX) {
             reasons.add(UNSAFE);
             return Ok(None);
         }
@@ -1751,7 +1768,7 @@ fn media_kind(media: &str) -> Option<(u8, BodyType)> {
 
 /// Cabe em uma linha e não seria interpretado como variável nem como segredo.
 fn is_safe_value(text: &str) -> bool {
-    !text.contains(['\r', '\n', '\0']) && !text.contains("{{") && !text.contains(SECRET_PREFIX)
+    !text.contains(['\r', '\n', '\0']) && !text.contains("{{") && !text.contains(SECRET_REF_PREFIX)
 }
 
 fn placeholder(variable: &str) -> String {
@@ -1771,7 +1788,7 @@ fn variable_name(name: &str) -> String {
         })
         .collect();
     let name = name.trim();
-    if name.is_empty() || name.contains(SECRET_PREFIX) {
+    if name.is_empty() || name.contains(SECRET_REF_PREFIX) {
         "param".to_owned()
     } else {
         name.to_owned()

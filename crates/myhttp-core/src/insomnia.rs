@@ -11,6 +11,7 @@ use crate::import::{
     NoteScope, UNKNOWN, Walk, add_content_type, is_disabled, is_truthy, join_path, non_empty_str,
     pair_lines, replace_path_variable, safe_label, value_text,
 };
+use crate::secret_refs::neutralize_items;
 use crate::template::{BRACES, outside_tags};
 use crate::workspace::{
     AuthType, BodyType, Collection, Environment, Folder, Request, Variables, new_id,
@@ -124,7 +125,9 @@ pub fn import_insomnia(bytes: &[u8]) -> Result<InsomniaImport, InsomniaError> {
             }),
         }
     }
-    Ok(import_resources(&resources, notes))
+    let mut import = import_resources(&resources, notes);
+    neutralize_items(&mut import.items, &mut import.notes);
+    Ok(import)
 }
 
 fn import_resources(resources: &[Resource<'_>], mut notes: Vec<ImportNote>) -> InsomniaImport {

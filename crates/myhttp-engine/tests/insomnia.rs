@@ -93,6 +93,7 @@ fn export_command_strips_credentials_and_can_be_imported_again() {
     assert!(!stderr.contains("SEGREDO"), "{stderr}");
     assert!(stderr.contains("Perda: valores sensíveis removidos: "));
     assert!(stderr.contains("Perda: Há tags {% %}"));
+    assert_eq!(stderr.matches("não são limpos").count(), 1, "{stderr}");
     assert_eq!(fs::read(&original).unwrap(), before);
 
     fs::write(&exported, stdout).unwrap();

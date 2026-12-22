@@ -8,7 +8,9 @@ use regex::Regex;
 use thiserror::Error;
 use url::form_urlencoded;
 
+use crate::import::FieldKind;
 use crate::pairs::write_pair_line;
+use crate::secret_refs::{strip_references, strip_request};
 use crate::workspace::{AuthType, BodyType, Request, new_id};
 
 /// Mesma sintaxe de variável usada na preparação da requisição.
@@ -995,7 +997,6 @@ fn percent_decode(text: &str) -> String {
 /// Converte uma linha cURL em uma requisição, sem executar nem ler nada.
 pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
     let words = split_curl_words(text)?;
-    let has_reference = words.iter().any(|word| word.contains("myhttp-secret://"));
     let mut options = Options::parse(words)?;
     if options.urls.len() > 1 {
         return Err(CurlError::MultipleUrls);
@@ -1124,7 +1125,9 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
     let mut auth_type = AuthType::None;
     let mut auth_name = String::new();
     let mut auth_value = String::new();
-    let user = options.user.take();
+    let mut user = options.user.take();
+    // Antes de separar usuário e senha: o `:` partiria a referência, que passaria sem aviso.
+    let user_reference = user.as_mut().is_some_and(|user| strip_references(user) > 0);
     let bearer = options.bearer.take();
     if explicit_auth {
         if user.is_some() || bearer.is_some() || url_credentials.is_some() {
@@ -1211,12 +1214,6 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
         }
     }
 
-    if has_reference {
-        options.warn(
-            "O comando cita referências de segredos (myhttp-secret://); confira o destino antes de enviar."
-                .into(),
-        );
-    }
     let headers = headers
         .iter()
         .map(|(name, value)| {
@@ -1229,23 +1226,36 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
         .collect::<Vec<_>>()
         .join("\n");
 
+    let mut request = Request {
+        id: new_id(),
+        name: IMPORTED_NAME.into(),
+        method,
+        url,
+        headers,
+        params: params.join("\n"),
+        body_type,
+        body: content,
+        auth_type,
+        auth_name,
+        auth_value,
+        folder: String::new(),
+        variables: Default::default(),
+        extra: Default::default(),
+    };
+    let mut fields: Vec<_> = strip_request(&mut request).fields().collect();
+    if user_reference && !fields.contains(&FieldKind::Auth) {
+        fields.insert(0, FieldKind::Auth);
+    }
+    if !fields.is_empty() {
+        let fields: Vec<_> = fields.iter().map(ToString::to_string).collect();
+        options.warn(format!(
+            "O comando citava referências de segredos, removidas de: {}.",
+            fields.join(", ")
+        ));
+    }
+
     Ok(CurlImport {
-        request: Request {
-            id: new_id(),
-            name: IMPORTED_NAME.into(),
-            method,
-            url,
-            headers,
-            params: params.join("\n"),
-            body_type,
-            body: content,
-            auth_type,
-            auth_name,
-            auth_value,
-            folder: String::new(),
-            variables: Default::default(),
-            extra: Default::default(),
-        },
+        request,
         warnings: options.warnings,
     })
 }
