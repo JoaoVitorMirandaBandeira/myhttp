@@ -10,19 +10,23 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use myhttp_core::PreparedRequest;
 use rustls::RootCertStore;
-use rustls_pki_types::CertificateDer;
+use rustls::server::ParsedCertificate;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use url::Url;
 
+use crate::alert::AlertConnector;
 use crate::config::{CancelHandle, RedirectPolicy, TlsOptions, TransportOptions};
 use crate::error::{TransportError, classify_client_error, classify_hyper_error};
+use crate::proxy::{CompiledProxy, TransportConnector};
 use crate::response::{HttpResponse, HttpVersion, RedirectHop, ResponseTiming};
 
-type HyperClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type HyperClient = Client<AlertConnector<HttpsConnector<TransportConnector>>, Full<Bytes>>;
 
 /// Cliente HTTP/HTTPS reutilizável apoiado por `hyper` + `rustls`.
 #[derive(Clone)]
 pub struct TransportClient {
     client: HyperClient,
+    proxy: Option<Arc<CompiledProxy>>,
     options: TransportOptions,
 }
 
@@ -30,9 +34,16 @@ impl TransportClient {
     /// Constrói um cliente HTTP verificando certificados TLS por padrão.
     pub fn new(options: TransportOptions) -> Result<Self, TransportError> {
         let tls_config = build_tls_config(&options.tls)?;
-        let mut connector = HttpConnector::new();
-        connector.enforce_http(false);
-        connector.set_connect_timeout(Some(options.connect_timeout));
+        let proxy = match &options.proxy {
+            Some(proxy_options) => Some(Arc::new(CompiledProxy::from_options(proxy_options)?)),
+            None => None,
+        };
+
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(options.connect_timeout));
+
+        let connector = TransportConnector::new(http, proxy.clone(), options.connect_timeout);
 
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)
@@ -41,8 +52,13 @@ impl TransportClient {
             .enable_http2()
             .wrap_connector(connector);
 
-        let client = Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(https);
-        Ok(Self { client, options })
+        let client =
+            Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(AlertConnector(https));
+        Ok(Self {
+            client,
+            proxy,
+            options,
+        })
     }
 
     pub fn options(&self) -> &TransportOptions {
@@ -89,14 +105,24 @@ impl TransportClient {
                 ));
             }
 
-            let hyper_req = build_hyper_request(&method, &current_url, &headers, body.as_deref())?;
+            let (hyper_req, via_http_proxy) = build_hyper_request(
+                &method,
+                &current_url,
+                &headers,
+                body.as_deref(),
+                self.proxy.as_deref(),
+            )?;
             let response = self
                 .client
                 .request(hyper_req)
                 .await
-                .map_err(|err| classify_client_error(&err))?;
+                .map_err(|err| classify_client_error(&err, via_http_proxy))?;
 
             let status = response.status().as_u16();
+            if via_http_proxy && status == 407 {
+                return Err(TransportError::proxy_auth_refused());
+            }
+
             if let RedirectPolicy::Follow { max_redirects } = self.options.redirect_policy
                 && is_redirect_status(status)
                 && let Some(location) = first_header_str(response.headers(), "location")
@@ -192,11 +218,48 @@ fn build_tls_config(tls: &TlsOptions) -> Result<rustls::ClientConfig, TransportE
     // Usa `ring` explicitamente para evitar dependência de cmake/aws-lc-rs no build Linux.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| TransportError::tls("Versões TLS padrão indisponíveis."))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+        .with_root_certificates(root_store);
+
+    let config = match &tls.client_identity {
+        None => builder.with_no_client_auth(),
+        Some(identity) => {
+            if identity.certificate_chain.is_empty() {
+                return Err(TransportError::tls(
+                    "A cadeia de certificados do cliente para mTLS não pode estar vazia.",
+                ));
+            }
+            let mut cert_chain = Vec::with_capacity(identity.certificate_chain.len());
+            for der in &identity.certificate_chain {
+                let cert = CertificateDer::from(der.clone());
+                ParsedCertificate::try_from(&cert).map_err(|_| {
+                    TransportError::tls("Certificado de cliente em formato DER inválido.")
+                })?;
+                cert_chain.push(cert);
+            }
+
+            let key_der = PrivateKeyDer::try_from(identity.private_key.clone()).map_err(|_| {
+                TransportError::tls(
+                    "Chave privada do certificado de cliente em formato DER inválido.",
+                )
+            })?;
+
+            builder
+                .with_client_auth_cert(cert_chain, key_der)
+                .map_err(|err| match err {
+                    rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch) => {
+                        TransportError::tls(
+                            "A chave privada não corresponde ao certificado de cliente informado.",
+                        )
+                    }
+                    _ => TransportError::tls(
+                        "Chave privada do certificado de cliente inválida ou não suportada.",
+                    ),
+                })?
+        }
+    };
     Ok(config)
 }
 
@@ -205,11 +268,18 @@ fn build_hyper_request(
     url: &Url,
     headers: &[(HeaderName, HeaderValue)],
     body: Option<&[u8]>,
-) -> Result<hyper::Request<Full<Bytes>>, TransportError> {
-    let uri: hyper::Uri = url
+    proxy: Option<&CompiledProxy>,
+) -> Result<(hyper::Request<Full<Bytes>>, bool), TransportError> {
+    // Usuário e senha da URL não entram na linha de requisição vista pelo proxy.
+    let mut target = url.clone();
+    let _ = target.set_username("");
+    let _ = target.set_password(None);
+    let uri: hyper::Uri = target
         .as_str()
         .parse()
         .map_err(|_| TransportError::invalid_request("URL inválida para transporte HTTP."))?;
+    // Só `http` sem exceção usa o proxy no nível da requisição; `https` autentica no `CONNECT`.
+    let http_proxy = proxy.filter(|proxy| url.scheme() == "http" && !proxy.bypasses(&uri));
     let payload = match body {
         Some(bytes) => Full::new(Bytes::copy_from_slice(bytes)),
         None => Full::new(Bytes::new()),
@@ -220,12 +290,20 @@ fn build_hyper_request(
             TransportError::invalid_request("Não foi possível montar cabeçalhos.")
         })?;
         for (name, value) in headers {
+            // Proxy-Authorization nunca deve seguir para o servidor de destino, túnel HTTPS ou host em exceção.
+            if name == http::header::PROXY_AUTHORIZATION {
+                continue;
+            }
             header_map.append(name.clone(), value.clone());
         }
+        if let Some(proxy_auth) = http_proxy.and_then(CompiledProxy::auth_header) {
+            header_map.insert(http::header::PROXY_AUTHORIZATION, proxy_auth.clone());
+        }
     }
-    builder.body(payload).map_err(|_| {
+    let request = builder.body(payload).map_err(|_| {
         TransportError::invalid_request("Não foi possível construir a requisição HTTP.")
-    })
+    })?;
+    Ok((request, http_proxy.is_some()))
 }
 
 async fn read_limited_body(
@@ -306,4 +384,43 @@ fn strip_payload_headers(headers: &mut Vec<(HeaderName, HeaderValue)>) {
         !name.as_str().eq_ignore_ascii_case("content-length")
             && !name.as_str().eq_ignore_ascii_case("content-type")
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProxyOptions;
+
+    #[test]
+    fn hyper_request_marks_proxy_authorization_sensitive_only_for_http_proxy() {
+        let proxy = CompiledProxy::from_options(
+            &ProxyOptions::new("http://127.0.0.1:3128").with_basic_auth("user", "secret"),
+        )
+        .unwrap();
+        let url = Url::parse("http://alguem:senha@destino.exemplo/recurso").unwrap();
+        let extra = vec![(
+            http::header::PROXY_AUTHORIZATION,
+            HeaderValue::from_static("Basic residual"),
+        )];
+
+        let (proxied_req, via_proxy) =
+            build_hyper_request(&Method::GET, &url, &extra, None, Some(&proxy)).unwrap();
+        assert!(via_proxy);
+        assert_eq!(proxied_req.uri(), "http://destino.exemplo/recurso");
+        let header = proxied_req
+            .headers()
+            .get(http::header::PROXY_AUTHORIZATION)
+            .expect("Proxy-Authorization presente no envio HTTP via proxy");
+        assert!(header.is_sensitive());
+        assert_ne!(header, "Basic residual");
+
+        let (direct_req, via_proxy) =
+            build_hyper_request(&Method::GET, &url, &extra, None, None).unwrap();
+        assert!(!via_proxy);
+        assert!(
+            !direct_req
+                .headers()
+                .contains_key(http::header::PROXY_AUTHORIZATION)
+        );
+    }
 }

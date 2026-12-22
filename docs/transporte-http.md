@@ -1,20 +1,20 @@
 # Comparação e decisão do motor de transporte HTTP
 
-Este documento registra a avaliação técnica da issue `#2` (`[P0-02]`) para o motor HTTP compartilhado em Rust (`crates/myhttp-transport`) usado tanto pela CLI (`myhttp-engine`) quanto pela futura integração da interface desktop.
+Este documento registra a avaliação técnica da issue `#2` (`[P0-02]`) e a evolução de transporte da issue `#19` (`[P1-07]`) para o motor HTTP compartilhado em Rust (`crates/myhttp-transport`), usado tanto pela CLI (`myhttp-engine`) quanto pela integração da interface desktop.
 
 ## Comparação de alternativas
 
 | Critério | `curl` via subprocesso (`myhttp/transport.py`) | `reqwest` | `hyper` + `hyper-util` + `hyper-rustls` + `rustls` (escolhido) |
 | --- | --- | --- | --- |
-| **HTTP/1.1 e HTTP/2** | Depende do binário `curl` instalado no sistema | Suportado | Suportado nativamente via ALPN (`h2`, `http/1.1`) |
+| **HTTP/1.1 e HTTP/2** | Depende do binário `curl` instalado no sistema | Suportado | Suportado nativamente via ALPN (`h2`, `http/1.1`), inclusive dentro de túnel `CONNECT` |
 | **Cabeçalhos repetidos e ordem** | Exige parsing textual frágil de `--dump-header` | `HeaderMap` preserva múltiplos valores, mas a API de redirecionamento é menos transparente | Controle direto de `http::HeaderMap` no envio e coleta ordenada na resposta |
-| **Redirecionamentos** | Não segue por padrão; exige flags externas e expõe pouco controle por salto | Política configurável, porém menos visibilidade de cada salto sem hooks extras | Padrão `RedirectPolicy::None` (3xx direto como o `curl`) e `Follow` explícito com histórico por salto e remoção de `Authorization`/`Cookie` em cross-origin |
+| **Redirecionamentos** | Não segue por padrão; exige flags externas e expõe pouco controle por salto | Política configurável, porém menos visibilidade de cada salto sem hooks extras | Padrão `RedirectPolicy::None` (3xx direto como o `curl`) e `Follow` explícito com histórico por salto, reavaliação de exceções de proxy e remoção de `Authorization`/`Cookie` em cross-origin |
 | **Limite de corpo em streaming** | `--max-filesize` só falha no código 63 ao final/limite do `curl` | Precisa ler stream manual com `bytes_stream()` | Leitura quadro a quadro (`BodyExt::frame`) com rejeição imediata por `Content-Length` ou acúmulo em voo |
-| **Timeout e cancelamento** | Polling a cada 100 ms em `Popen.communicate()` + `kill()` | Cancelável via drop da future; timeout global | `CancelHandle` (`CancellationToken`) cooperativo em `tokio::select!` + timeout explícito de conexão e troca |
-| **TLS e certificados** | OpenSSL/GnuTLS do sistema | `rustls` ou `native-tls` | `rustls` (`ring`) + `rustls-native-certs`, verificação estrita habilitada por padrão e suporte direto a CAs adicionais (`TlsOptions`) |
-| **Categorização de erros** | Mensagem livre do `stderr` do `curl` | `reqwest::Error` agrupa parte das causas sem granularidade uniforme de TLS/DNS | `ErrorKind` estruturado (`invalid_request`, `dns`, `connect`, `tls`, `timeout`, `cancelled`, `redirect_limit`, `body_too_large`, `protocol`) sem vazar credenciais |
+| **Timeout e cancelamento** | Polling a cada 100 ms em `Popen.communicate()` + `kill()` | Cancelável via drop da future; timeout global | `CancelHandle` (`CancellationToken`) cooperativo em `tokio::select!` + timeout explícito de conexão (incluindo túnel `CONNECT`) e troca |
+| **TLS, CAs e mTLS** | OpenSSL/GnuTLS do sistema | `rustls` ou `native-tls` | `rustls` (`ring`) + `rustls-native-certs`, verificação estrita habilitada por padrão, CAs adicionais em DER e identidade mTLS de cliente (`TlsOptions` / `ClientIdentity`) |
+| **Categorização de erros** | Mensagem livre do `stderr` do `curl` | `reqwest::Error` agrupa parte das causas sem granularidade uniforme de TLS/DNS/proxy | `ErrorKind` estruturado (`invalid_request`, `dns`, `connect`, `proxy`, `tls`, `timeout`, `cancelled`, `redirect_limit`, `body_too_large`, `protocol`) sem vazar credenciais |
 | **Thread da interface** | Thread Python bloqueada esperando subprocesso | Requer runtime Tokio próprio | `HttpRuntime` encapsula Tokio multi-thread e expõe `spawn_send` não bloqueante (`InFlightRequest`) e `send_blocking` |
-| **Evolução para `#19` (cookies, proxy, mTLS)** | Flags de CLI acopladas ao `curl` | Cookies/proxy embutidos, mTLS mais rígido na configuração por requisição | Camada própria de `Client`/`Connector` pronta para acoplar cookie jar por workspace, proxy HTTP/SOCKS, CA adicional e cliente mTLS |
+| **Evolução para `#19` (cookies, proxy, mTLS)** | Flags de CLI acopladas ao `curl` | Cookies/proxy embutidos, mTLS mais rígido na configuração por requisição | Proxy HTTP explícito, CAs adicionais e mTLS entregues no transporte; cookie jar isolado por workspace permanece desacoplado |
 
 ## Decisão
 
@@ -26,14 +26,43 @@ Motivações principais:
 3. **Pronto para UI e CLI**: `HttpRuntime::spawn_send` retorna imediatamente sem travar a thread de interface e permite cancelamento cooperativo imediato via `CancelHandle`; a CLI usa `HttpRuntime::send_blocking` no subcomando `myhttp-engine send`.
 4. **Dependências reproduzíveis no Linux**: uso do provedor criptográfico `ring` no `rustls` evita dependência de toolchain C++ (`cmake`/`aws-lc-rs`) em builds de distribuição Ubuntu.
 
+## Proxy HTTP explícito, CA adicional e mTLS (`#19`)
+
+### O que existe no transporte
+- **Proxy HTTP explícito (`TransportOptions::proxy`)**:
+  - Padrão desativado (`None`); variáveis de ambiente (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) **não** são lidas.
+  - Endereço no formato `http://host:porta` (`ProxyOptions`), sem credenciais embutidas na URL.
+  - Destinos `http` usam requisição em forma absoluta (`absolute-form`) através do proxy; destinos `https` abrem túnel `CONNECT` e negociam TLS ponta a ponta com o servidor de destino (preservando HTTP/2 via ALPN `h2`, timeout, cancelamento, limite de corpo e redirecionamentos).
+  - Autenticação Basic opcional (`ProxyAuth`): o cabeçalho `Proxy-Authorization` é marcado como sensível (`set_sensitive(true)`) e enviado exclusivamente ao proxy — nunca ao servidor de destino, nunca dentro do túnel `CONNECT` e nunca após redirecionamento para destino na lista de exceções. Um `Proxy-Authorization` informado nos cabeçalhos da requisição é sempre descartado, com ou sem proxy: a credencial vem apenas de `ProxyOptions::auth`.
+  - Lista explícita de exceções (`ProxyOptions::no_proxy`): suporta host exato (`api.interno`), sufixo de domínio para subdomínios (`.interno` ou `*.interno`, que não incluem o próprio `interno`) e endereço IP literal (`127.0.0.1`, `::1`, `[::1]`), reavaliados a cada salto de redirecionamento. Entradas que nunca casariam (com porta, esquema, caminho ou curinga solto) são recusadas na criação do cliente.
+  - O conector é próprio porque o `Tunnel` do `hyper-util` não informa o status de um `CONNECT` recusado.
+- **CA adicional e mTLS (`TlsOptions`)**:
+  - Raízes do sistema (`use_native_roots`) combináveis com CAs adicionais em DER (`additional_root_certs`), mantendo verificação TLS sempre ativa.
+  - Autenticação mTLS opcional via `ClientIdentity`: cadeia de certificados do cliente em DER (certificado folha primeiro) e chave privada em DER (PKCS#8, PKCS#1 ou SEC1). Cadeia vazia, DER inválido ou chave privada incompatível com o certificado falham imediatamente em `TransportClient::new` com `ErrorKind::Tls` e mensagem clara.
+- **Erros identificáveis e proteção de segredos**:
+  - `ErrorKind::Proxy` (`proxy`) cobre proxy inacessível, falha de comunicação com o proxy, autenticação recusada (`407`, inclusive em requisições `http` via proxy, diferenciando-a de uma resposta `HttpResponse` do destino) e `CONNECT` recusado com o código de status HTTP retornado pelo proxy.
+  - Falha de verificação TLS do destino através do túnel `CONNECT` e exigência ou rejeição de certificado de cliente mTLS pelo destino permanecem classificadas como `ErrorKind::Tls`. No TLS 1.3 o servidor só recusa o certificado depois de o cliente concluir o handshake; o transporte lê o alerta pendente mesmo quando a escrita falha primeiro.
+  - Tempo esgotado ao conectar ao proxy ou ao abrir o túnel é `ErrorKind::Timeout`, como na conexão direta.
+  - `Debug` de `TransportOptions`, `TlsOptions`, `ClientIdentity`, `ProxyOptions` e `ProxyAuth` redige chave privada e credenciais (`[REDACTED]`), e mensagens de erro não incluem segredos.
+
+### Limites atuais
+- Apenas proxy HTTP explícito (`http://host:porta`) com autenticação Basic opcional é suportado; proxies HTTPS, SOCKS4/SOCKS5, PAC/WPAD, descoberta automática do sistema/variáveis de ambiente e esquemas como Digest/NTLM/Kerberos no proxy ficam fora.
+- Certificados adicionais, cadeia mTLS e chave privada devem ser fornecidos já decodificados em DER (conversão de PEM/PKCS#12, desbloqueio de chaves protegidas por senha, persistência local, cookie jar por workspace, flags de CLI e controles de interface pertencem às demais camadas).
+- As exceções `no_proxy` avaliam host exato, sufixo de domínio e IP exato (sem blocos CIDR, portas por regra ou curinga global).
+- Em `http` via proxy, todo `407` é atribuído ao proxy, mesmo que ele apenas repasse um `407` do destino; outras respostas geradas pelo proxy (por exemplo, `502`) chegam como `HttpResponse`, pois o protocolo não permite distingui-las.
+
 ## Cobertura de verificação
 
 A suíte de integração em `crates/myhttp-transport/tests/transport.rs` e `crates/myhttp-engine/tests/check.rs` valida contra servidores locais em loopback (`127.0.0.1`):
 - HTTP/1.1 (`POST`, query, corpo JSON, prévia binária e truncamento seguro de UTF-8);
-- HTTP/2 sobre TLS (ALPN `h2`) com CA de teste e rejeição padrão (`ErrorKind::Tls`) para certificado não confiável;
+- HTTP/2 sobre TLS (ALPN `h2`) com CA de teste, validação de DER/raízes vazias e rejeição padrão (`ErrorKind::Tls`) para certificado não confiável;
+- Proxy HTTP em loopback para destinos `http` (forma absoluta) e `https` (túnel `CONNECT` com HTTP/2 por ALPN), autenticação Basic aceita e recusada (`407` -> `ErrorKind::Proxy`), `CONNECT` recusado com status, proxy inacessível e cancelamento durante o `CONNECT`;
+- Ausência de vazamento de `Proxy-Authorization` ao servidor de destino, dentro do túnel TLS ou após redirecionamento para destino em `no_proxy`, além de exceções por host exato, sufixo de domínio e IP;
+- mTLS em HTTP/1.1 e HTTP/2, direto e via proxy: certificado aceito, ausente ou de outra CA (`ErrorKind::Tls`), e falha imediata na criação do cliente com chave privada inválida ou trocada;
+- Redação de chave privada e credencial do proxy em `Debug` das opções e marcação sensível do cabeçalho `Proxy-Authorization`;
 - Cabeçalhos repetidos na requisição e na resposta (`Set-Cookie`, `WWW-Authenticate`);
 - Redirecionamentos desativados por padrão, seguimento com registro de saltos, conversão `POST` → `GET` em `303`, remoção de `Authorization` em cross-origin e detecção de loop (`ErrorKind::RedirectLimit`);
 - Timeout (`ErrorKind::Timeout`), cancelamento prévio e em voo (`ErrorKind::Cancelled`) sem bloquear a thread chamadora;
 - Limite de corpo por `Content-Length` e por streaming chunked (`ErrorKind::BodyTooLarge`), além de `HEAD` sem corpo;
-- Respostas `401`/`403` preservadas como `HttpResponse` inspecionável separadas de falhas `Connect` e `Dns`;
+- Respostas `401`/`403` preservadas como `HttpResponse` inspecionável separadas de falhas `Connect`, `Dns` e `Proxy`;
 - Execução ponta a ponta do comando `myhttp-engine send --json` sem expor segredos no `stdout`/`stderr`.
