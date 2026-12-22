@@ -113,29 +113,70 @@ pub fn sanitize_workspace_for_export(document: &Value) -> SanitizedExport {
         stripped_locations: Vec::new(),
     };
     let mut sanitized = document.clone();
-    sanitize_document(&mut sanitized, "workspace", &mut export);
+    let collections = document["collections"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    sanitize_document(
+        &mut sanitized,
+        "workspace",
+        &mut export,
+        &mut Vec::new(),
+        collections,
+    );
     export.document = sanitized;
     export
 }
 
-fn sanitize_document(node: &mut Value, location: &str, export: &mut SanitizedExport) {
+fn api_headers(fields: &Map<String, Value>) -> impl Iterator<Item = String> {
+    let folders = fields
+        .get("folders")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    std::iter::once(fields)
+        .chain(folders.filter_map(Value::as_object))
+        .filter(|scope| scope.get("auth_type").and_then(Value::as_str) == Some("API key no header"))
+        .filter_map(|scope| scope.get("auth_name")?.as_str())
+        .map(|name| name.trim().to_owned())
+}
+
+fn sanitize_document(
+    node: &mut Value,
+    location: &str,
+    export: &mut SanitizedExport,
+    custom_headers: &mut Vec<String>,
+    collections: &[Value],
+) {
     if let Value::Object(fields) = node {
         sanitize_query_fields(fields, location, export);
     }
     match node {
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
-                sanitize_document(item, &format!("{location}[{index}]"), export);
+                sanitize_document(
+                    item,
+                    &format!("{location}[{index}]"),
+                    export,
+                    custom_headers,
+                    collections,
+                );
             }
         }
         Value::Object(fields) => {
-            let custom_header = fields
-                .get("auth_type")
-                .and_then(Value::as_str)
-                .filter(|kind| *kind == "API key no header")
-                .and_then(|_| fields.get("auth_name"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let inherited = custom_headers.len();
+            custom_headers.extend(api_headers(fields));
+            if fields.contains_key("request") {
+                let id = fields.get("collection_id").and_then(Value::as_str);
+                // Sem vínculo confiável, proteja as chaves de todas as coleções.
+                let known = id.is_some() && collections.iter().any(|c| c["id"].as_str() == id);
+                custom_headers.extend(
+                    collections
+                        .iter()
+                        .filter(|c| !known || c["id"].as_str() == id)
+                        .filter_map(Value::as_object)
+                        .flat_map(api_headers),
+                );
+            }
             for (key, value) in fields {
                 let location = format!("{location}.{key}");
                 match key.as_str() {
@@ -151,15 +192,14 @@ fn sanitize_document(node: &mut Value, location: &str, export: &mut SanitizedExp
                             }
                         }
                     }
-                    "headers" => {
-                        sanitize_headers(value, custom_header.as_deref(), &location, export)
-                    }
+                    "headers" => sanitize_headers(value, custom_headers, &location, export),
                     "auth_value" | "token" | "password" | "api_key" => {
                         sanitize_value(value, true, &location, export);
                     }
-                    _ => sanitize_document(value, &location, export),
+                    _ => sanitize_document(value, &location, export, custom_headers, collections),
                 }
             }
+            custom_headers.truncate(inherited);
         }
         _ => {}
     }
@@ -298,13 +338,15 @@ fn is_only_variables(value: &str) -> bool {
 
 fn sanitize_headers(
     headers: &mut Value,
-    custom_header: Option<&str>,
+    custom_headers: &[String],
     location: &str,
     export: &mut SanitizedExport,
 ) {
     let is_sensitive = |name: &str| {
         is_sensitive_header_name(name)
-            || custom_header.is_some_and(|custom| name.trim().eq_ignore_ascii_case(custom))
+            || custom_headers
+                .iter()
+                .any(|custom| name.trim().eq_ignore_ascii_case(custom))
     };
     match headers {
         Value::String(text) => {

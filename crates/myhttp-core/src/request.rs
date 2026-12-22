@@ -113,7 +113,7 @@ pub struct Inspection<'a> {
 impl Workspace {
     /// A interface usa `myhttp_secrets::SecretValue::masked`, pois o núcleo desconhece quais variáveis são secretas.
     pub fn inspect(&self, request_id: &str) -> Result<Inspection<'_>, PrepareError> {
-        self.resolve_request(request_id, |_| Ok(None))
+        self.resolve_request(request_id, false, |_| Ok(None))
             .map(|(_, inspection)| inspection)
     }
 
@@ -127,15 +127,16 @@ impl Workspace {
         request_id: &str,
         secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
     ) -> Result<PreparedRequest, PrepareError> {
-        self.resolve_request(request_id, secret)
-            .map(|(prepared, _)| prepared)
+        let (prepared, _) = self.resolve_request(request_id, true, secret)?;
+        Ok(prepared.expect("preparação solicitada"))
     }
 
     fn resolve_request(
         &self,
         request_id: &str,
+        preparing: bool,
         mut secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
-    ) -> Result<(PreparedRequest, Inspection<'_>), PrepareError> {
+    ) -> Result<(Option<PreparedRequest>, Inspection<'_>), PrepareError> {
         let mut matches = self.collections.iter().flat_map(|collection| {
             collection
                 .requests
@@ -187,7 +188,7 @@ impl Workspace {
             });
             Some((name.as_str(), value.as_str()))
         };
-        let prepared = prepare(request, auth, |text, field| {
+        let prepared = resolve_fields(request, auth, preparing, |text, field| {
             resolve(text, field, &mut lookup, &mut secret)
         })?;
         Ok((
@@ -272,21 +273,22 @@ fn parse_pairs(
     text: &str,
     separator: char,
     field: &'static str,
+    strict: bool,
     resolve_field: &mut impl FnMut(&str, &str) -> Result<String, PrepareError>,
 ) -> Result<Vec<(String, String)>, PrepareError> {
     text.lines()
         .enumerate()
         .filter(|(_, line)| !line.trim().is_empty())
         .map(|(index, line)| {
-            let (name, value) = line
-                .split_once(separator)
-                .map(|(name, value)| (name.trim(), value))
-                .filter(|(name, _)| !name.is_empty())
-                .ok_or(PrepareError::Pair {
+            let (name, value) = line.split_once(separator).unwrap_or(("", line));
+            let name = name.trim();
+            if strict && name.is_empty() {
+                return Err(PrepareError::Pair {
                     field,
                     line: index + 1,
                     separator,
-                })?;
+                });
+            }
             let value = if separator == ':' {
                 value.trim_start()
             } else {
@@ -309,14 +311,7 @@ fn encode_pairs(pairs: Vec<(String, String)>) -> String {
     encoded.finish()
 }
 
-fn prepare(
-    request: &Request,
-    (auth_type, auth_name, auth_value): (AuthType, &str, &str),
-    mut resolve_field: impl FnMut(&str, &str) -> Result<String, PrepareError>,
-) -> Result<PreparedRequest, PrepareError> {
-    let method = Method::from_bytes(request.method.trim().to_ascii_uppercase().as_bytes())
-        .map_err(|_| PrepareError::Method)?;
-    let address = resolve_field(request.url.trim(), "URL")?;
+fn parse_url(address: &str) -> Result<Url, PrepareError> {
     let (_, authority) = address.split_once("://").ok_or(PrepareError::Url)?;
     if address
         .chars()
@@ -328,60 +323,51 @@ fn prepare(
     {
         return Err(PrepareError::Url);
     }
-    let mut url = Url::parse(&address).map_err(|_| PrepareError::Url)?;
+    let mut url = Url::parse(address).map_err(|_| PrepareError::Url)?;
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
         return Err(PrepareError::Url);
     }
     url.set_fragment(None);
-    let mut headers = parse_pairs(&request.headers, ':', "cabeçalhos", &mut resolve_field)?;
-    let mut query = parse_pairs(&request.params, '=', "parâmetros", &mut resolve_field)?;
+    Ok(url)
+}
 
-    let auth = match auth_type {
-        AuthType::None | AuthType::Inherit => None,
-        AuthType::Bearer => Some((
-            "Authorization".into(),
-            format!("Bearer {}", resolve_field(auth_value, "autenticação")?),
-        )),
-        AuthType::Basic => {
-            let name = resolve_field(auth_name, "autenticação")?;
-            let value = resolve_field(auth_value, "autenticação")?;
-            Some((
-                "Authorization".into(),
-                format!("Basic {}", STANDARD.encode(format!("{name}:{value}"))),
-            ))
-        }
-        AuthType::ApiHeader => Some((
-            resolve_field(auth_name, "autenticação")?,
-            resolve_field(auth_value, "autenticação")?,
-        )),
-        AuthType::ApiQuery => {
-            let key = resolve_field(auth_name, "autenticação")?;
-            if key.is_empty() {
-                return Err(PrepareError::ApiKey);
-            }
-            query.retain(|(name, _)| name != &key);
-            if let Some(existing) = url.query() {
-                // Preserva a codificação original dos demais parâmetros.
-                let kept = existing
-                    .split('&')
-                    .filter(|pair| {
-                        !form_urlencoded::parse(pair.as_bytes()).any(|(name, _)| name == key)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("&");
-                url.set_query(Some(&kept));
-            }
-            query.push((key, resolve_field(auth_value, "autenticação")?));
-            None
-        }
+fn resolve_fields(
+    request: &Request,
+    (auth_type, auth_name, auth_value): (AuthType, &str, &str),
+    preparing: bool,
+    mut resolve_field: impl FnMut(&str, &str) -> Result<String, PrepareError>,
+) -> Result<Option<PreparedRequest>, PrepareError> {
+    let method = if preparing {
+        Some(
+            Method::from_bytes(request.method.trim().to_ascii_uppercase().as_bytes())
+                .map_err(|_| PrepareError::Method)?,
+        )
+    } else {
+        None
     };
-    let mut auth_header = None;
-    if let Some((name, value)) = auth {
-        headers.retain(|(key, _)| !key.eq_ignore_ascii_case(&name));
-        auth_header = Some(headers.len());
-        headers.push((name, value));
+    let address = resolve_field(request.url.trim(), "URL")?;
+    let target = match method {
+        Some(method) => Some((method, parse_url(&address)?)),
+        None => None,
+    };
+    let mut pairs = |text: &str, separator, field| {
+        parse_pairs(text, separator, field, preparing, &mut resolve_field)
+    };
+    let mut headers = pairs(&request.headers, ':', "cabeçalhos")?;
+    let mut query = pairs(&request.params, '=', "parâmetros")?;
+    let auth_name = match auth_type {
+        AuthType::Basic | AuthType::ApiHeader | AuthType::ApiQuery => {
+            resolve_field(auth_name, "autenticação")?
+        }
+        _ => String::new(),
+    };
+    if preparing && auth_type == AuthType::ApiQuery && auth_name.is_empty() {
+        return Err(PrepareError::ApiKey);
     }
-
+    let auth_value = match auth_type {
+        AuthType::None | AuthType::Inherit => String::new(),
+        _ => resolve_field(auth_value, "autenticação")?,
+    };
     let body = match request.body_type {
         BodyType::None => None,
         BodyType::Json => Some((resolve_field(&request.body, "corpo")?, "application/json")),
@@ -394,11 +380,52 @@ fn prepare(
                 &request.body,
                 '=',
                 "corpo do formulário",
+                preparing,
                 &mut resolve_field,
             )?),
             "application/x-www-form-urlencoded",
         )),
     };
+    let Some((method, mut url)) = target else {
+        return Ok(None);
+    };
+
+    let auth = match auth_type {
+        AuthType::None | AuthType::Inherit => None,
+        AuthType::Bearer => Some(("Authorization".into(), format!("Bearer {auth_value}"))),
+        AuthType::Basic => Some((
+            "Authorization".into(),
+            format!(
+                "Basic {}",
+                STANDARD.encode(format!("{auth_name}:{auth_value}"))
+            ),
+        )),
+        AuthType::ApiHeader => Some((auth_name, auth_value)),
+        AuthType::ApiQuery => {
+            let key = auth_name;
+            query.retain(|(name, _)| name != &key);
+            if let Some(existing) = url.query() {
+                // Preserva a codificação original dos demais parâmetros.
+                let kept = existing
+                    .split('&')
+                    .filter(|pair| {
+                        !form_urlencoded::parse(pair.as_bytes()).any(|(name, _)| name == key)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&");
+                url.set_query(Some(&kept));
+            }
+            query.push((key, auth_value));
+            None
+        }
+    };
+    let mut auth_header = None;
+    if let Some((name, value)) = auth {
+        headers.retain(|(key, _)| !key.eq_ignore_ascii_case(&name));
+        auth_header = Some(headers.len());
+        headers.push((name, value));
+    }
+
     let body = match body {
         Some((body, content_type)) => {
             if method == Method::HEAD {
@@ -434,10 +461,10 @@ fn prepare(
         };
         url.set_query(Some(&query));
     }
-    Ok(PreparedRequest {
+    Ok(Some(PreparedRequest {
         method,
         url,
         headers,
         body,
-    })
+    }))
 }

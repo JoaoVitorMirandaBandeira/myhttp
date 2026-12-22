@@ -209,3 +209,88 @@ fn v2_omits_defaults_round_trips_scopes_and_never_replaces_incompatible_fields()
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 }
+
+#[test]
+fn inspection_accepts_a_secret_url_without_opening_the_vault() {
+    let mut ws = workspace();
+    ws.environments[0]
+        .variables
+        .insert("auth_url".into(), "myhttp-secret://keyring/url".into());
+    ws.collections[0].requests[0].url = "{{auth_url}}/login".into();
+    let prepared = ws
+        .prepare_with_secrets("r", |raw| {
+            Ok((raw == "myhttp-secret://keyring/url").then(|| "https://example.invalid".into()))
+        })
+        .unwrap();
+    assert_eq!(prepared.url.path(), "/login");
+    let info = ws.inspect("r").unwrap();
+    assert_eq!(info.environment, Some(&ws.environments[0]));
+    assert_eq!(
+        info.variables["auth_url"],
+        [Scope::Environment(&ws.environments[0])]
+    );
+    assert_eq!(
+        info.auth_origin,
+        Some(Scope::Folder(&ws.collections[0].folders[0]))
+    );
+    assert!(info.variables.contains_key("token"));
+}
+
+#[test]
+fn inspection_accepts_a_header_name_from_a_secret_reference() {
+    let mut ws = workspace();
+    let req = &mut ws.collections[0].requests[0];
+    req.variables
+        .insert("header".into(), "myhttp-secret://env/HEADER".into());
+    req.headers = "{{header}}: {{token}}".into();
+    assert!(matches!(ws.prepare("r"), Err(PrepareError::Header)));
+    assert!(ws.inspect("r").unwrap().variables.contains_key("header"));
+}
+
+#[test]
+fn inspection_collects_body_variables_even_when_http_validation_would_fail() {
+    let mut ws = workspace();
+    let req = &mut ws.collections[0].requests[0];
+    req.method = "HEAD".into();
+    req.body_type = myhttp_core::BodyType::Form;
+    req.body = "item={{base}}".into();
+    req.url = "https://example.invalid".into();
+    assert!(matches!(ws.prepare("r"), Err(PrepareError::HeadBody)));
+    assert!(ws.inspect("r").unwrap().variables.contains_key("base"));
+
+    ws.collections[0].requests[0].method = "inválido".into();
+    assert!(matches!(ws.prepare("r"), Err(PrepareError::Method)));
+    assert!(ws.inspect("r").unwrap().variables.contains_key("base"));
+}
+
+#[test]
+fn inspection_reports_variable_errors_even_in_unfinished_headers() {
+    let mut ws = workspace();
+    let req = &mut ws.collections[0].requests[0];
+    req.url = "incompleta".into();
+    req.headers = "sem separador\n{{ausente}}".into();
+    assert!(
+        matches!(ws.inspect("r"), Err(PrepareError::Undefined { field, name })
+        if field == "cabeçalhos, linha 2" && name == "ausente")
+    );
+}
+
+#[test]
+fn preparation_rejects_invalid_targets_before_resolving_auth() {
+    let mut ws = workspace();
+    ws.collections[0].folders[0].auth_value = "myhttp-secret://keyring/credencial".into();
+    let secret = |raw: &str| {
+        assert!(!raw.starts_with("myhttp-secret://"));
+        Ok(None)
+    };
+    ws.collections[0].requests[0].url = "incompleta".into();
+    assert!(matches!(
+        ws.prepare_with_secrets("r", secret),
+        Err(PrepareError::Url)
+    ));
+    ws.collections[0].requests[0].method = "inválido".into();
+    assert!(matches!(
+        ws.prepare_with_secrets("r", secret),
+        Err(PrepareError::Method)
+    ));
+}

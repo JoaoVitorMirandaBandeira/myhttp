@@ -605,3 +605,47 @@ fn migration_and_export_cover_folder_paths_local_variables_and_drafts() {
         0
     );
 }
+
+#[test]
+fn export_redacts_inherited_api_headers_in_requests_and_drafts() {
+    let doc = json!({
+        "collections": [{
+            "id":"c", "auth_type":"API key no header", "auth_name":"X-Collection",
+            "folders":[{"path":"A", "auth_type":"API key no header", "auth_name":"X-Custom"}],
+            "requests":[
+                {"folder":"A / Implícita", "auth_type":"Herdar",
+                 "headers":"x-CUSTOM: sintetico-pasta\nAccept: application/json"},
+                {"auth_type":"Herdar", "headers":{"X-Collection":"sintetico-colecao", "Accept":"text/plain"}},
+                {"folder":"A", "auth_type":"Nenhuma", "headers":"# X-Custom: sintetico-inativo"},
+                {"auth_type":"API key no header", "auth_name":"X-Local", "headers":"X-Local: sintetico-local"}
+            ]
+        }, {
+            "id":"outra", "requests":[{"headers":"X-Custom: publico"}]
+        }],
+        "drafts":[
+            {"id":"d", "collection_id":"c", "request":{"folder":"A", "auth_type":"Herdar", "headers":[
+                ["X-Custom", "sintetico-par"],
+                {"key":"x-collection", "value":"sintetico-objeto"},
+                {"name":"X-Custom", "value":"myhttp-secret://env/TEST_TOKEN"}
+            ]}},
+            {"id":"d2", "collection_id":"ausente", "request":{"auth_type":"Herdar",
+                "headers":{"X-Custom":"sintetico-orfao"}}},
+            {"id":"d3", "collection_id":"outra", "request":{"headers":"X-Custom: publico"}}
+        ]
+    });
+    let export = sanitize_workspace_for_export(&doc);
+    assert!(!export.document.to_string().contains("sintetico-"));
+    assert_eq!(
+        export.document["drafts"][2]["request"]["headers"],
+        "X-Custom: publico"
+    );
+    assert_eq!(export.stripped_count, 7);
+    assert_eq!(export.preserved_references, 1);
+    let requests = &export.document["collections"][0]["requests"];
+    assert_eq!(requests[0]["headers"], "Accept: application/json");
+    assert_eq!(requests[1]["headers"]["Accept"], "text/plain");
+    assert_eq!(
+        export.document["collections"][1]["requests"][0]["headers"],
+        "X-Custom: publico"
+    );
+}
