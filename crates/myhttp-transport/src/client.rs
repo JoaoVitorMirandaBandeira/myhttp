@@ -1,15 +1,15 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use myhttp_core::PreparedRequest;
 use rustls::RootCertStore;
+use rustls::crypto::SecureRandom;
 use rustls::server::ParsedCertificate;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use url::Url;
@@ -19,8 +19,9 @@ use crate::config::{CancelHandle, RedirectPolicy, TlsOptions, TransportOptions};
 use crate::error::{TransportError, classify_client_error, classify_hyper_error};
 use crate::proxy::{CompiledProxy, TransportConnector};
 use crate::response::{HttpResponse, HttpVersion, RedirectHop, ResponseTiming};
+use crate::upload::{self, RequestBody, UploadBody, UploadFailure};
 
-type HyperClient = Client<AlertConnector<HttpsConnector<TransportConnector>>, Full<Bytes>>;
+type HyperClient = Client<AlertConnector<HttpsConnector<TransportConnector>>, RequestBody>;
 
 /// Cliente HTTP/HTTPS reutilizável apoiado por `hyper` + `rustls`.
 #[derive(Clone)]
@@ -28,6 +29,8 @@ pub struct TransportClient {
     client: HyperClient,
     proxy: Option<Arc<CompiledProxy>>,
     options: TransportOptions,
+    /// Gerador do mesmo provedor criptográfico do TLS, para o delimitador multipart.
+    random: &'static dyn SecureRandom,
 }
 
 impl TransportClient {
@@ -45,6 +48,7 @@ impl TransportClient {
 
         let connector = TransportConnector::new(http, proxy.clone(), options.connect_timeout);
 
+        let random = tls_config.crypto_provider().secure_random;
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)
             .https_or_http()
@@ -53,11 +57,12 @@ impl TransportClient {
             .wrap_connector(connector);
 
         let client =
-            Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(AlertConnector(https));
+            Client::builder(TokioExecutor::new()).build::<_, RequestBody>(AlertConnector(https));
         Ok(Self {
             client,
             proxy,
             options,
+            random,
         })
     }
 
@@ -71,11 +76,38 @@ impl TransportClient {
         request: &PreparedRequest,
         cancel: CancelHandle,
     ) -> Result<HttpResponse, TransportError> {
+        self.exchange(request, None, cancel).await
+    }
+
+    /// Como [`Self::send`], com o corpo lido de arquivos durante o envio.
+    ///
+    /// `request.body` deve ser `None`. `Content-Length` e, no multipart, `Content-Type` são
+    /// gerados e substituem os informados.
+    pub async fn send_upload(
+        &self,
+        request: &PreparedRequest,
+        upload: &UploadBody,
+        cancel: CancelHandle,
+    ) -> Result<HttpResponse, TransportError> {
+        if request.body.is_some() {
+            return Err(TransportError::invalid_request(
+                "A requisição já tem um corpo; remova-o para enviar arquivo ou formulário.",
+            ));
+        }
+        self.exchange(request, Some(upload), cancel).await
+    }
+
+    async fn exchange(
+        &self,
+        request: &PreparedRequest,
+        upload: Option<&UploadBody>,
+        cancel: CancelHandle,
+    ) -> Result<HttpResponse, TransportError> {
         if cancel.is_cancelled() {
             return Err(TransportError::cancelled());
         }
 
-        let exchange = self.send_with_redirects(request, &cancel);
+        let exchange = self.send_with_redirects(request, upload, &cancel);
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(TransportError::cancelled()),
@@ -89,6 +121,7 @@ impl TransportClient {
     async fn send_with_redirects(
         &self,
         initial: &PreparedRequest,
+        mut upload: Option<&UploadBody>,
         cancel: &CancelHandle,
     ) -> Result<HttpResponse, TransportError> {
         let started = Instant::now();
@@ -111,24 +144,43 @@ impl TransportClient {
                 .cookie_jar
                 .as_ref()
                 .filter(|_| host_header_matches(&headers, &current_url));
-            let hop_headers = jar.filter(|jar| jar.is_enabled()).map(|jar| {
+            let mut hop_headers = jar.filter(|jar| jar.is_enabled()).map(|jar| {
                 let mut hop_headers = headers.clone();
                 jar.apply(&current_url, &mut hop_headers);
                 hop_headers
             });
 
+            // Os arquivos são reabertos a cada salto. A guarda vale até o fim dele e abandona o
+            // que não tiver sido enviado, inclusive em cancelamento e tempo limite.
+            let (payload, failure, _upload_guard) = match upload {
+                Some(upload) => {
+                    let opened = upload::open(upload, self.random).await?;
+                    opened.apply_headers(hop_headers.get_or_insert_with(|| headers.clone()));
+                    (Some(opened.body), opened.failure, Some(opened.guard))
+                }
+                None => (
+                    body.as_deref().map(RequestBody::from_bytes),
+                    UploadFailure::default(),
+                    None,
+                ),
+            };
+
             let (hyper_req, via_http_proxy) = build_hyper_request(
                 &method,
                 &current_url,
                 hop_headers.as_deref().unwrap_or(&headers),
-                body.as_deref(),
+                payload,
                 self.proxy.as_deref(),
             )?;
-            let response = self
-                .client
-                .request(hyper_req)
-                .await
-                .map_err(|err| classify_client_error(&err, via_http_proxy))?;
+            let response = tokio::select! {
+                biased;
+                error = failure.wait() => return Err(error),
+                response = self.client.request(hyper_req) => response.map_err(|err| {
+                    failure
+                        .error()
+                        .unwrap_or_else(|| classify_client_error(&err, via_http_proxy))
+                })?,
+            };
 
             let status = response.status().as_u16();
             if via_http_proxy && status == 407 {
@@ -174,6 +226,9 @@ impl TransportClient {
                     method = Method::GET;
                     body = None;
                     strip_payload_headers(&mut headers);
+                    if upload.take().is_some() {
+                        headers.retain(|(name, _)| name != http::header::TRANSFER_ENCODING);
+                    }
                 }
 
                 current_url = next_url;
@@ -195,8 +250,18 @@ impl TransportClient {
             let response_body = if method == Method::HEAD {
                 Vec::new()
             } else {
-                read_limited_body(response, self.options.max_body_bytes, cancel).await?
+                tokio::select! {
+                    biased;
+                    error = failure.wait() => return Err(error),
+                    read = read_limited_body(response, self.options.max_body_bytes, cancel) => {
+                        read.map_err(|err| failure.error().unwrap_or(err))?
+                    }
+                }
             };
+            // O servidor pode responder antes de o corpo falhar.
+            if let Some(error) = failure.error() {
+                return Err(error);
+            }
 
             let total = started.elapsed();
             return Ok(HttpResponse {
@@ -287,9 +352,9 @@ fn build_hyper_request(
     method: &Method,
     url: &Url,
     headers: &[(HeaderName, HeaderValue)],
-    body: Option<&[u8]>,
+    body: Option<RequestBody>,
     proxy: Option<&CompiledProxy>,
-) -> Result<(hyper::Request<Full<Bytes>>, bool), TransportError> {
+) -> Result<(hyper::Request<RequestBody>, bool), TransportError> {
     // Usuário e senha da URL não entram na linha de requisição vista pelo proxy.
     let mut target = url.clone();
     let _ = target.set_username("");
@@ -300,10 +365,7 @@ fn build_hyper_request(
         .map_err(|_| TransportError::invalid_request("URL inválida para transporte HTTP."))?;
     // Só `http` sem exceção usa o proxy no nível da requisição; `https` autentica no `CONNECT`.
     let http_proxy = proxy.filter(|proxy| url.scheme() == "http" && !proxy.bypasses(&uri));
-    let payload = match body {
-        Some(bytes) => Full::new(Bytes::copy_from_slice(bytes)),
-        None => Full::new(Bytes::new()),
-    };
+    let payload = body.unwrap_or_else(|| RequestBody::from_bytes(&[]));
     let mut builder = hyper::Request::builder().method(method.clone()).uri(uri);
     {
         let header_map = builder.headers_mut().ok_or_else(|| {
@@ -427,6 +489,12 @@ fn strip_payload_headers(headers: &mut Vec<(HeaderName, HeaderValue)>) {
 mod tests {
     use super::*;
     use crate::config::ProxyOptions;
+
+    #[test]
+    fn client_can_be_shared_between_threads() {
+        fn assert_send_sync<T: Send + Sync + 'static>() {}
+        assert_send_sync::<TransportClient>();
+    }
 
     #[test]
     fn hyper_request_marks_proxy_authorization_sensitive_only_for_http_proxy() {
