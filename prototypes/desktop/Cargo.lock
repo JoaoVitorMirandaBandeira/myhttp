@@ -4204,10 +4204,39 @@ dependencies = [
  "gpui-kit",
  "http",
  "myhttp-core",
+ "myhttp-history",
+ "myhttp-secrets",
  "myhttp-transport",
  "regex",
  "serde_json",
  "url",
+]
+
+[[package]]
+name = "myhttp-history"
+version = "0.2.0"
+dependencies = [
+ "myhttp-core",
+ "myhttp-secrets",
+ "myhttp-transport",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "myhttp-secrets"
+version = "0.2.0"
+dependencies = [
+ "myhttp-core",
+ "oo7",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

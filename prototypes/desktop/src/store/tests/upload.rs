@@ -354,6 +354,7 @@ fn sends_multipart_and_files_to_local_server_with_streaming() {
         prepared.upload,
         CancelHandle::new(),
     ))
+    .1
     .ok()
     .unwrap();
     assert_eq!(response.status, 200);
@@ -372,6 +373,7 @@ fn sends_multipart_and_files_to_local_server_with_streaming() {
         prepared.upload,
         CancelHandle::new(),
     ))
+    .1
     .ok()
     .unwrap();
     assert_eq!(response.status, 200);
@@ -385,6 +387,7 @@ fn sends_multipart_and_files_to_local_server_with_streaming() {
         prepared.upload,
         CancelHandle::new(),
     ))
+    .1
     .ok()
     .unwrap();
     assert_eq!(response.status, 200);
@@ -465,6 +468,7 @@ fn only_uploads_are_free_from_the_total_time_limit() {
     };
 
     let error = send(None)
+        .1
         .err()
         .expect("envio sem arquivo tem limite total");
     assert_eq!(error.title, "Tempo limite excedido");
@@ -472,9 +476,9 @@ fn only_uploads_are_free_from_the_total_time_limit() {
         name: "campo".into(),
         value: "valor".into(),
     }]);
-    assert_eq!(send(Some(multipart)).ok().unwrap().status, 200);
+    assert_eq!(send(Some(multipart)).1.ok().unwrap().status, 200);
     let single = PreparedUpload::File(file);
-    assert_eq!(send(Some(single)).ok().unwrap().status, 200);
+    assert_eq!(send(Some(single)).1.ok().unwrap().status, 200);
     server.join().unwrap();
 }
 
@@ -696,7 +700,7 @@ fn streaming_upload_can_be_cancelled() {
     let _ = done_tx.send(());
     let _ = server.join();
 
-    let err = match result {
+    let err = match result.1 {
         Ok(_) => panic!("envio cancelado deveria falhar"),
         Err(error) => error,
     };

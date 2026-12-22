@@ -15,6 +15,30 @@ use crate::{
 /// Tempo sem digitar até guardar o rascunho.
 const AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
 
+/// Se o fechamento já avisou de edição sem rascunho. Editar ou salvar outra aba
+/// faz o próximo fechamento avisar de novo enquanto houver edição não gravada.
+#[derive(Default)]
+pub struct CloseWarning(bool);
+
+impl CloseWarning {
+    pub fn edited(&mut self) {
+        self.0 = false;
+    }
+
+    pub fn saved(&mut self) {
+        self.0 = false;
+    }
+
+    /// Devolve se pode fechar, dadas as abas de requisição sem rascunho e as de pasta ou
+    /// coleção com alterações; o primeiro pedido com algo a perder só avisa.
+    pub fn allow(&mut self, lost: &[usize], scopes: &[usize]) -> bool {
+        if lost.is_empty() && scopes.is_empty() {
+            return true;
+        }
+        std::mem::replace(&mut self.0, true)
+    }
+}
+
 impl Draft {
     /// O que a aba tem para salvar ou guardar.
     pub fn edit(&self, cx: &App) -> Result<Edit, String> {
@@ -48,7 +72,7 @@ impl Workbench {
         let draft = &mut self.drafts[id];
         draft.dirty = true;
         draft.edited = true;
-        self.close_warned = false;
+        self.close_warning.edited();
         self.schedule_autosave(cx);
         cx.notify();
     }
@@ -95,6 +119,10 @@ impl Workbench {
                         match state {
                             DraftState::Stored => draft.draft_notice = None,
                             DraftState::Clean => draft.settle(),
+                            DraftState::Redacted(reason) => {
+                                draft.draft_notice = Some(reason);
+                                kept_out.push(id);
+                            }
                             DraftState::Blocked(reason) => {
                                 draft.draft_notice = Some(reason);
                                 kept_out.push(id);
@@ -131,10 +159,9 @@ impl Workbench {
         let scopes: Vec<_> = (0..self.scopes.len())
             .filter(|&id| self.scope_dirty(id, cx))
             .collect();
-        if (lost.is_empty() && scopes.is_empty()) || self.close_warned {
+        if self.close_warning.allow(&lost, &scopes) {
             return true;
         }
-        self.close_warned = true;
         let names: Vec<_> = lost
             .into_iter()
             .map(|id| format!("\"{}\"", self.drafts[id].name.read(cx).value()))
@@ -263,22 +290,12 @@ impl Workbench {
             Some((collection, request)) => {
                 let saved =
                     self.store.workspace().collections[collection].requests[request].clone();
-                // A posição na lista é o que as inscrições e o histórico guardam.
+                // A posição na lista é o que as inscrições guardam.
                 self.drafts[id] = Draft::new(id, Some((collection, request)), &saved, window, cx);
             }
             None => self.drafts[id].removed = true,
         }
         cx.notify();
-    }
-
-    /// Reabre uma aba citada pelo histórico.
-    pub fn reopen(&mut self, id: usize, cx: &mut Context<Self>) {
-        if self.drafts[id].removed {
-            self.save_error = Some("Essa requisição não existe mais.".to_owned());
-            cx.notify();
-        } else {
-            self.select(id, cx);
-        }
     }
 
     /// Grava uma mudança na árvore e ajusta as abas. Devolve o item criado.
@@ -356,5 +373,32 @@ impl Workbench {
                     .update(cx, |input, cx| input.set_value(name, window, cx));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CloseWarning;
+
+    #[test]
+    fn closing_warns_only_when_something_would_be_lost() {
+        assert!(CloseWarning::default().allow(&[], &[]));
+        for (lost, scopes) in [(&[0][..], &[][..]), (&[], &[0])] {
+            let mut warning = CloseWarning::default();
+            assert!(!warning.allow(lost, scopes));
+            assert!(warning.allow(lost, scopes));
+        }
+    }
+
+    #[test]
+    fn saving_another_tab_makes_the_close_warning_come_back() {
+        let mut warning = CloseWarning::default();
+        assert!(!warning.allow(&[0], &[]));
+        warning.saved();
+        assert!(!warning.allow(&[0], &[]));
+        assert!(warning.allow(&[0], &[]));
+        assert!(warning.allow(&[], &[]));
+        warning.edited();
+        assert!(!warning.allow(&[0], &[]));
     }
 }

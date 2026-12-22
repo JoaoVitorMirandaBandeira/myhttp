@@ -1,6 +1,7 @@
 use std::{sync::OnceLock, time::Duration};
 
 use myhttp_core::{PreparedRequest, PreparedUpload};
+use myhttp_history::Outcome;
 use myhttp_transport::{
     CancelHandle, ErrorKind, HttpRuntime, TransportClient, TransportError, TransportOptions,
 };
@@ -31,21 +32,24 @@ impl Clients {
     }
 }
 
+/// O resultado para a tela e o desfecho para o histórico, que precisa da categoria da falha.
 pub async fn send(
     request: PreparedRequest,
     upload: Option<PreparedUpload>,
     cancel: CancelHandle,
-) -> Result<Exchange, SendError> {
-    let (runtime, clients) = HTTP
+) -> (Outcome, Result<Exchange, SendError>) {
+    let http = HTTP
         .get_or_init(|| {
             Ok((
                 HttpRuntime::new()?,
                 Clients::new(TransportOptions::default())?,
             ))
         })
-        .as_ref()
-        .map_err(transport_error)?;
-    send_with(runtime, clients, request, upload, cancel).await
+        .as_ref();
+    match http {
+        Ok((runtime, clients)) => send_with(runtime, clients, request, upload, cancel).await,
+        Err(error) => failure(error),
+    }
 }
 
 pub(crate) async fn send_with(
@@ -54,18 +58,29 @@ pub(crate) async fn send_with(
     request: PreparedRequest,
     upload: Option<PreparedUpload>,
     cancel: CancelHandle,
-) -> Result<Exchange, SendError> {
+) -> (Outcome, Result<Exchange, SendError>) {
     let in_flight = match upload.map(to_upload_body) {
         Some(upload_body) => {
             runtime.spawn_send_upload(clients.upload.clone(), request, upload_body, cancel)
         }
         None => runtime.spawn_send(clients.limited.clone(), request, cancel),
     };
-    in_flight
-        .recv_async()
-        .await
-        .map(Exchange::from_http)
-        .map_err(|error| transport_error(&error))
+    let response = in_flight.recv_async().await;
+    match response {
+        Ok(response) => {
+            let outcome = Outcome::Response {
+                status: response.status,
+                version: response.version,
+                size: response.body.len() as u64,
+            };
+            (outcome, Ok(Exchange::from_http(response)))
+        }
+        Err(error) => failure(&error),
+    }
+}
+
+fn failure(error: &TransportError) -> (Outcome, Result<Exchange, SendError>) {
+    (Outcome::Failure(error.kind()), Err(transport_error(error)))
 }
 
 fn transport_error(error: &TransportError) -> SendError {
