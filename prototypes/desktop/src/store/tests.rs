@@ -7,6 +7,7 @@ use std::{
 use super::*;
 
 mod organize;
+mod preview;
 
 impl Store {
     /// Salva um formulário direto numa posição, como uma aba sem rascunho recuperado.
@@ -148,7 +149,7 @@ fn a_new_request_creates_a_collection_when_there_is_none() {
 }
 
 #[test]
-fn authentication_that_the_window_cannot_edit_stays_intact() {
+fn untouched_authentication_stays_intact() {
     for kind in [
         AuthType::Inherit,
         AuthType::Basic,
@@ -160,8 +161,7 @@ fn authentication_that_the_window_cannot_edit_stays_intact() {
         original.auth_name = "usuario".into();
         original.auth_value = "segredo".into();
         let mut form = form_from_request(&original);
-        assert_eq!(form.auth, AuthChoice::Keep);
-        assert!(preserved_auth(kind).is_some());
+        assert_eq!(form.auth, kind);
         form.name = "Outro".into();
         let saved = apply_form(&original, &form).unwrap();
         assert_eq!(saved.auth_type, kind);
@@ -174,22 +174,30 @@ fn authentication_that_the_window_cannot_edit_stays_intact() {
     let mut form = form_from_request(&original);
     form.name = "Outro".into();
     assert_eq!(apply_form(&original, &form).unwrap().auth_value, "");
-    form.auth = AuthChoice::Bearer;
+    form.auth = AuthType::Bearer;
     let saved = apply_form(&original, &form).unwrap();
     assert_eq!(saved.auth_type, AuthType::Bearer);
     assert_eq!(saved.auth_value, "{{token}}");
 }
 
 #[test]
-fn replaced_authentication_cannot_be_reported_as_kept() {
+fn replaced_authentication_is_written_again_from_what_the_window_shows() {
     let mut original = new_request();
     original.auth_type = AuthType::Basic;
-    for choice in [AuthChoice::Bearer, AuthChoice::None] {
+    original.auth_name = "ana".into();
+    original.auth_value = "senha".into();
+    for choice in [AuthType::Bearer, AuthType::None] {
         let mut form = form_from_request(&original);
         form.auth = choice;
         let replaced = apply_form(&original, &form).unwrap();
-        form.auth = AuthChoice::Keep;
-        assert!(apply_form(&replaced, &form).is_err());
+        assert_eq!(replaced.auth_type, choice);
+        form.auth = AuthType::Basic;
+        let back = apply_form(&replaced, &form).unwrap();
+        assert_eq!(back.auth_type, AuthType::Basic);
+        assert_eq!(
+            (back.auth_name, back.auth_value),
+            ("ana".into(), "senha".into())
+        );
     }
 }
 

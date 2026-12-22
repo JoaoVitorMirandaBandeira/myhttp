@@ -1,0 +1,164 @@
+//! O que a janela passa ao núcleo e o que mostra da resposta dele antes do envio.
+
+use std::collections::HashMap;
+
+use gpui_kit::{prelude::*, *};
+
+use crate::{
+    Workbench, action,
+    pairs::{flexible_cell, header_cell, table, table_header, table_row},
+    store::{EffectiveAuth, Inspected, Screen, auth_label},
+    theme::*,
+};
+
+impl Workbench {
+    /// Ambiente ativo e escopos alterados, como estão nos editores.
+    pub fn screen(&self, cx: &App) -> Screen {
+        Screen {
+            environment: self
+                .active_environment
+                .map(|id| self.environments[id].form(cx)),
+            scopes: (0..self.scopes.len())
+                .filter(|&id| self.scope_dirty(id, cx))
+                .map(|id| (self.scopes[id].node.clone(), self.scopes[id].form(cx)))
+                .collect(),
+        }
+    }
+
+    /// Valor final das variáveis da requisição, com a precedência do núcleo.
+    pub fn effective_values(&self, id: usize, cx: &App) -> HashMap<SharedString, SharedString> {
+        let draft = &self.drafts[id];
+        let Ok(scopes) = self.store.scopes(
+            draft.slot,
+            draft.collection_id.as_deref(),
+            draft.base.as_ref(),
+            &self.screen(cx),
+        ) else {
+            return HashMap::new();
+        };
+        scopes
+            .values(false, None)
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect()
+    }
+
+    pub fn inspection(&self, id: usize, cx: &App) -> Result<Inspected, String> {
+        let edit = self.drafts[id].edit(cx)?;
+        self.store.inspect(&edit, &self.screen(cx))
+    }
+
+    /// Regra de autenticação em vigor, mesmo que o formulário não possa ser enviado.
+    pub fn effective_rule(&self, id: usize, cx: &Context<Self>) -> Div {
+        let draft = &self.drafts[id];
+        let scopes = self.store.scopes(
+            draft.slot,
+            draft.collection_id.as_deref(),
+            draft.base.as_ref(),
+            &self.screen(cx),
+        );
+        match scopes {
+            Ok(scopes) => rule_line(scopes.rule(draft.auth.kind), cx),
+            Err(error) => div().text_color(rgb(DANGER)).child(error),
+        }
+    }
+
+    /// Prévia: ambiente, regra de autenticação, erros e cada variável usada.
+    pub fn preview_panel(&self, id: usize, cx: &Context<Self>) -> Div {
+        let content = div().flex().flex_col().gap_2().child(
+            div()
+                .text_color(rgb(TEXT_MUTED))
+                .child(format!("Ambiente ativo: {}", self.environment_name(cx))),
+        );
+        let inspected = match self.inspection(id, cx) {
+            Ok(inspected) => inspected,
+            Err(error) => {
+                return content
+                    .child(self.effective_rule(id, cx))
+                    .child(div().text_color(rgb(DANGER)).child(error));
+            }
+        };
+        let content = content.child(rule_line(inspected.auth, cx)).children(
+            inspected
+                .errors
+                .into_iter()
+                .map(|error| div().text_color(rgb(DANGER)).child(error)),
+        );
+        if inspected.variables.is_empty() {
+            return content.child(
+                div()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("Nenhuma variável resolvida nesta requisição."),
+            );
+        }
+        content.child(
+            table()
+                .child(
+                    table_header()
+                        .child(header_cell("Variável", 1.))
+                        .child(header_cell("Valor", 1.4))
+                        .child(header_cell("Origem", 1.6)),
+                )
+                .children(
+                    inspected
+                        .variables
+                        .into_iter()
+                        .enumerate()
+                        .map(|(row, variable)| {
+                            let origin = if variable.overrides.is_empty() {
+                                variable.origin
+                            } else {
+                                format!(
+                                    "{} (sobrepõe {})",
+                                    variable.origin,
+                                    variable.overrides.join(", ")
+                                )
+                            };
+                            let value = if variable.value.is_empty() {
+                                "(vazio)".to_owned()
+                            } else {
+                                variable.value
+                            };
+                            table_row(("used-variable", row), true)
+                                .font_family(MONO)
+                                .child(
+                                    flexible_cell(1.)
+                                        .text_color(rgb(ACCENT_TEXT))
+                                        .child(variable.name),
+                                )
+                                .child(flexible_cell(1.4).child(value))
+                                .child(flexible_cell(1.6).child(origin))
+                        }),
+                ),
+        )
+    }
+}
+
+/// A regra, a origem e o botão que leva até a pasta ou coleção que a define.
+fn rule_line(rule: EffectiveAuth, cx: &Context<Workbench>) -> Div {
+    let text = format!(
+        "Regra efetiva: {} · origem: {}",
+        auth_label(rule.kind),
+        rule.origin
+    );
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .text_color(rgb(TEXT_SECONDARY))
+        .child(text)
+        .when_some(rule.node, |line, node| {
+            line.child(
+                action("open-auth-origin")
+                    .h(px(28.))
+                    .px_3()
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    .text_color(rgb(ACCENT_TEXT))
+                    .child(format!("Ir para {}", rule.origin))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_scope(node.clone(), window, cx);
+                    })),
+            )
+        })
+}
