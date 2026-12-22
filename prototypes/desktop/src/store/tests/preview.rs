@@ -58,9 +58,10 @@ fn used<'a>(inspected: &'a Inspected, name: &str) -> &'a UsedVariable {
 }
 
 fn refusal(store: &Store, edit: &Edit, screen: &Screen) -> crate::demo::SendError {
-    store
-        .prepare(edit, screen)
-        .expect_err("envio deveria ser recusado")
+    match store.prepare(edit, screen) {
+        Err(error) => error,
+        Ok(_) => panic!("envio deveria ser recusado"),
+    }
 }
 
 #[test]
@@ -70,7 +71,8 @@ fn sending_uses_the_precedence_and_authentication_of_the_core() {
     let sent = store
         .prepare(&tab(&store, 0), &screen(&store))
         .ok()
-        .unwrap();
+        .unwrap()
+        .request;
     assert_eq!(sent.url.as_str(), "http://ambiente.test/a");
     assert_eq!(header(&sent, "authorization"), "Bearer abc");
 
@@ -78,7 +80,11 @@ fn sending_uses_the_precedence_and_authentication_of_the_core() {
     let none = Screen::default();
     let mut screen = screen(&store);
     screen.environment.as_mut().unwrap().variables.remove(1);
-    let sent = store.prepare(&tab(&store, 0), &screen).ok().unwrap();
+    let sent = store
+        .prepare(&tab(&store, 0), &screen)
+        .ok()
+        .unwrap()
+        .request;
     assert_eq!(sent.url.host_str(), Some("pasta.test"));
     let error = refusal(&store, &tab(&store, 0), &none);
     assert_eq!(error.title, "Variável não definida");
@@ -89,7 +95,7 @@ fn sending_uses_the_precedence_and_authentication_of_the_core() {
     );
     let mut free = tab(&store, 1);
     free.form.auth = AuthType::None;
-    let sent = store.prepare(&free, &none).ok().unwrap();
+    let sent = store.prepare(&free, &none).ok().unwrap().request;
     assert_eq!(sent.url.host_str(), Some("colecao.test"));
     assert_eq!(header(&sent, "authorization"), "");
 }
@@ -105,7 +111,8 @@ fn variables_of_the_request_win_over_the_environment() {
     let sent = store
         .prepare(&tab(&store, 0), &screen(&store))
         .ok()
-        .unwrap();
+        .unwrap()
+        .request;
     assert_eq!(sent.url.host_str(), Some("propria.test"));
     let inspected = store.inspect(&tab(&store, 0), &screen(&store)).unwrap();
     assert_eq!(used(&inspected, "base").origin, "Requisição");
@@ -119,7 +126,7 @@ fn methods_and_bodies_of_the_core_are_sent_and_the_others_explain_why() {
     post.form.method = "POST".into();
     post.form.body_kind = BodyKind::Raw;
     post.form.raw = "{\"host\": \"{{host}}\"}".into();
-    let sent = store.prepare(&post, &screen(&store)).ok().unwrap();
+    let sent = store.prepare(&post, &screen(&store)).ok().unwrap().request;
     assert_eq!(sent.method, "POST");
     assert_eq!(
         sent.body.as_deref(),
@@ -143,7 +150,7 @@ fn a_parameter_with_a_variable_is_encoded_after_resolution() {
     request.variables.insert("cru".into(), "x&y=1".into());
     store.write(next).unwrap();
     let query = |edit: &Edit| {
-        let sent = store.prepare(edit, &screen(&store)).ok().unwrap();
+        let sent = store.prepare(edit, &screen(&store)).ok().unwrap().request;
         sent.url.query().unwrap().to_owned()
     };
     // O que está na URL continua cru; o que está em `params` é codificado.
@@ -192,7 +199,7 @@ fn a_literal_parameter_that_becomes_a_variable_is_still_encoded() {
     request.variables.insert("valor".into(), "a&b".into());
     store.write(next).unwrap();
     let edit = with_url(&store, "q=abc", "q={{valor}}");
-    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
+    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap().request;
     assert_eq!(sent.url.query(), Some("q=a%26b"));
 }
 
@@ -207,7 +214,7 @@ fn a_reference_written_in_the_url_stays_raw_when_params_has_the_same_key() {
     request.variables.insert("cru".into(), "x&y=1".into());
     store.write(next).unwrap();
     let edit = with_url(&store, "fim=1", "fim=2");
-    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
+    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap().request;
     assert_eq!(sent.url.query(), Some("q=x&y=1&q=a%26b&fim=2"));
 }
 
@@ -233,7 +240,7 @@ fn a_pair_created_in_the_table_is_encoded_and_one_typed_in_the_url_stays_raw() {
     store.write(next).unwrap();
     let query = |store: &Store, edit: &Edit| {
         let sent = store.prepare(edit, &screen(store)).ok().unwrap();
-        sent.url.query().unwrap().to_owned()
+        sent.request.url.query().unwrap().to_owned()
     };
 
     let typed = appended(&store, "q", "{{valor}}", false);
@@ -267,7 +274,7 @@ fn a_renamed_pair_goes_to_params_without_taking_the_raw_ones_along() {
         row.description = format!("sobre {}", row.key);
     }
     let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
-    assert_eq!(sent.url.query(), Some("b=x&y=1&r=a%26b&fim=1"));
+    assert_eq!(sent.request.url.query(), Some("b=x&y=1&r=a%26b&fim=1"));
 
     // Gravar e enviar de novo o que ficou na tela não muda nada.
     store.save_edit(&edit, Active::Keep).unwrap();
@@ -282,7 +289,7 @@ fn a_renamed_pair_goes_to_params_without_taking_the_raw_ones_along() {
         assert_eq!(row.description, format!("sobre {}", row.key));
     }
     let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
-    assert_eq!(sent.url.query(), Some("b=x&y=1&r=a%26b&fim=1"));
+    assert_eq!(sent.request.url.query(), Some("b=x&y=1&r=a%26b&fim=1"));
 }
 
 #[test]
@@ -298,7 +305,7 @@ fn literals_of_the_file_url_stay_raw_after_a_pair_that_goes_to_params() {
     let mut edit = with_url(&store, "a=1", "a={{valor}}");
     edit.form.params[0].from_table = true;
     let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
-    assert_eq!(sent.url.query(), Some("flag&p=%FF&a=a%26b"));
+    assert_eq!(sent.request.url.query(), Some("flag&p=%FF&a=a%26b"));
 
     store.save_edit(&edit, Active::Keep).unwrap();
     let store = open(&dir.file());
@@ -381,23 +388,34 @@ fn explicit_headers_and_parameters_lose_to_the_authentication_rule() {
         Row::new("Authorization", "manual"),
         Row::new("X-K", "manual"),
     ];
-    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
+    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap().request;
     assert_eq!(header(&sent, "authorization"), "Bearer abc");
     assert_eq!(header(&sent, "x-k"), "manual");
 
     edit.form.auth = AuthType::ApiHeader;
     edit.form.auth_name = "X-K".into();
     edit.form.auth_value = "{{cracha}}".into();
-    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
+    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap().request;
     assert_eq!(header(&sent, "x-k"), "abc");
     assert_eq!(header(&sent, "authorization"), "manual");
 
     edit.form.auth = AuthType::ApiQuery;
     edit.form.auth_name = "chave".into();
-    edit.form.url = "{{base}}/a?chave=manual".into();
-    edit.form.params = vec![Row::new("chave", "manual")];
+    edit.form.url = "{{base}}/a?token=%77%78%79%7a&token_curto=%78%79%7a&chave=manual".into();
+    edit.form.params = query_pairs(&edit.form.url)
+        .map(|(key, value)| Row::new(key, value))
+        .collect();
     let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
-    assert_eq!(sent.url.query(), Some("chave=abc"));
+    assert_eq!(
+        sent.request.url.query(),
+        Some("token=%77%78%79%7a&token_curto=%78%79%7a&chave=abc")
+    );
+    assert_eq!(sent.auth.kind, AuthType::ApiQuery);
+    assert_eq!(sent.auth.origin, "Requisição");
+    for value in ["abc", "xyz", "wxyz", "%77%78%79%7a"] {
+        assert!(sent.credentials.iter().any(|candidate| candidate == value));
+    }
+    assert!(!sent.credentials.iter().any(|value| value == "%78%79%7a"));
 }
 
 #[test]
@@ -493,12 +511,20 @@ fn unsaved_scopes_are_applied_to_what_is_sent() {
     let mut screen = screen(&store);
     screen.scopes.push((folder.clone(), form));
     let sent = store.prepare(&tab(&store, 0), &screen).ok().unwrap();
-    assert_eq!(header(&sent, "authorization"), "Basic YW5hOnNlbmhh");
+    assert_eq!(header(&sent.request, "authorization"), "Basic YW5hOnNlbmhh");
+    assert_eq!(sent.auth.origin, "Pasta Contas");
+    for part in ["ana", "senha", "YW5hOnNlbmhh"] {
+        assert!(sent.credentials.iter().any(|value| value == part));
+    }
     let inspected = store.inspect(&tab(&store, 0), &screen).unwrap();
     assert_eq!(inspected.auth.origin, "Pasta Contas");
     assert_eq!(inspected.auth.node, Some(folder));
     // A requisição fora da pasta continua com a regra da coleção.
-    let sent = store.prepare(&tab(&store, 1), &screen).ok().unwrap();
+    let sent = store
+        .prepare(&tab(&store, 1), &screen)
+        .ok()
+        .unwrap()
+        .request;
     assert_eq!(header(&sent, "authorization"), "Bearer abc");
 }
 
@@ -567,12 +593,14 @@ fn prepares_get_and_preserves_headers_and_query() {
         Row::new("X-Example", "two"),
         Row::new("Cookie", "s=1"),
     ];
-    let request = store.prepare(&edit, &screen(&store)).ok().unwrap();
+    let sent = store.prepare(&edit, &screen(&store)).ok().unwrap();
+    let request = sent.request;
     assert_eq!(request.url.as_str(), "http://127.0.0.1/items?q=a%2Bb");
     assert_eq!(request.headers.len(), 3);
     assert_eq!(request.headers[0].1, "one");
     assert_eq!(request.headers[1].1, "two");
     assert!(request.headers[2].1.is_sensitive());
+    assert_eq!(sent.credentials, ["1"]);
 }
 
 #[test]
