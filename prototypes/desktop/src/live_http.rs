@@ -1,39 +1,97 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
-use myhttp_core::PreparedRequest;
-use myhttp_transport::{CancelHandle, ErrorKind, HttpRuntime, TransportError};
+use myhttp_core::{PreparedRequest, PreparedUpload};
+use myhttp_history::Outcome;
+use myhttp_transport::{
+    CancelHandle, ErrorKind, HttpRuntime, TransportClient, TransportError, TransportOptions,
+};
 
 use crate::{
     demo::{Exchange, SendError},
     network::{Network, PersistOnDrop},
+    upload::to_upload_body,
 };
 
 static RUNTIME: OnceLock<Result<HttpRuntime, TransportError>> = OnceLock::new();
 
+#[derive(Clone)]
+pub(crate) struct Clients {
+    /// Com o limite total do transporte.
+    pub(crate) limited: TransportClient,
+    /// Para arquivo e multipart: só o limite de conexão; o envio pode ser cancelado.
+    pub(crate) upload: TransportClient,
+}
+
+impl Clients {
+    pub(crate) fn new(options: TransportOptions) -> Result<Self, TransportError> {
+        Ok(Self {
+            upload: TransportClient::new(TransportOptions {
+                timeout: Duration::MAX,
+                ..options.clone()
+            })?,
+            limited: TransportClient::new(options)?,
+        })
+    }
+}
+
+/// O resultado para a tela e o desfecho para o histórico, que precisa da categoria da falha.
 pub async fn send(
     request: PreparedRequest,
+    upload: Option<PreparedUpload>,
     cancel: CancelHandle,
     network: Arc<Network>,
-) -> Result<Exchange, SendError> {
-    let runtime = RUNTIME
-        .get_or_init(HttpRuntime::new)
-        .as_ref()
-        .map_err(transport_error)?;
-    let client = network.client().map_err(|error| {
-        let mut shown = transport_error(&error);
-        // Aqui, requisição inválida só pode ser o arquivo de rede ilegível.
-        if error.kind() == ErrorKind::InvalidRequest {
-            shown.title = "Preferências de rede ilegíveis";
+) -> (Outcome, Result<Exchange, SendError>) {
+    let runtime = match RUNTIME.get_or_init(HttpRuntime::new) {
+        Ok(runtime) => runtime,
+        Err(error) => return failure(error),
+    };
+    let clients = match network.clients() {
+        Ok(clients) => clients,
+        Err(error) => {
+            let mut shown = transport_error(&error);
+            // Aqui, requisição inválida só pode ser o arquivo de rede ilegível.
+            if error.kind() == ErrorKind::InvalidRequest {
+                shown.title = "Preferências de rede ilegíveis";
+            }
+            return (Outcome::Failure(error.kind()), Err(shown));
         }
-        shown
-    })?;
+    };
     let _cookies = PersistOnDrop(network);
-    runtime
-        .spawn_send(client, request, cancel)
-        .recv_async()
-        .await
-        .map(Exchange::from_http)
-        .map_err(|error| transport_error(&error))
+    send_with(runtime, &clients, request, upload, cancel).await
+}
+
+pub(crate) async fn send_with(
+    runtime: &HttpRuntime,
+    clients: &Clients,
+    request: PreparedRequest,
+    upload: Option<PreparedUpload>,
+    cancel: CancelHandle,
+) -> (Outcome, Result<Exchange, SendError>) {
+    let in_flight = match upload.map(to_upload_body) {
+        Some(upload_body) => {
+            runtime.spawn_send_upload(clients.upload.clone(), request, upload_body, cancel)
+        }
+        None => runtime.spawn_send(clients.limited.clone(), request, cancel),
+    };
+    let response = in_flight.recv_async().await;
+    match response {
+        Ok(response) => {
+            let outcome = Outcome::Response {
+                status: response.status,
+                version: response.version,
+                size: response.body.len() as u64,
+            };
+            (outcome, Ok(Exchange::from_http(response)))
+        }
+        Err(error) => failure(&error),
+    }
+}
+
+fn failure(error: &TransportError) -> (Outcome, Result<Exchange, SendError>) {
+    (Outcome::Failure(error.kind()), Err(transport_error(error)))
 }
 
 fn transport_error(error: &TransportError) -> SendError {

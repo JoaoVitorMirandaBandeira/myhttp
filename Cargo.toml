@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/myhttp-core", "crates/myhttp-secrets", "crates/myhttp-transport", "crates/myhttp-engine", "crates/myhttp-oauth", "crates/myhttp-runner"]
+members = ["crates/myhttp-core", "crates/myhttp-secrets", "crates/myhttp-transport", "crates/myhttp-engine", "crates/myhttp-oauth", "crates/myhttp-runner", "crates/myhttp-history"]
 resolver = "3"
 
 [workspace.package]
@@ -15,7 +15,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "logging"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
-oo7 = { version = "0.6", default-features = false, features = ["tokio", "native_crypto"] }
+oo7 = { version = "0.6", default-features = false, features = ["native_crypto"] }
 regex = "1"
 ring = "0.17"
 rustls ={ version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

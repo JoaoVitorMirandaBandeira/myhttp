@@ -3,6 +3,12 @@ name = "myhttp-secrets"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# O `oo7` e o `ashpd` aceitam um só runtime por compilação. O motor usa tokio. A janela
+# desliga esta feature, porque o GPUI já liga o `oo7` com async-io.
+default = ["runtime-tokio"]
+runtime-tokio = ["oo7/tokio"]
+
 [dependencies]
 myhttp-core = { path = "../myhttp-core" }
 oo7.workspace = true

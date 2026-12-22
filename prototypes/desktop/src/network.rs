@@ -18,10 +18,12 @@ use std::{
 };
 
 use myhttp_transport::{
-    ClientIdentity, CookieInfo, CookieJar, ErrorKind, ProxyOptions, TransportClient,
-    TransportError, TransportOptions,
+    ClientIdentity, CookieInfo, CookieJar, ErrorKind, ProxyOptions, TransportError,
+    TransportOptions,
 };
 use serde_json::{Value, json};
+
+use crate::live_http::Clients;
 
 mod pem;
 
@@ -73,7 +75,7 @@ struct Inner {
     /// O arquivo existe e não foi entendido: nada é gravado nem enviado.
     load_error: Option<String>,
     write_error: Option<String>,
-    client: Option<TransportClient>,
+    clients: Option<Clients>,
 }
 
 /// Grava os cookies ao sair de escopo, também quando o envio é cancelado.
@@ -101,7 +103,7 @@ impl Network {
             written: String::new(),
             load_error: None,
             write_error: None,
-            client: None,
+            clients: None,
         };
         if let Some(location) = &location {
             let loaded = match fs::read(&location.file) {
@@ -161,7 +163,7 @@ impl Network {
         let previous = std::mem::replace(&mut inner.settings, settings);
         match self.write(&mut inner) {
             Ok(()) => {
-                inner.client = Some(client);
+                inner.clients = Some(client);
                 inner.write_error = None;
                 Ok(())
             }
@@ -172,9 +174,9 @@ impl Network {
         }
     }
 
-    /// Cliente com a configuração salva. Os certificados são relidos a cada envio, e o
-    /// cliente, com as conexões abertas, só é refeito quando algo muda.
-    pub fn client(&self) -> Result<TransportClient, TransportError> {
+    /// Clientes com a configuração salva. Os certificados são relidos a cada envio, e os
+    /// clientes, com as conexões abertas, só são refeitos quando algo muda.
+    pub fn clients(&self) -> Result<Clients, TransportError> {
         let settings = {
             let inner = self.lock();
             if let Some(error) = &inner.load_error {
@@ -183,13 +185,13 @@ impl Network {
             inner.settings.clone()
         };
         let options = options(&settings, &self.jar)?;
-        let cached = self.lock().client.clone();
-        if let Some(client) = cached.filter(|client| *client.options() == options) {
-            return Ok(client);
+        let cached = self.lock().clients.clone();
+        if let Some(clients) = cached.filter(|clients| *clients.limited.options() == options) {
+            return Ok(clients);
         }
-        let client = build(options)?;
-        self.lock().client = Some(client.clone());
-        Ok(client)
+        let clients = build(options)?;
+        self.lock().clients = Some(clients.clone());
+        Ok(clients)
     }
 
     pub fn cookies(&self) -> Vec<CookieInfo> {
@@ -384,8 +386,8 @@ fn read_der<T>(
     decode(&bytes).map_err(fail)
 }
 
-fn build(options: TransportOptions) -> Result<TransportClient, TransportError> {
-    TransportClient::new(options).map_err(|error| match error.kind() {
+fn build(options: TransportOptions) -> Result<Clients, TransportError> {
+    Clients::new(options).map_err(|error| match error.kind() {
         // Ao criar o cliente, só o proxy recusa a configuração como requisição inválida.
         ErrorKind::InvalidRequest => TransportError::proxy(error.message()),
         _ => error,

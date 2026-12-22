@@ -95,7 +95,7 @@ fn send(runtime: &HttpRuntime, network: &Network, url: &str) -> Result<u16, Tran
         headers: Vec::new(),
         body: None,
     };
-    let client = network.client()?;
+    let client = network.clients()?.limited;
     let response = runtime.send_blocking(&client, &request, CancelHandle::new())?;
     Ok(response.status)
 }
@@ -281,7 +281,7 @@ fn an_unreadable_file_blocks_sending_and_writing() {
 
     let network = directory.open();
     assert!(network.error().unwrap().contains("bloqueados"));
-    assert!(network.client().is_err());
+    assert!(network.clients().is_err());
     assert!(network.save(settings()).is_err());
     network.set_cookies_enabled(false);
     network.clear_cookies();
@@ -291,7 +291,7 @@ fn an_unreadable_file_blocks_sending_and_writing() {
 #[test]
 fn without_a_data_directory_sending_works_and_saving_explains() {
     let network = Network::open(None, None);
-    assert!(network.client().is_ok());
+    assert!(network.clients().is_ok());
     network.persist();
     assert_eq!(network.error(), None);
     assert!(
@@ -444,7 +444,7 @@ fn a_real_ca_and_client_identity_are_accepted_and_a_swapped_key_is_not() {
     network.save(valid.clone()).unwrap();
     let reopened = directory.open();
     assert_eq!(reopened.settings(), valid);
-    let client = reopened.client().unwrap();
+    let client = reopened.clients().unwrap().limited;
     assert_eq!(client.options().tls.additional_root_certs.len(), 1);
     assert!(client.options().tls.client_identity.is_some());
     let stored = fs::read_to_string(file(&reopened)).unwrap();
