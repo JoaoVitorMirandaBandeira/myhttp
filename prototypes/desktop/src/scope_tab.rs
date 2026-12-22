@@ -14,7 +14,7 @@ use crate::{
     TabKey, Workbench, action,
     auth::AuthInputs,
     pairs::{fixed_cell, header_cell, input_cell, table, table_header, table_row},
-    store::{NodeRef, ScopeForm, sensitive_name},
+    store::{NodeRef, ScopeForm, sensitive_name, variable_name_error},
     theme::*,
 };
 
@@ -60,7 +60,7 @@ impl ScopeRow {
                 window,
                 move |this, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::Change) {
-                        this.close_warned = false;
+                        this.close_warning.edited();
                         this.scopes[tab].sync_masks(window, cx);
                     }
                     cx.notify();
@@ -194,6 +194,14 @@ impl Workbench {
     pub fn scope_editor(&self, id: usize, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let tab = &self.scopes[id];
         let dirty = self.scope_dirty(id, cx);
+        let invalid_variable = tab.variables.iter().find_map(|variable| {
+            let name = variable.name.read(cx).value().to_string();
+            if name.is_empty() {
+                None
+            } else {
+                variable_name_error(&name)
+            }
+        });
         let save_label = crate::save_label(dirty);
         div()
             .id("scope-editor")
@@ -292,13 +300,21 @@ impl Workbench {
                                                 .accessibility_label("Remover variável")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.scopes[id].variables.remove(row);
-                                                    this.close_warned = false;
+                                                    this.close_warning.edited();
                                                     cx.notify();
                                                 })),
                                         ),
                                     )
                             })),
                     )
+                    .when_some(invalid_variable, |editor, notice| {
+                        editor.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(DANGER))
+                                .child(notice),
+                        )
+                    })
                     .child(
                         action("add-scope-variable")
                             .self_start()
