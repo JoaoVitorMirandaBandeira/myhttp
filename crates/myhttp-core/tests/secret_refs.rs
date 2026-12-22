@@ -166,6 +166,31 @@ fn postman_environment_and_joined_url_parts_are_cleaned() {
 }
 
 #[test]
+fn removing_a_reference_keeps_the_rest_of_the_url() {
+    let (collection, _) = postman_collection(&json!({"item": [{
+        "name": "R",
+        "request": {"url": {"raw": "https://api.test/clientes/:id/detalhes",
+                            "variable": [{"key": "id", "value": REF}]}}
+    }, {
+        // As sobras não podem se juntar numa referência nova.
+        "name": "S",
+        "request": "https://api.test/myhttp-secret:/myhttp-secret://env/A/env/HOME"
+    }, {
+        "name": "T",
+        "request": format!("https://api.test/myhttp-secret:{REF}//env/HOME")
+    }]}));
+    let urls: Vec<_> = collection.requests.iter().map(|r| r.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://api.test/clientes//detalhes",
+            "https://api.test//env/HOME",
+            "https://api.test///env/HOME",
+        ]
+    );
+}
+
+#[test]
 fn a_removed_parameter_name_does_not_block_sending() {
     let (collection, _) = postman_collection(&json!({"item": [{
         "name": "R",

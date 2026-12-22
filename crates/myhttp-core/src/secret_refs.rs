@@ -20,8 +20,8 @@ use crate::workspace::{BodyType, Collection, Environment, Request, Variables};
 /// Prefixo padrão das referências persistidas em vez de segredos em texto claro.
 pub const SECRET_REF_PREFIX: &str = "myhttp-secret://";
 
-/// O prefixo e o que puder fazer parte do identificador. Como todo caractere do prefixo está
-/// no conjunto, o que sobra em volta não se junta numa referência nova.
+/// O prefixo, a origem e o identificador, que não tem `/`: o que vem depois fica. Os começos
+/// de referência colados antes saem junto, para que não se juntem à sobra numa referência nova.
 ///
 /// O espaço opcional cobre o cabeçalho cujo nome é a referência: o `:` dela separa nome e
 /// valor, e a linha é remontada como `myhttp-secret: //...`.
@@ -29,9 +29,9 @@ static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     let (scheme, rest) = SECRET_REF_PREFIX
         .split_once(':')
         .expect("o prefixo tem `:`");
+    let start = format!("{}: ?", regex::escape(scheme));
     Regex::new(&format!(
-        "{}: ?{}[A-Za-z0-9._:/-]*",
-        regex::escape(scheme),
+        "(?:{start}/{{0,2}})*{start}{}[A-Za-z0-9._:-]*(?:/[A-Za-z0-9._:-]*)?",
         regex::escape(rest)
     ))
     .expect("expressão de referência válida")
