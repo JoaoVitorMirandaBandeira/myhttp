@@ -23,6 +23,7 @@ impl Store {
         active: Active,
     ) -> Result<(usize, usize), String> {
         self.save_edit(&edit(slot, form.clone()), active)
+            .map(|saved| saved.slot)
     }
 }
 
@@ -618,4 +619,30 @@ fn variable_names_that_references_cannot_use_are_not_saved() {
     assert!(variable_name_error("nome do cliente").is_none());
     assert!(variable_name_error("x-api-key").is_none());
     assert!(variable_name_error("a\"b").is_some());
+}
+
+#[test]
+fn the_window_accepts_exactly_the_names_of_the_core() {
+    for name in [
+        "",
+        "  ",
+        "a",
+        "nome do cliente",
+        "x-api-key",
+        " a",
+        "a ",
+        "\ta",
+        "a\"b",
+        "a\nb",
+        "a\rb",
+        "a{",
+        "}b",
+        "a'b",
+    ] {
+        assert_eq!(
+            variable_name_error(name).is_none(),
+            myhttp_core::is_variable_name(name),
+            "{name:?}"
+        );
+    }
 }

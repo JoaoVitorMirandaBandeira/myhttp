@@ -33,6 +33,19 @@ impl HttpRuntime {
         Ok(Self { runtime })
     }
 
+    /// Agenda no runtime de rede uma tarefa que precisa de Tokio. O canal devolvido pode ser
+    /// aguardado de qualquer executor.
+    pub fn spawn<T: Send + 'static>(
+        &self,
+        task: impl Future<Output = T> + Send + 'static,
+    ) -> oneshot::Receiver<T> {
+        let (sender, receiver) = oneshot::channel();
+        self.runtime.spawn(async move {
+            let _ = sender.send(task.await);
+        });
+        receiver
+    }
+
     /// Agenda o envio em segundo plano e retorna imediatamente sem bloquear o chamador.
     pub fn spawn_send(
         &self,

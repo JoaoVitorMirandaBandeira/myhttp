@@ -74,6 +74,7 @@ impl Workbench {
             detail,
         });
         let live_http = self.live_http;
+        let network = self.network.state.clone();
         // Só o envio real vai para o histórico.
         let snapshot = match &edit {
             Ok(edit) if live_http => self.history_snapshot(edit, &screen, cx),
@@ -128,7 +129,7 @@ impl Workbench {
                     });
                     let (sent, result) = cx
                         .background_executor()
-                        .spawn(live_http::send(request, upload, request_cancel))
+                        .spawn(live_http::send(request, upload, request_cancel, network))
                         .await;
                     if let Some(recording) = recording {
                         let duration = result

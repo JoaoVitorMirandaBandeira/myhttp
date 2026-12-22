@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, ffi::OsString, io, path::PathBuf};
 
 use myhttp_core::{
     AuthType, BodyType, Collection, Environment, Request, Workspace, WorkspaceError,
-    read_pair_lines, write_pair_line,
+    is_variable_name, read_pair_lines, write_pair_line,
 };
 use serde_json::{Value, json};
 
@@ -17,6 +17,7 @@ mod curl;
 mod drafts;
 mod history;
 mod import;
+mod oauth;
 mod preview;
 mod scopes;
 mod structure;
@@ -28,6 +29,7 @@ pub use history::{
     Dispatch, Listing, Recording, Snapshot, environment_warning, load_history, prune_history,
 };
 pub use import::{Import, Summary, read_import};
+pub use oauth::{FlowKind, Profile};
 pub use preview::{EffectiveAuth, Inspected, Screen, sensitive_header, sensitive_name};
 pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
@@ -35,7 +37,7 @@ pub use scopes::{
 };
 pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef};
 pub use upload::{MultipartKind, MultipartRow, UploadPreview, UploadPreviewField, inspect_path};
-pub use vault::{FROM_VAULT, Prepared, from_vault, simulated_vault, system_vault};
+pub use vault::{FROM_VAULT, Prepared, from_vault, shared_vault, simulated_vault, system_vault};
 
 /// Chaves deste programa nos campos `extra` do formato v2.
 const DESCRIPTIONS: &str = "desktop_descriptions";
@@ -683,17 +685,17 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
     Ok(request)
 }
 
-/// A mesma regra dos nomes que `{{nome}}` reconhece: não pode ficar vazio, ter espaço nas
-/// pontas nem conter aspas duplas, chaves ou quebra de linha.
+/// A regra é a do núcleo, que também recusa espaço nas pontas; aqui só se escolhe o motivo.
 pub fn variable_name_error(name: &str) -> Option<String> {
+    if is_variable_name(name) {
+        return None;
+    }
     let reason = if name.trim().is_empty() {
         "não pode ficar vazio"
-    } else if name.contains(['{', '}', '"', '\n', '\r']) {
-        "não pode conter aspas duplas, chaves nem quebra de linha"
     } else if name.trim() != name {
         "não pode começar nem terminar com espaço"
     } else {
-        return None;
+        "não pode conter aspas duplas, chaves nem quebra de linha"
     };
     Some(format!(
         "Nome de variável inválido em \"{name}\": {reason}."

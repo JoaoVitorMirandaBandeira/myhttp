@@ -10,6 +10,10 @@ mod import;
 mod inspection;
 mod json_format;
 mod live_http;
+mod network;
+mod network_tab;
+mod oauth;
+mod oauth_flow;
 mod pairs;
 mod response;
 mod scope_tab;
@@ -19,7 +23,7 @@ mod theme;
 mod tree;
 mod upload;
 
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use auth::AuthInputs;
 use body::{BodyDraft, BodyKind};
@@ -43,6 +47,8 @@ use gpui_kit::{
     *,
 };
 use history::HistoryPanel;
+use network::Network;
+use network_tab::NetworkPanel;
 use pairs::{PairEditor, PairKind};
 use response::{ResponseState, ResponseTab, ResponseView};
 use scope_tab::ScopeTab;
@@ -523,6 +529,7 @@ enum Section {
     Collections,
     Environments,
     History,
+    Network,
 }
 
 impl Section {
@@ -531,6 +538,7 @@ impl Section {
             Self::Collections => "Coleções",
             Self::Environments => "Ambientes",
             Self::History => "Histórico",
+            Self::Network => "Rede",
         }
     }
 }
@@ -540,6 +548,7 @@ enum TabKey {
     Request(usize),
     Environment(usize),
     Scope(usize),
+    Network,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -630,12 +639,19 @@ struct Workbench {
     live_http: bool,
     stacked_panels: [StackedPanel; RequestTab::ALL.len()],
     history: HistoryPanel,
+    network: NetworkPanel,
+    oauth: oauth::OAuthPanel,
     _filter_subscription: Subscription,
     _shortcut_subscription: Subscription,
 }
 
 impl Workbench {
-    fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        store: Store,
+        network: Arc<Network>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let filter = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Buscar por nome, método, pasta ou URL")
         });
@@ -662,8 +678,10 @@ impl Workbench {
             }
             let _ = workbench.update(cx, |this, cx| {
                 let search_focused = this.filter.read(cx).focus_handle(cx).is_focused(window);
+                // Os atalhos das abas não valem com a tela de OAuth no lugar delas.
+                let covered = this.dialog.is_some() || this.oauth.visible;
                 if let Some(shortcut) =
-                    workspace_shortcut(&event.keystroke, this.dialog.is_some(), search_focused)
+                    workspace_shortcut(&event.keystroke, covered, search_focused)
                 {
                     this.tree.close_menu();
                     this.environment_popup = None;
@@ -725,6 +743,8 @@ impl Workbench {
                 resized: false,
             }),
             history,
+            network: NetworkPanel::new(network, window, cx),
+            oauth: oauth::OAuthPanel::default(),
             _filter_subscription: filter_subscription,
             _shortcut_subscription: shortcuts,
         };
@@ -845,6 +865,7 @@ impl Workbench {
             self.discard_custom_method(id);
         }
         self.active = Some(key);
+        self.oauth.visible = false;
         self.tab_scroll.scroll_to_item(position);
         self.narrow_sidebar = false;
         self.environment_popup = None;
@@ -1060,6 +1081,7 @@ impl Workbench {
                     (Section::Collections, IconName::Folder),
                     (Section::Environments, IconName::List),
                     (Section::History, IconName::Clock),
+                    (Section::Network, IconName::Globe),
                 ]
                 .into_iter()
                 .enumerate()
@@ -1094,6 +1116,7 @@ impl Workbench {
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> Div {
+        let can_add = matches!(self.section, Section::Collections | Section::Environments);
         div()
             .flex()
             .flex_col()
@@ -1148,7 +1171,7 @@ impl Workbench {
                                     })),
                             )
                     })
-                    .when(self.section != Section::History, |heading| {
+                    .when(can_add, |heading| {
                         let collections = self.section == Section::Collections;
                         heading.child(
                             action("add-sidebar")
@@ -1182,6 +1205,8 @@ impl Workbench {
                     .pb_3()
                     .child(if self.section == Section::Environments {
                         self.environment_list(cx).into_any_element()
+                    } else if self.section == Section::Network {
+                        self.network_list(cx).into_any_element()
                     } else {
                         self.history_list(cx).into_any_element()
                     })
@@ -1236,6 +1261,15 @@ impl Workbench {
                                     .text_color(rgb(TEXT_MUTED))
                                     .child("VAR"),
                                 self.scope_dirty(id, cx),
+                            ),
+                            TabKey::Network => (
+                                "Rede".into(),
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(10.))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("NET"),
+                                self.network_dirty(cx),
                             ),
                         };
                         let active = self.active == Some(key);
@@ -1402,6 +1436,10 @@ impl Workbench {
             Some(TabKey::Scope(id)) => {
                 self.save_scope(id, cx);
             }
+            Some(TabKey::Network) => {
+                self.save_network(cx);
+                self.save_active_environment(cx);
+            }
             None => self.save_active_environment(cx),
         }
     }
@@ -1418,12 +1456,14 @@ impl Workbench {
         let saves_active = active != Active::Keep;
         let draft = &self.drafts[id];
         let name = draft.name.read(cx).value();
+        let mut notice = None;
         let result = draft
             .edit(cx)
             .and_then(|edit| self.store.save_edit(&edit, active))
-            .map(|slot| {
+            .map(|outcome| {
                 let draft = &mut self.drafts[id];
-                draft.slot = Some(slot);
+                draft.slot = Some(outcome.slot);
+                notice = outcome.notice;
                 draft.settle();
                 if saves_active {
                     self.active_environment_touched = false;
@@ -1436,7 +1476,29 @@ impl Workbench {
             self.schedule_autosave(cx);
         }
         self.report_save(result, cx);
+        if let Some(notice) = notice {
+            self.show_saved_credentials(id, window, cx);
+            self.save_error = Some(notice);
+        }
         saved
+    }
+
+    /// Mostra o que o salvamento manteve do arquivo; o campo vazio na tela o apagaria no
+    /// próximo. Recriar os campos não conta como edição.
+    fn show_saved_credentials(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((collection, request)) = self.drafts[id].slot else {
+            return;
+        };
+        let saved = &self.store.workspace().collections[collection].requests[request];
+        let form = store::form_from_request(saved);
+        self.drafts[id].auth = AuthInputs::new(
+            TabKey::Request(id),
+            form.auth,
+            &form.auth_fields(),
+            window,
+            cx,
+        );
+        self.drafts[id].headers = PairEditor::new(id, PairKind::Headers, &form.headers, window, cx);
     }
 
     /// Salva o ambiente e devolve se deu certo.
@@ -1956,6 +2018,7 @@ impl Workbench {
             .gap_3()
             .child(self.auth_editor(TabKey::Request(id), &self.drafts[id].auth, cx))
             .child(self.effective_rule(id, cx))
+            .child(self.oauth_entry(cx))
             .child(div().text_size(px(12.)).text_color(rgb(TEXT_MUTED)).child(
                 "A regra em vigor substitui um cabeçalho ou parâmetro de mesmo nome \
                          informado na requisição.",
@@ -2155,6 +2218,11 @@ impl Render for Workbench {
                 if this.dismiss_menu(window, cx) {
                     return;
                 }
+                if this.oauth.visible {
+                    this.oauth.visible = false;
+                    cx.notify();
+                    return;
+                }
                 if let Some(id) = this.current_request()
                     && this.drafts[id].editing_custom_method
                 {
@@ -2208,8 +2276,9 @@ impl Render for Workbench {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(self.open_requests(cx))
+                            .children((!self.oauth.visible).then(|| self.open_requests(cx)))
                             .child(match self.active {
+                                _ if self.oauth.visible => self.oauth_screen(cx).into_any_element(),
                                 None => div()
                                     .flex_1()
                                     .flex()
@@ -2236,6 +2305,7 @@ impl Render for Workbench {
                                 Some(TabKey::Scope(id)) => {
                                     self.scope_editor(id, window, cx).into_any_element()
                                 }
+                                Some(TabKey::Network) => self.network_editor(cx).into_any_element(),
                                 Some(TabKey::Request(_)) => div()
                                     .id("workbench")
                                     .flex()
@@ -2367,11 +2437,14 @@ fn tab_button(id: impl Into<ElementId>, title: &'static str, selected: bool) -> 
 }
 
 fn main() {
-    let store = Store::open(store::file_path(
-        std::env::args_os().nth(1),
-        std::env::var_os("XDG_DATA_HOME"),
-        std::env::var_os("HOME"),
-    ));
+    let data_home = std::env::var_os("XDG_DATA_HOME");
+    let home = std::env::var_os("HOME");
+    let workspace = store::file_path(std::env::args_os().nth(1), data_home.clone(), home.clone());
+    // Sempre no diretório de dados, mesmo quando o workspace vem por argumento.
+    let network_directory =
+        store::file_path(None, data_home, home).and_then(|file| Some(file.parent()?.join("rede")));
+    let network = Arc::new(Network::open(network_directory, workspace.as_deref()));
+    let store = Store::open(workspace);
     application().with_assets(Assets).run(|cx| {
         gpui_kit::init(cx);
         theme::apply(cx);
@@ -2402,7 +2475,7 @@ fn main() {
             cx,
             |window, cx| {
                 cx.new(|cx| {
-                    let view = Workbench::new(store, window, cx);
+                    let view = Workbench::new(store, network, window, cx);
                     view.focus.focus(window, cx);
                     let workbench = cx.weak_entity();
                     window.on_window_should_close(cx, move |window, cx| {
