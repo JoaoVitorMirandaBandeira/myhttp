@@ -225,6 +225,21 @@ fn importa_url_query_para_parametros() {
 }
 
 #[test]
+fn nome_comecado_por_cerquilha_nunca_vira_linha_desativada() {
+    let request = clean("curl http://x --url-query '%23+a=1' --url-query b=2");
+    assert_eq!(request.url, "http://x?%23+a=1&b=2");
+    assert_eq!(request.params, "");
+
+    let request = clean("curl http://x -d '%23+a=1&b=2'");
+    assert_eq!(request.body_type, BodyType::Text);
+    assert_eq!(request.body, "%23+a=1&b=2");
+    assert_eq!(
+        request.headers,
+        "Content-Type: application/x-www-form-urlencoded"
+    );
+}
+
+#[test]
 fn importa_json() {
     let request = clean("curl http://x --json '{\"a\":' --json '1}'");
     assert_eq!(request.method, "POST");

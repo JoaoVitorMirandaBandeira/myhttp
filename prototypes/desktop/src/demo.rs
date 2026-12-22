@@ -148,7 +148,7 @@ pub fn simulate(request: SimulatedRequest<'_>) -> Result<Exchange, SendError> {
         name.eq_ignore_ascii_case("Authorization") && value == "Bearer demo-token"
     });
     let (status, body) = if path.starts_with("/contas") && !authorized {
-        (401, Some(json!({ "erro": "Token ausente ou inválido" })))
+        (401, Some(json!({ "error": "Token ausente ou inválido" })))
     } else if request.method == "GET" && has_id(path, "/contas/") {
         (
             200,

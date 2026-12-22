@@ -172,15 +172,6 @@ pub fn resolve(text: &str, vars: &HashMap<SharedString, SharedString>) -> Resolu
     result
 }
 
-pub fn mask_token(token: &str) -> String {
-    let prefix: String = if token.chars().count() > 4 {
-        token.chars().take(4).collect()
-    } else {
-        String::new()
-    };
-    format!("{prefix}••••")
-}
-
 impl Workbench {
     pub fn environment_name(&self, cx: &App) -> SharedString {
         self.active_environment.map_or_else(
