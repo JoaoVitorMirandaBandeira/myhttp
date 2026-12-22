@@ -1499,6 +1499,64 @@ fn json_warning_uses_the_core_precedence_for_raw_definitions() {
     assert!(diagnostic.contains("ausente_colecao"), "{diagnostic}");
 }
 
+/// Pasta irmã de "Contas", que não é ancestral da requisição `r2`, define só `so_b`; `x` vai
+/// para o ambiente, como `{{faker.nome}}`.
+fn sibling_folder_setup() -> (TempDir, Store, Screen) {
+    let (dir, mut store) = scoped();
+    let mut next = store.workspace().clone();
+    let mut sibling = next.collections[0].folders[0].clone();
+    sibling.id = "f2".into();
+    sibling.path = "Outra".into();
+    sibling.variables.clear();
+    sibling.variables.insert("so_b".into(), "da-outra".into());
+    next.collections[0].folders.push(sibling);
+    store.write(next).unwrap();
+    let mut screen = screen(&store);
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(Variable {
+            name: "x".into(),
+            value: "{{faker.nome}}".into(),
+            enabled: true,
+            secret: false,
+        });
+    (dir, store, screen)
+}
+
+#[test]
+fn a_name_of_a_sibling_folder_does_not_silence_the_json_warning() {
+    let (_dir, store, screen) = sibling_folder_setup();
+    let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+    let raw = scopes.raw_definitions();
+    assert_eq!(raw["x"], "{{faker.nome}}");
+    assert!(!raw.contains_key("so_b"));
+    assert_eq!(diagnose_scopes(&scopes, r#"{"n": {{x}}}"#), None);
+
+    let diagnostic = diagnose_scopes(&scopes, r#"{"b": {{so_b}}}"#).unwrap();
+    assert!(diagnostic.contains("variável não definida"), "{diagnostic}");
+    assert!(diagnostic.contains("{{so_b}}"), "{diagnostic}");
+}
+
+#[test]
+fn a_name_of_a_sibling_folder_does_not_empty_the_listed_variables() {
+    let (_dir, store, screen) = sibling_folder_setup();
+    let scopes = store.scopes(Some((0, 0)), None, None, &screen).unwrap();
+    let available = scopes.available();
+    let find = |name: &str| {
+        available
+            .iter()
+            .find(|variable| variable.name == name)
+            .unwrap_or_else(|| panic!("{name} ausente em {available:?}"))
+    };
+    assert_eq!(find("x").origin, "Ambiente Local");
+    assert_eq!(find("host").origin, "Ambiente Local");
+    assert_eq!(find("base").origin, "Coleção Primeira");
+    assert!(available.iter().all(|variable| variable.name != "so_b"));
+}
+
 #[test]
 fn raw_definitions_keep_vault_values_hidden() {
     let (_dir, store) = scoped();

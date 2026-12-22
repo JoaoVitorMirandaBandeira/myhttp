@@ -715,9 +715,15 @@ impl Scopes {
         }
     }
 
-    /// Precedência e origens de todos os nomes numa única inspeção do núcleo. Os valores
-    /// são neutralizados para que uma referência ausente ou circular não esconda o nome.
-    fn origins(&self, names: &[&str]) -> HashMap<String, (String, Vec<String>)> {
+    /// Sonda cada nome sozinho e lê a definição de quem o acha para a requisição. Um nome que só
+    /// existe fora do caminho dela (pasta irmã ou filha) é recusado pelo núcleo, e só a sonda
+    /// dele some: os outros continuam. Os valores são neutralizados para que uma referência
+    /// ausente ou circular não esconda quem vence.
+    fn winners<T>(
+        &self,
+        names: &[&str],
+        read: impl Fn(&str, &[Scope<'_>]) -> Option<T>,
+    ) -> HashMap<String, T> {
         let mut scopes = self.clone();
         for variables in scopes.variable_maps() {
             for value in variables.values_mut() {
@@ -727,25 +733,33 @@ impl Scopes {
         let mut probe = blank(&scopes.request);
         probe.url = "http://localhost/".to_owned();
         probe.body_type = BodyType::Text;
-        probe.body = names.iter().map(|name| format!("{{{{{name}}}}}")).collect();
-        let workspace = scopes.with(probe);
-        let Ok(inspection) = workspace.inspect(PREVIEW_ID) else {
-            return HashMap::new();
-        };
-        inspection
-            .variables
-            .into_iter()
-            .filter_map(|(name, scopes)| {
-                let (&winner, others) = scopes.split_first()?;
-                Some((
-                    name.to_owned(),
-                    (
-                        self.label(winner).0,
-                        others.iter().map(|&scope| self.label(scope).0).collect(),
-                    ),
-                ))
-            })
-            .collect()
+        let mut workspace = scopes.with(probe);
+        let mut found = HashMap::new();
+        for name in names {
+            workspace.collections[0].requests[0].body = format!("{{{{{name}}}}}");
+            let Ok(inspection) = workspace.inspect(PREVIEW_ID) else {
+                continue;
+            };
+            // A sonda tem uma única referência: a única entrada, se houver, é esse nome.
+            let Some((&name, definitions)) = inspection.variables.iter().next() else {
+                continue;
+            };
+            if let Some(value) = read(name, definitions.as_slice()) {
+                found.insert(name.to_owned(), value);
+            }
+        }
+        found
+    }
+
+    /// Precedência e origens de cada nome, para a lista de variáveis.
+    fn origins(&self, names: &[&str]) -> HashMap<String, (String, Vec<String>)> {
+        self.winners(names, |_, definitions| {
+            let (&winner, others) = definitions.split_first()?;
+            Some((
+                self.label(winner).0,
+                others.iter().map(|&scope| self.label(scope).0).collect(),
+            ))
+        })
     }
 
     /// Valor final de cada variável que resolve, para destacar e prever o texto na tela.
@@ -803,54 +817,32 @@ impl Scopes {
             .map(|(name, _)| name.as_str())
             .filter(|name| !name.is_empty())
             .collect();
-        if names.is_empty() {
-            return HashMap::new();
-        }
-        // Neutraliza os valores para que ausência ou ciclo não escondam quem vence cada nome.
-        let mut scopes = self.clone();
-        for variables in scopes.variable_maps() {
-            for value in variables.values_mut() {
-                *value = "x".to_owned();
-            }
-        }
-        let mut probe = blank(&scopes.request);
-        probe.url = "http://localhost/".to_owned();
-        probe.body_type = BodyType::Text;
-        probe.body = names.iter().map(|name| format!("{{{{{name}}}}}")).collect();
-        let workspace = scopes.with(probe);
-        let Ok(inspection) = workspace.inspect(PREVIEW_ID) else {
-            return HashMap::new();
-        };
-        inspection
-            .variables
-            .into_iter()
-            .filter_map(|(name, definitions)| {
-                let winner = *definitions.first()?;
-                let value = match winner {
-                    Scope::Collection(_) => self.workspace.collections[0].variables.get(name)?,
-                    Scope::Folder(folder) => self.workspace.collections[0]
-                        .folders
-                        .iter()
-                        .find(|item| item.path == folder.path)?
-                        .variables
-                        .get(name)?,
-                    Scope::Environment(environment) => self
-                        .workspace
-                        .environments
-                        .iter()
-                        .find(|item| item.id == environment.id)?
-                        .variables
-                        .get(name)?,
-                    Scope::Request(_) => self.request.variables.get(name)?,
-                };
-                let value = if from_vault(value) {
-                    FROM_VAULT.to_owned()
-                } else {
-                    value.clone()
-                };
-                Some((name.to_owned(), value))
+        let names: Vec<&str> = names.into_iter().collect();
+        self.winners(&names, |name, definitions| {
+            let winner = *definitions.first()?;
+            let value = match winner {
+                Scope::Collection(_) => self.workspace.collections[0].variables.get(name)?,
+                Scope::Folder(folder) => self.workspace.collections[0]
+                    .folders
+                    .iter()
+                    .find(|item| item.path == folder.path)?
+                    .variables
+                    .get(name)?,
+                Scope::Environment(environment) => self
+                    .workspace
+                    .environments
+                    .iter()
+                    .find(|item| item.id == environment.id)?
+                    .variables
+                    .get(name)?,
+                Scope::Request(_) => self.request.variables.get(name)?,
+            };
+            Some(if from_vault(value) {
+                FROM_VAULT.to_owned()
+            } else {
+                value.clone()
             })
-            .collect()
+        })
     }
 
     fn label(&self, scope: Scope<'_>) -> (String, Option<NodeRef>) {
