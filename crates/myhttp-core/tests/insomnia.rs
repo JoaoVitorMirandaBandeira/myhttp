@@ -627,6 +627,63 @@ fn disabled_rows_make_the_round_trip_with_their_variables() {
     assert_eq!(request.body, original.body);
 }
 
+/// Exporta uma requisição com os cabeçalhos e parâmetros dados: devolve as perdas e os pares.
+fn export_pairs(headers: &str, params: &str) -> (Vec<ExportLoss>, Value, Value) {
+    let mut req = request("pares", "");
+    req.headers = headers.into();
+    req.params = params.into();
+    let workspace = Workspace {
+        collections: vec![Collection {
+            id: "c".into(),
+            name: "Principal".into(),
+            folders: Vec::new(),
+            requests: vec![req],
+            variables: Default::default(),
+            auth_type: AuthType::Inherit,
+            auth_name: String::new(),
+            auth_value: String::new(),
+            extra: Default::default(),
+        }],
+        ..Workspace::default()
+    };
+    let export = export_insomnia(&workspace);
+    let found = export.document["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resource| resource["name"] == "pares")
+        .unwrap();
+    (
+        export.losses,
+        found["headers"].clone(),
+        found["parameters"].clone(),
+    )
+}
+
+#[test]
+fn disabled_line_without_equals_exports_its_text_as_a_disabled_name() {
+    let (losses, headers, parameters) = export_pairs("", "a=1\n# flag");
+    assert!(losses.is_empty(), "{losses:?}");
+    assert_eq!(headers, json!([]));
+    assert_eq!(
+        parameters,
+        json!([
+            {"name": "a", "value": "1"},
+            {"name": "flag", "value": "", "disabled": true}
+        ])
+    );
+
+    // Cada caso é uma requisição própria: um aviso não esconde o de outro.
+    for (headers, params) in [("", "flag"), ("", "# =x"), ("", "# "), ("# X-Flag", "")] {
+        let (losses, _, _) = export_pairs(headers, params);
+        assert_eq!(
+            losses,
+            [ExportLoss::IncompatibleLines],
+            "{headers} / {params}"
+        );
+    }
+}
+
 #[test]
 fn export_warns_when_folder_and_environment_share_a_variable() {
     let mut workspace = workspace_of(&import_insomnia(FIXTURE).unwrap());
