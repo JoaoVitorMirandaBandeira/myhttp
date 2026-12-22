@@ -7,7 +7,7 @@ use gpui_kit::{prelude::*, *};
 use crate::{
     Workbench, action,
     pairs::{flexible_cell, header_cell, table, table_header, table_row},
-    store::{EffectiveAuth, Inspected, Screen, auth_label},
+    store::{EffectiveAuth, FROM_VAULT, Inspected, Screen, auth_label},
     theme::*,
 };
 
@@ -57,8 +57,12 @@ impl Workbench {
             draft.base.as_ref(),
             &self.screen(cx),
         );
+        let edited = draft
+            .edit(cx)
+            .ok()
+            .and_then(|edit| self.store.edited(&edit).ok());
         match scopes {
-            Ok(scopes) => rule_line(scopes.rule(draft.auth.kind), cx),
+            Ok(scopes) => rule_line(scopes.rule(draft.auth.kind, edited.as_ref()), cx),
             Err(error) => div().text_color(rgb(DANGER)).child(error),
         }
     }
@@ -136,11 +140,14 @@ impl Workbench {
 
 /// A regra, a origem e o botão que leva até a pasta ou coleção que a define.
 fn rule_line(rule: EffectiveAuth, cx: &Context<Workbench>) -> Div {
-    let text = format!(
+    let mut text = format!(
         "Regra efetiva: {} · origem: {}",
         auth_label(rule.kind),
         rule.origin
     );
+    if rule.from_vault {
+        text = format!("{text} · valor: {FROM_VAULT}");
+    }
     div()
         .flex()
         .items_center()

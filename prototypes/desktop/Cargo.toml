@@ -10,6 +10,8 @@ publish = false
 gpui-kit = { version = "0.12", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 http = "1"
 myhttp-core = { path = "../../crates/myhttp-core" }
+# Sem o runtime tokio: no Linux, o GPUI já liga o `oo7` com async-io.
+myhttp-secrets = { path = "../../crates/myhttp-secrets", default-features = false }
 myhttp-transport = { path = "../../crates/myhttp-transport" }
 serde_json = "1"
 regex = "1"
