@@ -318,7 +318,9 @@ impl Masker {
     fn is_sensitive(&self, name: &str) -> bool {
         let name = name.trim();
         let probe = [(name.to_owned(), "x".to_owned())];
-        is_sensitive_variable_name(name)
+        // Sem resolver a variável, o nome pode ser o de uma credencial.
+        name.contains("{{")
+            || is_sensitive_variable_name(name)
             || is_sensitive_variable_name(&snake_case(name))
             // O redator altera o valor somente nos cabeçalhos que considera sensíveis.
             || Redactor::default().redact_headers(&probe)[0].1 != "x"
