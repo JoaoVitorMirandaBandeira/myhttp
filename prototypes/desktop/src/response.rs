@@ -10,12 +10,12 @@ use myhttp_transport::CancelHandle;
 use crate::{
     Workbench,
     body::size_label,
-    demo::{Exchange, SendError, simulate_prepared},
+    demo::{Exchange, SendError},
     live_http,
     redaction::{Redactor, SentRequest},
     response_model,
     response_view::Inspection,
-    store::{Dispatch, Prepared, simulated_vault, system_vault},
+    store::{Dispatch, Prepared, system_vault},
     tab_button,
     theme::*,
 };
@@ -74,23 +74,16 @@ impl Workbench {
             title: "Requisição não enviada",
             detail,
         });
-        let live_http = self.live_http;
         let network = self.network.state.clone();
-        // Só o envio real vai para o histórico.
         let snapshot = match &edit {
-            Ok(edit) if live_http => self.history_snapshot(edit, &screen, cx),
-            _ => None,
+            Ok(edit) => self.history_snapshot(edit, &screen, cx),
+            Err(_) => None,
         };
         let outgoing = edit.and_then(|edit| self.store.outgoing(&edit, &screen));
         let cancel = CancelHandle::new();
         let request_cancel = cancel.clone();
         let task = cx.spawn(async move |view, cx| {
             let outcome = async {
-                if !live_http {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(650))
-                        .await;
-                }
                 let outgoing = outgoing?;
                 // A leitura do cofre pode bloquear: fica fora da thread da interface.
                 let Prepared {
@@ -101,13 +94,7 @@ impl Workbench {
                     redactor,
                 } = cx
                     .background_executor()
-                    .spawn(async move {
-                        if live_http {
-                            outgoing.prepare(system_vault())
-                        } else {
-                            outgoing.prepare(simulated_vault)
-                        }
-                    })
+                    .spawn(async move { outgoing.prepare(system_vault()) })
                     .await
                     .map_err(|mut error| {
                         if error.title == "Variável não definida" {
@@ -129,40 +116,30 @@ impl Workbench {
                         (request, sent, masker, credentials)
                     })
                     .await;
-                let exchange = if live_http {
-                    let recording = snapshot.map(|snapshot| {
-                        let dispatch = Dispatch {
-                            url: request.url.to_string(),
-                            credentials: credentials.clone(),
-                            redactor: redactor.clone(),
-                            sent_at: SystemTime::now(),
-                        };
-                        Workbench::record_dispatch(snapshot, dispatch, view.clone(), cx)
-                    });
-                    let (sent, result) = cx
-                        .background_executor()
-                        .spawn(live_http::send(request, upload, request_cancel, network))
-                        .await;
-                    if let Some(recording) = recording {
-                        let duration = result
-                            .as_ref()
-                            .ok()
-                            .map(|exchange| Duration::from_millis(exchange.duration_ms as u64));
-                        recording.finish(sent, duration);
-                    }
-                    result.map_err(|mut error| {
-                        error.detail = redactor.redact_text(&error.detail);
-                        error
-                    })?
-                } else if upload.is_some() {
-                    Err(SendError {
-                        title: "Simulação não envia arquivos",
-                        detail: "Ative o modo HTTP real na barra superior para enviar arquivo ou multipart."
-                            .to_owned(),
-                    })?
-                } else {
-                    simulate_prepared(&request)?
-                };
+                let recording = snapshot.map(|snapshot| {
+                    let dispatch = Dispatch {
+                        url: request.url.to_string(),
+                        credentials: credentials.clone(),
+                        redactor: redactor.clone(),
+                        sent_at: SystemTime::now(),
+                    };
+                    Workbench::record_dispatch(snapshot, dispatch, view.clone(), cx)
+                });
+                let (outcome, result) = cx
+                    .background_executor()
+                    .spawn(live_http::send(request, upload, request_cancel, network))
+                    .await;
+                if let Some(recording) = recording {
+                    let duration = result
+                        .as_ref()
+                        .ok()
+                        .map(|exchange| Duration::from_millis(exchange.duration_ms as u64));
+                    recording.finish(outcome, duration);
+                }
+                let exchange = result.map_err(|mut error| {
+                    error.detail = redactor.redact_text(&error.detail);
+                    error
+                })?;
                 let response = cx
                     .background_executor()
                     .spawn(async move {
@@ -344,7 +321,7 @@ impl Workbench {
                                 .child(exchange.status_text.clone()),
                         )
                         .child(format!("{} ms", exchange.duration_ms))
-                        .child(exchange.http_version.unwrap_or("Simulado"))
+                        .child(exchange.http_version)
                         .child(size_label(exchange.body_len() as u64)),
                 );
             panel = panel.child(heading);

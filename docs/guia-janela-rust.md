@@ -2,7 +2,7 @@
 
 Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python nem a linha de comando do motor.
 
-**A janela abre em simulação.** Nesse modo as respostas são fictícias e nada sai do computador. Para enviar de verdade, clique no botão **Modo: simulação**, na barra superior, até ele mostrar **Modo: HTTP real**. O modo não é guardado: ao reabrir, a janela volta à simulação. Rede e OAuth 2 só valem em HTTP real; o cofre só é lido nele, e o histórico só guarda envios reais.
+**Enviar manda a requisição de verdade.** A janela abre sem acessar a rede nem o cofre: só o envio ou uma ação da pessoa faz isso. O histórico guarda os envios, e o cofre só é lido quando o envio ou outra ação precisa de uma credencial.
 
 ## Começar
 
@@ -24,7 +24,7 @@ Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python ne
 ## Corpo e arquivos
 
 - Tipos de corpo: **Nenhum**, **raw** (**JSON** ou **Texto**), **x-www-form-urlencoded**, **Multipart** (campos de texto e campos **Arquivo**), **Arquivo** (um arquivo inteiro, pelo caminho) e **GraphQL**.
-- Multipart e Arquivo são salvos normalmente, mas só são enviados em HTTP real. Na simulação, o envio para com **Simulação não envia arquivos**.
+- Multipart e Arquivo são salvos e enviados normalmente.
 - Não são salvos nem enviados: **GraphQL** e raw **XML**, **HTML** ou **JavaScript**. A janela recusa a gravação e pede outro formato.
 - Requisição HEAD com corpo ou arquivo é recusada. Troque o corpo para **Nenhum**.
 
@@ -95,14 +95,14 @@ Lista de chaves e geradores: `crates/myhttp-core/src/faker.rs`, a única fonte p
 - Vale a primeira regra que não seja **Herdar**, na ordem requisição, pastas (da mais interna para a externa) e coleção. Se tudo herdar, a requisição sai sem autenticação.
 - Bearer envia `Authorization: Bearer <valor>` e sugere `{{token}}`. Basic envia usuário e senha em Base64. API key no header usa o nome informado; API key na URL troca o parâmetro de mesmo nome. A regra substitui o cabeçalho ou parâmetro de mesmo nome escrito na requisição.
 - A aba **Autorização** mostra a regra em vigor e a origem. **Prévia** lista variáveis, origens, sobreposições e erros.
-- **Cofre.** Em HTTP real, uma referência `myhttp-secret://…` é lida do cofre do sistema. Ela pode ser o valor inteiro, vir depois de `Bearer ` ou `Basic `, ou estar numa variável. Dentro de outro texto, o envio é recusado. Se o cofre falhar, o erro é **Credencial indisponível**. A simulação e a **Prévia** não leem o cofre; a prévia mostra **•••• (do cofre)**.
+- **Cofre.** No envio, uma referência `myhttp-secret://…` é lida do cofre do sistema. Ela pode ser o valor inteiro, vir depois de `Bearer ` ou `Basic `, ou estar numa variável. Dentro de outro texto, o envio é recusado. Se o cofre falhar, o erro é **Credencial indisponível**. A **Prévia** não lê o cofre; ela mostra **•••• (do cofre)**.
 - **Guardar no cofre** aparece abaixo do campo secreto (token, senha ou chave) na autorização de requisições, coleções e pastas, e na coluna **Secreto** de variáveis marcadas como secretas em ambientes. Não aparece com campo vazio, com `{{variável}}` ou com referência. Ele grava o valor no cofre e troca o campo pela referência; o valor literal sai do arquivo só ao **Salvar**.
 - Se **Guardar no cofre** falhar com o cofre bloqueado ou indisponível, aparece **Usar só nesta sessão**, que guarda o valor em memória. O rótulo **só nesta sessão** fica no lugar do botão, e ao reabrir é preciso informar de novo.
 - **OAuth 2…** (botão na aba **Autorização**) abre a tela **OAuth 2**, no lugar das abas. **Voltar (Esc)** fecha.
   - Fluxos: **Authorization Code com PKCE** e **Client Credentials**. No primeiro, **Obter token** prepara a espera e mostra **Abrir navegador** e **Copiar endereço**: o navegador não abre sozinho. O endereço de retorno (porta e caminho) aparece na tela e precisa ser cadastrado no provedor.
   - Ações: **Salvar configuração**, **Obter token**, **Renovar**, **Cancelar** (encerra a espera), **Esquecer tokens** (apaga só do cofre local; o provedor não é avisado), **Remover segredo** e **Usar na requisição atual** (põe `Bearer` com a referência do token na aba).
-  - Tokens e o segredo do cliente ficam no cofre, não no arquivo. Obter, renovar, esquecer e mudar o segredo do cliente exigem HTTP real. Na simulação, salve sem digitar segredo novo.
-  - O envio não renova o token sozinho: use **Renovar**. Trocar fluxo, endpoints ou ID do cliente apaga os tokens. Essa troca é recusada, e a configuração salva não muda, em HTTP real com o cofre bloqueado ou na simulação com tokens guardados. Não há como excluir uma configuração.
+  - Tokens e o segredo do cliente ficam no cofre, não no arquivo. Obter e renovar usam o cofre e a rede; esquecer tokens e mudar o segredo do cliente usam só o cofre.
+  - O envio não renova o token sozinho: use **Renovar**. Trocar fluxo, endpoints ou ID do cliente apaga os tokens. Essa troca é recusada, e a configuração salva não muda, se o cofre falhar. Não há como excluir uma configuração.
 
 ## Ambientes e segredos
 
@@ -119,7 +119,7 @@ Lista de chaves e geradores: `crates/myhttp-core/src/faker.rs`, a única fonte p
 
 ## Histórico
 
-- O **Histórico** fica no trilho à esquerda. Ele guarda só envios reais; a simulação não entra.
+- O **Histórico** fica no trilho à esquerda. Ele guarda os envios.
 - Os registros ficam em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/history/`, um arquivo por workspace, com permissão `0600`. Sobrevivem ao fechar a janela. Sem diretório de dados, a seção avisa e nada é guardado.
 - Cada item mostra método, nome, status (ou a falha: DNS, conexão, proxy, TLS, tempo, redirecionamentos, tamanho, protocolo, requisição, envio ou cancelado), URL, hora, duração e ambiente.
 - Filtros por **Coleção**, **Método** e **Status** (**2xx**, **3xx**, **4xx**, **5xx** ou **Falha**). Eles se combinam.
@@ -135,11 +135,11 @@ Lista de chaves e geradores: `crates/myhttp-core/src/faker.rs`, a única fonte p
 - **Quebrar linhas** liga e desliga a quebra de linha. **Buscar** abre a busca no corpo. Enter vai à próxima ocorrência; os botões ↑ e ↓ andam pelas ocorrências, e **×** fecha.
 - Quando o texto está cortado, a tela avisa. Em JSON, o Formatado é que é cortado: use **Original** para o texto inteiro. Em texto, a busca cobre só a prévia: use **Salvar corpo…**.
 - **Copiar corpo** copia o texto inteiro do modo escolhido, com todos os blocos; em **Árvore**, copia o Formatado. Fica desligado em corpo binário. **Salvar corpo…** grava a resposta inteira, como foi recebida, com nome sugerido `resposta.json`, `resposta.txt` ou `resposta.bin`.
-- **Detalhes** mostra status, tamanho, versão HTTP e tempos. Em HTTP real, mostra também a URL final. Os cabeçalhos repetidos aparecem sempre. A **Requisição enviada** vem com segredos mascarados e JSON formatado. O que o transporte acrescenta (Host, Content-Length, cookies, proxy) não aparece.
+- **Detalhes** mostra status, tamanho, versão HTTP e tempos. Mostra também a URL final. Os cabeçalhos repetidos aparecem sempre. A **Requisição enviada** vem com segredos mascarados e JSON formatado. O que o transporte acrescenta (Host, Content-Length, cookies, proxy) não aparece.
 
 ## Rede
 
-- Na barra lateral, **Rede** abre a aba **Rede** (item **Proxy e cookies**). Ela vale para os envios em HTTP real deste workspace.
+- Na barra lateral, **Rede** abre a aba **Rede** (item **Proxy e cookies**). Ela vale para os envios deste workspace.
 - As preferências ficam em `${XDG_DATA_HOME:-$HOME/.local/share}/myhttp/rede/`, fora do workspace e das exportações, com permissão `0600`.
 - **Proxy HTTP**: **Endereço** (`http://host:porta`; vazio é sem proxy) e **Sem proxy para**. Endereço com usuário e senha é recusado. Variáveis como `HTTP_PROXY` não são lidas.
 - **Certificados**: **CA adicional**, **Certificado do cliente** e **Chave do cliente**, em PEM ou DER, com **Escolher…** e **Remover**. A chave não pode ter senha. Só os caminhos são guardados, e os arquivos são relidos a cada envio. Certificado e chave têm de vir juntos.
@@ -172,15 +172,15 @@ Lista de chaves e geradores: `crates/myhttp-core/src/faker.rs`, a única fonte p
 
 ## Limites conhecidos
 
-- Na simulação, nada sai do computador, e histórico e rede não são usados. O cofre também não é lido.
+- A janela não acessa a rede nem o cofre ao abrir: só o envio ou uma ação da pessoa faz isso.
 - Redirecionamentos não são seguidos: um 3xx aparece como recebido. Tempo limite total de 30 s e de 10 s para conectar; em **Multipart** e **Arquivo**, o total não vale e só o de conexão (10 s) conta. Resposta completa até 16 MiB; prévia na tela até 512 KiB.
 - Proxy com usuário e senha e chave protegida por senha não são suportados.
 - Fechar a janela avisa só sobre requisições, pastas, coleções, ambientes e troca de ambiente ativo. A aba **Rede** e a tela **OAuth 2** não avisam: o que não foi salvo nelas se perde. Na tela **OAuth 2**, trocar de configuração também perde o que foi digitado.
 - Depois do primeiro aviso, o segundo pedido fecha sem perguntar de novo, se nada for editado ou salvo no meio.
-- Fora da tela OAuth 2, segredos novos no cofre só são criados por **Guardar no cofre**, inclusive na simulação.
+- Fora da tela OAuth 2, segredos novos no cofre só são criados por **Guardar no cofre**.
 - Respostas mostram credenciais como vieram, sem mascarar.
 - Não há exportação de coleções. Corpos GraphQL, raw XML, HTML e JavaScript não são salvos nem enviados.
 - Mover o workspace deixa as preferências de rede para trás. Com duas janelas no mesmo workspace, a última gravação dessas preferências vence.
 - Fechar a janela durante um pedido OAuth pode deixar um token no cofre cujos dados não foram gravados no arquivo.
 - Se o cofre não gravar o token ou o segredo do cliente, ele fica só na memória até fechar o myhttp.
-- Se o arquivo de preferências de rede não puder ser lido (por exemplo, JSON quebrado), a aba **Rede** avisa ao abrir, e o envio real e a gravação ficam bloqueados. Um arquivo válido com configuração que não envia (por exemplo, proxy inválido editado à mão) também é avisado ao abrir; o envio real não sai, mas a gravação continua liberada.
+- Se o arquivo de preferências de rede não puder ser lido (por exemplo, JSON quebrado), a aba **Rede** avisa ao abrir, e o envio e a gravação ficam bloqueados. Um arquivo válido com configuração que não envia (por exemplo, proxy inválido editado à mão) também é avisado ao abrir; o envio não sai, mas a gravação continua liberada.

@@ -40,9 +40,11 @@ pub use scopes::{
 };
 pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef};
 pub use upload::{MultipartKind, MultipartRow, UploadPreview, UploadPreviewField, inspect_path};
+#[cfg(test)]
+pub use vault::test_vault;
 pub use vault::{
     FROM_VAULT, Prepared, SaveError, can_save, from_session, from_vault, replace_saved,
-    save_literal, save_session, shared_keyring, shared_vault, simulated_vault, system_vault,
+    save_literal, save_session, shared_keyring, shared_vault, system_vault,
 };
 
 /// Chaves deste programa nos campos `extra` do formato v2.

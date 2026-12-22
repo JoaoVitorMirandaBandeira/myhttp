@@ -32,13 +32,11 @@ pub enum SecretChange {
 }
 
 /// Valida a configuração e grava no cofre o que mudou. Devolve o que vai para o arquivo.
-///
-/// Sem `vault` (modo simulação), só passa o que não mexe em segredo nem em token.
 pub fn commit(
     previous: Option<&Profile>,
     mut profile: Profile,
     secret: SecretChange,
-    vault: Option<&SecretResolver>,
+    vault: &SecretResolver,
 ) -> Result<Profile, String> {
     profile.client_secret = previous.and_then(|previous| previous.client_secret.clone());
     profile.metadata =
@@ -62,18 +60,10 @@ pub fn commit(
         .validate()
         .map_err(|error| error.to_string())?;
     }
-    let vault = || {
-        vault.ok_or_else(|| {
-            "O modo simulação não usa o cofre. Troque para \"Modo: HTTP real\".".to_owned()
-        })
-    };
     // Os tokens saem antes de o segredo novo entrar, para não ir ao provedor antigo. Um token
-    // pode estar no cofre sem referência no arquivo, então o cofre é consultado mesmo sem
-    // tokens listados. Na simulação ele não é acessível: um órfão, se houver, fica lá.
+    // pode estar no cofre sem referência no arquivo, então ele é sempre consultado.
     if let Some(previous) = previous.filter(|previous| !previous.same_provider(&profile)) {
-        if previous.has_tokens() || vault().is_ok() {
-            forget(previous, vault()?)?;
-        }
+        forget(previous, vault)?;
         profile.metadata = TokenMetadata::default();
     }
     match secret {
@@ -81,7 +71,6 @@ pub fn commit(
         SecretChange::Set(value) => {
             let item = format!("{}.client", profile.id);
             let label = format!("myhttp OAuth 2 ({item})");
-            let vault = vault()?;
             let (reference, stored) = vault
                 .store_or_session(&item, &label, value.clone())
                 .map_err(|error| error.to_string())?;
@@ -95,7 +84,7 @@ pub fn commit(
         }
         SecretChange::Remove => {
             if let Some(reference) = profile.client_secret.take() {
-                vault()?
+                vault
                     .delete(&reference)
                     .map_err(|error| error.to_string())?;
             }

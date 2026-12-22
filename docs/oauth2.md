@@ -26,7 +26,7 @@ O servidor escuta em `127.0.0.1`, em porta livre ou configurada (padrão: `/call
 
 ## Na janela Rust
 
-A tela abre pelo botão "OAuth 2…" da aba Autorização. As configurações ficam em `desktop_oauth`, no arquivo do workspace, com as referências do cofre e os metadados; o segredo do cliente vai para `<id>.client`. A requisição usa o token como Bearer por `myhttp-secret://keyring/<id>.access`. Obter, renovar e esquecer exigem o modo HTTP real. Trocar fluxo, endpoints ou client ID apaga os tokens.
+A tela abre pelo botão "OAuth 2…" da aba Autorização. As configurações ficam em `desktop_oauth`, no arquivo do workspace, com as referências do cofre e os metadados; o segredo do cliente vai para `<id>.client`. A requisição usa o token como Bearer por `myhttp-secret://keyring/<id>.access`. Obter e renovar usam o cofre e a rede; esquecer tokens usa só o cofre. Trocar fluxo, endpoints ou client ID apaga os tokens.
 
 - O envio não renova o token: use "Renovar".
 - Não há exclusão de uma configuração.
