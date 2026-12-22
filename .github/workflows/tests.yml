@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Instalar dependências do sistema
-        run: sudo apt-get update && sudo apt-get install -y curl python3-gi gir1.2-gtk-4.0 xvfb xauth dbus-daemon
+        run: sudo apt-get update && sudo apt-get install -y curl python3-gi gir1.2-gtk-4.0 xvfb xauth dbus-daemon time
       - name: Rodar testes
         run: xvfb-run -a dbus-run-session -- /usr/bin/python3 -m unittest discover -s tests -v
       - name: Conferir a versão do launcher
@@ -27,6 +27,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Instalar dependências do sistema
+        run: sudo apt-get update && sudo apt-get install -y time
       - name: Usar Rust estável
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Formatação
@@ -35,3 +37,38 @@ jobs:
         run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - name: Testes Rust
         run: cargo +stable test --locked --workspace
+      - name: Compilar motor em release
+        run: cargo +stable build --locked --release -p myhttp-engine
+      - name: Smoke test do motor
+        run: /usr/bin/python3 tools/smoke.py target/release/myhttp-engine evidence
+      - name: Evidência do cancelamento
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo +stable test --locked -p myhttp-transport --test transport timeout_and_cancellation_pre_and_mid_flight -- --nocapture 2>&1 | tee evidence/cancelamento.txt
+      - name: Referência de desempenho
+        run: /usr/bin/python3 tools/benchmark.py target/release/myhttp-engine --json evidence/benchmark.json --markdown evidence/benchmark.md
+      - name: Publicar evidências
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidencias-rust
+          path: evidence
+
+  desktop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar dependências do sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libx11-dev libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+      - name: Usar Rust estável
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Formatação do protótipo
+        run: cargo +stable fmt --manifest-path prototypes/desktop/Cargo.toml --check
+      - name: Clippy do protótipo
+        run: cargo +stable clippy --locked --manifest-path prototypes/desktop/Cargo.toml --all-targets -- -D warnings
+      - name: Testes do protótipo
+        run: cargo +stable test --locked --manifest-path prototypes/desktop/Cargo.toml

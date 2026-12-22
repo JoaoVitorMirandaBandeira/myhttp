@@ -37,7 +37,7 @@ A primeira versão cobre HTTP e HTTPS, cabeçalhos, parâmetros, corpo JSON/text
 
 ## Desenvolvimento
 
-O [estudo de mercado](docs/pesquisa-de-mercado.md) reúne as referências de Postman, Insomnia, Bruno e OpenAPI. O [backlog](docs/backlog.md) detalha prioridades, dependências e critérios de aceite. A [arquitetura](docs/arquitetura-rust.md) descreve a migração. A [especificação de design](docs/design/workspace.md) define a nova área de trabalho.
+O [estudo de mercado](docs/pesquisa-de-mercado.md) reúne as referências de Postman, Insomnia, Bruno e OpenAPI. O [backlog](docs/backlog.md) detalha prioridades, dependências e critérios de aceite. A [arquitetura](docs/arquitetura-rust.md) descreve a migração. A [referência de desempenho](docs/desempenho.md) registra os comandos de smoke e benchmark do motor. A [especificação de design](docs/design/workspace.md) define a nova área de trabalho.
 
 ### Protótipo de layout em Rust
 
@@ -70,6 +70,17 @@ cargo test --workspace --locked
 cargo run --locked -p myhttp-engine -- \
   --workspace crates/myhttp-core/tests/fixtures/workspace-v1.json check request
 ```
+
+Para guardar as evidências do smoke test e medir o motor em release:
+
+```sh
+cargo build --locked --release -p myhttp-engine
+/usr/bin/python3 tools/smoke.py target/release/myhttp-engine evidence
+/usr/bin/python3 tools/benchmark.py target/release/myhttp-engine \
+  --json evidence/benchmark.json --markdown evidence/benchmark.md
+```
+
+O smoke test usa um servidor efêmero em loopback e grava `evidence/smoke.json`. O benchmark e os limites da medição estão descritos em [docs/desempenho.md](docs/desempenho.md).
 
 ### Migrar um workspace para v2
 
