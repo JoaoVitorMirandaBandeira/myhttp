@@ -1,6 +1,7 @@
 mod auth;
 mod auth_response;
 mod body;
+mod curl;
 mod demo;
 mod dialog;
 mod environments;
@@ -32,7 +33,7 @@ use gpui_kit::{
     base::Button,
     component::{
         IndexPath, TITLE_BAR_HEIGHT, TitleBar,
-        input::{Escape as InputEscape, Input, InputEvent, InputState},
+        input::{Escape as InputEscape, Input, InputEvent, InputState, Paste as InputPaste},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         select::{Select, SelectEvent, SelectItem, SelectState},
         tooltip::Tooltip,
@@ -317,6 +318,8 @@ struct Draft {
     removed: bool,
     /// Por que a edição não está guardada como rascunho.
     draft_notice: Option<String>,
+    /// Avisos ou erro da última colagem ou cópia de cURL.
+    curl_notice: Vec<String>,
     _name_subscription: Subscription,
     method: HttpMethod,
     method_select: MethodSelectState,
@@ -454,6 +457,7 @@ impl Draft {
             edited: false,
             removed: false,
             draft_notice: None,
+            curl_notice: Vec::new(),
             _name_subscription: name_subscription,
             method,
             method_select,
@@ -1661,6 +1665,21 @@ impl Workbench {
                     )
                     .child(div().flex_1())
                     .child(
+                        action("copy-curl")
+                            .accessibility_label("Copiar como cURL")
+                            .h(px(30.))
+                            .px(px(14.))
+                            .gap(px(6.))
+                            .flex_none()
+                            .border_1()
+                            .border_color(rgb(BORDER_STRONG))
+                            .child(Icon::new(IconName::Copy).size(px(14.)))
+                            .child("Copiar como cURL")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy_curl(request_id, window, cx);
+                            })),
+                    )
+                    .child(
                         action("save-request")
                             .accessibility_label(save_label)
                             .h(px(30.))
@@ -1787,6 +1806,14 @@ impl Workbench {
                                     .relative()
                                     .overflow_hidden()
                                     .font_family(MONO)
+                                    // Antes do campo, que juntaria as linhas do comando.
+                                    .capture_action(cx.listener(
+                                        move |this, _: &InputPaste, window, cx| {
+                                            if this.paste_curl(request_id, window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
                                     .when(styled_url, |url| {
                                         url.child(
                                             div()
@@ -1862,6 +1889,7 @@ impl Workbench {
                         .child(notice),
                 )
             })
+            .children(self.curl_notice(request_id, cx))
             .when_some(draft.method_error.clone(), |bar, error| {
                 bar.child(
                     div()
@@ -2054,6 +2082,9 @@ impl Render for Workbench {
         let has_draft_notice = self
             .current_request()
             .is_some_and(|id| self.drafts[id].draft_notice.is_some());
+        let curl_lines = self
+            .current_request()
+            .map_or(0, |id| self.drafts[id].curl_notice.len());
         // Como no banner: a margem do bloco e uma linha por aviso do histórico.
         let history_height = match self
             .current_request()
@@ -2065,7 +2096,8 @@ impl Render for Workbench {
         let extra = px(24.
             * (usize::from(missing_url)
                 + usize::from(has_method_error)
-                + usize::from(has_draft_notice)) as f32
+                + usize::from(has_draft_notice)
+                + curl_lines) as f32
             + banner_height
             + history_height);
         let title_height = if client_decorated {
