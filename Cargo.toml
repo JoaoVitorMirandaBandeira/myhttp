@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/myhttp-core", "crates/myhttp-secrets", "crates/myhttp-transport", "crates/myhttp-engine", "crates/myhttp-oauth"]
+members = ["crates/myhttp-core", "crates/myhttp-secrets", "crates/myhttp-transport", "crates/myhttp-engine", "crates/myhttp-oauth", "crates/myhttp-history"]
 resolver = "3"
 
 [workspace.package]
