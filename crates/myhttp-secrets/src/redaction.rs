@@ -75,7 +75,7 @@ fn redact_sensitive_header_value(name: &str, value: &str) -> String {
 
 /// Identifica nomes de variáveis que costumam armazenar credenciais ou tokens.
 pub fn is_sensitive_variable_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
+    let lower = name.trim().to_ascii_lowercase().replace('-', "_");
     const PATTERNS: [&str; 14] = [
         "token",
         "secret",
@@ -211,7 +211,11 @@ pub(crate) fn draft_rule_names(
 ) -> Vec<String> {
     let id = draft.get("collection_id").and_then(Value::as_str);
     let known = id.is_some() && collections.iter().any(|c| c["id"].as_str() == id);
-    let request_id = draft["request"]["id"].as_str().filter(|id| !id.is_empty());
+    let request_id = draft
+        .get("request")
+        .and_then(|request| request.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
     let moved = known
         && request_id.is_some_and(|request_id| {
             collections
@@ -303,25 +307,23 @@ fn sanitize_document(
                                 let location = format!("{location}.{name}");
                                 let sensitive = is_sensitive_variable_name(name)
                                     || secret_names.iter().any(|secret| secret == name);
-                                sanitize_value(variable, sensitive, &location, export);
-                                // Uma URL guardada em variável também pode levar credenciais.
-                                if let Value::String(text) = variable
-                                    && SecretRef::parse(text).is_err()
-                                    && is_url_value(text)
-                                {
-                                    *text = sanitize_url(
-                                        text.as_str(),
-                                        &names.query,
-                                        &location,
-                                        export,
-                                    );
-                                }
+                                sanitize_variable(
+                                    variable,
+                                    sensitive,
+                                    &names.query,
+                                    &location,
+                                    export,
+                                );
                             }
                         }
                     }
-                    "desktop_disabled_variables" => {
-                        sanitize_disabled_variables(value, &location, export)
-                    }
+                    "desktop_disabled_variables" => sanitize_disabled_variables(
+                        value,
+                        &names.query,
+                        &location,
+                        export,
+                        secret_names,
+                    ),
                     "requests" if !request_names.is_empty() => {
                         let requests = value.as_array_mut().into_iter().flatten();
                         for (index, (request, names)) in
@@ -359,8 +361,32 @@ fn sanitize_document(
     }
 }
 
+/// Esvazia valores sensíveis e limpa URLs de uma variável.
+fn sanitize_variable(
+    variable: &mut Value,
+    sensitive: bool,
+    auth_names: &[String],
+    location: &str,
+    export: &mut SanitizedExport,
+) {
+    sanitize_value(variable, sensitive, location, export);
+    // Uma URL guardada em variável também pode levar credenciais.
+    if let Value::String(text) = variable
+        && SecretRef::parse(text).is_err()
+        && is_url_value(text)
+    {
+        *text = sanitize_url(text.as_str(), auth_names, location, export);
+    }
+}
+
 /// Esvazia o valor de variáveis desativadas marcadas como secretas ou com nome sensível.
-fn sanitize_disabled_variables(value: &mut Value, location: &str, export: &mut SanitizedExport) {
+fn sanitize_disabled_variables(
+    value: &mut Value,
+    auth_names: &[String],
+    location: &str,
+    export: &mut SanitizedExport,
+    secret_names: &[String],
+) {
     let Some(entries) = value.as_array_mut() else {
         return;
     };
@@ -372,10 +398,13 @@ fn sanitize_disabled_variables(value: &mut Value, location: &str, export: &mut S
             || fields
                 .get("name")
                 .and_then(Value::as_str)
-                .is_some_and(is_sensitive_variable_name);
+                .is_some_and(|name| {
+                    is_sensitive_variable_name(name)
+                        || secret_names.iter().any(|secret| secret == name)
+                });
         if let Some(value) = fields.get_mut("value") {
             let location = format!("{location}[{index}].value");
-            sanitize_value(value, sensitive, &location, export);
+            sanitize_variable(value, sensitive, auth_names, &location, export);
         }
     }
 }
@@ -443,9 +472,11 @@ fn is_url_value(value: &str) -> bool {
     value.split_once("://").is_some_and(|(scheme, rest)| {
         !scheme.is_empty()
             && !rest.is_empty()
-            && !scheme.contains(|character: char| {
-                character.is_whitespace() || matches!(character, '/' | '?' | '#')
-            })
+            && (is_only_variables(scheme)
+                || (scheme.starts_with(|character: char| character.is_ascii_alphabetic())
+                    && scheme.chars().all(|character| {
+                        character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+                    })))
     })
 }
 
