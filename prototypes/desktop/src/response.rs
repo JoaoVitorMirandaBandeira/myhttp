@@ -3,7 +3,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use gpui_kit::component::Sizable;
+use gpui_kit::component::{Sizable, window_paddings};
 use gpui_kit::{component::spinner::Spinner, prelude::*, *};
 use myhttp_transport::CancelHandle;
 
@@ -205,7 +205,31 @@ impl Workbench {
             _task: task,
             cancel,
         });
+        self.reveal_response_in_narrow_window(window);
         cx.notify();
+    }
+
+    /// Em janela baixa, a área central rola e a resposta pode ficar abaixo da dobra.
+    /// Ao iniciar um envio, traz o cabeçalho da resposta para a vista.
+    fn reveal_response_in_narrow_window(&self, window: &Window) {
+        let padding = window_paddings(window);
+        let width = window.viewport_size().width - padding.left - padding.right;
+        if width >= px(crate::NARROW_WIDTH) {
+            return;
+        }
+        let scroll = &self.workbench_scroll;
+        let max_offset = scroll.max_offset().y;
+        if max_offset <= px(0.) {
+            return;
+        }
+        let Some(top) = self.response_top.get() else {
+            return;
+        };
+        let offset = scroll.offset();
+        let Some(target) = reveal_offset_y(top, scroll.bounds(), offset.y, max_offset) else {
+            return;
+        };
+        scroll.set_offset(point(offset.x, target));
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -245,7 +269,20 @@ impl Workbench {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Resposta"),
         );
-        let mut panel = div().size_full().min_h_0().min_w_0().flex().flex_col();
+        let response_top = self.response_top.clone();
+        let mut panel = div()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                canvas(
+                    move |bounds, _, _| response_top.set(Some(bounds.top())),
+                    |_, _, _, _| {},
+                )
+                .h(px(0.)),
+            );
         if let ResponseState::Complete(exchange, auth, inspection) = &draft.response {
             heading = heading
                 .child(
@@ -406,6 +443,21 @@ impl Workbench {
     }
 }
 
+/// Calcula o novo deslocamento vertical para deixar o cabeçalho da resposta à vista.
+/// `response_top` está em coordenadas da janela e já inclui o deslocamento atual;
+/// `viewport` é a área rolável, também em coordenadas da janela.
+fn reveal_offset_y(
+    response_top: Pixels,
+    viewport: Bounds<Pixels>,
+    offset_y: Pixels,
+    max_offset: Pixels,
+) -> Option<Pixels> {
+    if response_top >= viewport.top() && response_top + px(41.) <= viewport.bottom() {
+        return None;
+    }
+    Some((offset_y + viewport.top() - response_top).clamp(-max_offset, px(0.)))
+}
+
 fn auth_banner(
     auth: &AuthContext,
     environment: Option<usize>,
@@ -510,4 +562,47 @@ fn response_message(
             )
         })
         .child(div().text_color(rgb(TEXT_MUTED)).child(detail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reveal_offset_y;
+    use gpui_kit::{Bounds, Pixels, point, px, size};
+
+    fn viewport() -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(100.)), size(px(400.), px(300.)))
+    }
+
+    #[test]
+    fn sem_rolagem_rola_ate_a_resposta() {
+        assert_eq!(
+            reveal_offset_y(px(450.), viewport(), px(0.), px(1000.)),
+            Some(px(-350.))
+        );
+    }
+
+    #[test]
+    fn ja_rolado_com_a_resposta_a_vista_nao_mexe() {
+        assert_eq!(
+            reveal_offset_y(px(150.), viewport(), px(-350.), px(1000.)),
+            None
+        );
+    }
+
+    #[test]
+    fn rolado_pela_metade_corrige_o_alvo_pelo_deslocamento() {
+        // Conteúdo a 700 px; com -300 px de rolagem, o topo aparece a 400 px na janela.
+        assert_eq!(
+            reveal_offset_y(px(400.), viewport(), px(-300.), px(1000.)),
+            Some(px(-600.))
+        );
+    }
+
+    #[test]
+    fn limite_no_fim() {
+        assert_eq!(
+            reveal_offset_y(px(800.), viewport(), px(-100.), px(500.)),
+            Some(px(-500.))
+        );
+    }
 }

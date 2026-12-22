@@ -619,6 +619,11 @@ struct Workbench {
     scopes: Vec<ScopeTab>,
     open_tabs: Vec<TabKey>,
     tab_scroll: ScrollHandle,
+    /// Rolagem da área central da requisição.
+    workbench_scroll: ScrollHandle,
+    /// Topo do painel de resposta no último quadro, em coordenadas da janela
+    /// (já incluem o deslocamento da rolagem).
+    response_top: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
     active: Option<TabKey>,
     environments: Vec<Environment>,
     active_environment: Option<usize>,
@@ -725,6 +730,8 @@ impl Workbench {
             scopes: Vec::new(),
             open_tabs: Vec::new(),
             tab_scroll: ScrollHandle::new(),
+            workbench_scroll: ScrollHandle::new(),
+            response_top: std::rc::Rc::new(std::cell::Cell::new(None)),
             active: None,
             environments,
             active_environment,
@@ -2383,6 +2390,7 @@ impl Render for Workbench {
                                     .min_w_0()
                                     .min_h_0()
                                     .overflow_y_scroll()
+                                    .track_scroll(&self.workbench_scroll)
                                     .child(self.request_bar(window, narrow, available, cx))
                                     .child(
                                         div()
