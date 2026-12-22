@@ -1350,6 +1350,143 @@ def capture_stage(session, evidence_dir, stages, prefix, name, action):
     })
 
 
+def _workspace_requests(document):
+    return [
+        request
+        for collection in document.get("collections", [])
+        if isinstance(collection, dict)
+        for request in collection.get("requests", [])
+        if isinstance(request, dict)
+    ]
+
+
+def _verify_import_workspace(original_document, document):
+    original_requests = _workspace_requests(original_document)
+    saved_requests = _workspace_requests(document)
+    saved_by_id = {request.get("id"): request for request in saved_requests}
+    for request in original_requests:
+        request_id = request.get("id")
+        if saved_by_id.get(request_id) != request:
+            raise RuntimeError(
+                f"A importação alterou ou removeu a requisição original {request_id!r} "
+                "do desktop.json."
+            )
+    added = len(saved_requests) - len(original_requests)
+    if added != 1:
+        raise RuntimeError(
+            "A importação deveria acrescentar exatamente uma requisição nova ao "
+            f"desktop.json, mas acrescentou {added} "
+            f"({len(saved_requests)} requisições no total)."
+        )
+
+
+def _verify_v1_preserved(original_document, document):
+    saved_collections = {
+        collection.get("id"): collection
+        for collection in document.get("collections", [])
+        if isinstance(collection, dict)
+    }
+    for collection in original_document.get("collections", []):
+        collection_id = collection.get("id")
+        saved_collection = saved_collections.get(collection_id)
+        if saved_collection is None:
+            raise RuntimeError(
+                f"A coleção {collection_id!r} do workspace v1 não está no v2 salvo."
+            )
+        without_requests = {
+            key: value for key, value in collection.items() if key != "requests"
+        }
+        saved_without_requests = {
+            key: value for key, value in saved_collection.items() if key != "requests"
+        }
+        if saved_without_requests != without_requests:
+            raise RuntimeError(
+                f"A coleção {collection_id!r} do workspace v1 mudou no v2 salvo."
+            )
+        saved_requests = {
+            request.get("id"): request
+            for request in saved_collection.get("requests", [])
+            if isinstance(request, dict)
+        }
+        for request in collection.get("requests", []):
+            request_id = request.get("id")
+            if saved_requests.get(request_id) != request:
+                raise RuntimeError(
+                    f"A requisição {request_id!r} do workspace v1 não está intacta no v2 salvo."
+                )
+    saved_environments = {
+        environment.get("id"): environment
+        for environment in document.get("environments", [])
+        if isinstance(environment, dict)
+    }
+    for environment in original_document.get("environments", []):
+        environment_id = environment.get("id")
+        if saved_environments.get(environment_id) != environment:
+            raise RuntimeError(
+                f"O ambiente {environment_id!r} do workspace v1 não está intacto no v2 salvo."
+            )
+    if document.get("active_environment") != original_document.get("active_environment"):
+        raise RuntimeError("O ambiente ativo do workspace v1 mudou no v2 salvo.")
+
+
+def _press_ctrl_s_and_verify_loaded(
+    session, workspace_path, before, expected_requests, timeout_s=None
+):
+    """Pressiona Ctrl+S e exige que a cópia seja regravada com as requisições originais."""
+    timeout_s = KEYBOARD_SAVE_TIMEOUT_S if timeout_s is None else timeout_s
+    session.focus_window()
+    session.press("ctrl+s")
+    deadline = time.perf_counter() + timeout_s
+    last = None
+    while time.perf_counter() < deadline:
+        session.check_alive("salvar a cópia do workspace")
+        try:
+            meta = workspace_path.lstat()
+            content = workspace_path.read_bytes()
+            rewritten = (
+                meta.st_ino != before[2]
+                or meta.st_mtime_ns != before[3]
+                or content != before[0]
+            )
+            if rewritten:
+                if expected_requests is None:
+                    raise RuntimeError(
+                        "Ctrl+S regravou a cópia de um workspace original sem JSON válido."
+                    )
+                try:
+                    document = json.loads(content.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as error:
+                    raise RuntimeError(
+                        f"Ctrl+S regravou a cópia do workspace com JSON inválido: {error}."
+                    ) from error
+                saved_by_id = {
+                    request.get("id"): request
+                    for request in _workspace_requests(document)
+                }
+                missing = [
+                    request.get("id")
+                    for request in expected_requests
+                    if saved_by_id.get(request.get("id")) != request
+                ]
+                if missing:
+                    raise RuntimeError(
+                        "A janela carregou o workspace incompleto: após Ctrl+S a cópia "
+                        f"perdeu ou alterou as requisições originais {missing!r}."
+                    )
+                return {
+                    "workspace_rewritten": True,
+                    "original_requests_preserved": True,
+                }
+            last = "arquivo ainda sem alteração"
+        except OSError as error:
+            last = str(error)
+        time.sleep(POLL_INTERVAL_S)
+    raise RuntimeError(
+        "O workspace não foi carregado pela janela: Ctrl+S não regravou a cópia em "
+        f"{timeout_s:g}s (último estado: {last!r})."
+    )
+
+
 def run_import(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
     evidence_dir.mkdir(parents=True, exist_ok=True)
     require = getattr(driver, "require_keyboard", None)
@@ -1363,7 +1500,8 @@ def run_import(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
         with tempfile.TemporaryDirectory(prefix="myhttp-importar-") as temp_dir:
             root = Path(temp_dir)
             ws_path = root / "desktop.json"
-            write_private_json(ws_path, make_keyboard_workspace())
+            original_document = make_keyboard_workspace()
+            write_private_json(ws_path, original_document)
             with driver.open_keyboard_session(binary, ws_path, root, scale=1, timeout_s=timeout_s) as session:
                 def window_stage():
                     session.focus_window()
@@ -1441,6 +1579,7 @@ def run_import(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
                                     if request.get(field) != expected
                                 }
                                 if not mismatches:
+                                    _verify_import_workspace(original_document, document)
                                     return {
                                         "imported": {field: request.get(field) for field in IMPORT_FIELD_NAMES},
                                         "request_id": request.get("id"),
@@ -1449,6 +1588,8 @@ def run_import(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
                                             for collection in document.get("collections", [])
                                         ),
                                         "desktop_version": document.get("version"),
+                                        "original_requests_unchanged": True,
+                                        "new_requests": 1,
                                     }
                                 last = mismatches
                             else:
@@ -1477,13 +1618,29 @@ def run_open(driver, binary, workspace_path, evidence_dir, timeout_s=DEFAULT_TIM
             raise RuntimeError(f"Workspace para abrir não encontrado: {workspace_path}")
         workspace_path = Path(workspace_path)
         before = snapshot_file(workspace_path, workspace_path.parent)
+        try:
+            original_document = json.loads(before[0].decode("utf-8"))
+            expected_requests = _workspace_requests(original_document)
+        except (UnicodeDecodeError, ValueError, TypeError):
+            expected_requests = None
         with tempfile.TemporaryDirectory(prefix="myhttp-abrir-") as temp_dir:
+            root = Path(temp_dir)
             measured = driver.open_window(
-                binary, workspace_path, Path(temp_dir),
+                binary, workspace_path, root,
                 screenshot_path=shot,
                 diagnostic_screenshot_path=evidence_dir / "falha-abertura-janela.png",
                 timeout_s=timeout_s,
             )
+            copy_root = root / "copia"
+            copy_path = copy_root / "workspace.json"
+            write_private_bytes(copy_path, before[0])
+            copy_before = snapshot_file(copy_path, copy_root)
+            with driver.open_keyboard_session(
+                binary, copy_path, copy_root, scale=1, timeout_s=timeout_s
+            ) as session:
+                loaded = _press_ctrl_s_and_verify_loaded(
+                    session, copy_path, copy_before, expected_requests
+                )
         error = verify_file_unchanged(workspace_path, workspace_path.parent, before)
         details = {
             "screenshot": shot.name,
@@ -1491,6 +1648,7 @@ def run_open(driver, binary, workspace_path, evidence_dir, timeout_s=DEFAULT_TIM
             "window_id": measured.window_id,
             "title": measured.title,
             "workspace_unchanged": error is None,
+            **loaded,
         }
         if error is not None:
             details["error"] = error
@@ -1526,6 +1684,7 @@ def run_recover(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
             root = Path(temp_dir)
             ws_path = root / "workspace.json"
             original = (json.dumps(make_v1_workspace(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            original_document = json.loads(original.decode("utf-8"))
             write_private_bytes(ws_path, original)
             backup_path = Path(str(ws_path) + ".v1.bak")
             with driver.open_keyboard_session(binary, ws_path, root, scale=1, timeout_s=timeout_s) as session:
@@ -1552,11 +1711,15 @@ def run_recover(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
                                     raise RuntimeError("O backup .v1.bak não é igual ao workspace v1 original.")
                                 if mode & 0o077:
                                     raise RuntimeError(f"O backup .v1.bak tem permissão insegura {mode:04o}.")
+                                _verify_v1_preserved(original_document, document)
                                 return {
                                     "workspace_version_after": version,
                                     "backup_file": backup_path.name,
                                     "backup_equals_original": True,
                                     "backup_mode": f"{mode:04o}",
+                                    "v1_collection_preserved": True,
+                                    "v1_request_preserved": True,
+                                    "v1_environment_preserved": True,
                                 }
                             last = f"versão={version!r}, backup={backup_path.is_file()}"
                         except (OSError, ValueError, TypeError) as error:
@@ -1589,6 +1752,20 @@ def run_recover(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
                 restored = json.loads(after.decode("utf-8"))
                 if restored.get("version") != 1:
                     raise RuntimeError("O workspace restaurado não continua no formato v1.")
+                with tempfile.TemporaryDirectory(prefix="myhttp-restaurado-copia-") as copy_dir:
+                    copy_root = Path(copy_dir)
+                    copy_path = copy_root / "workspace.json"
+                    write_private_bytes(copy_path, original)
+                    copy_before = snapshot_file(copy_path, copy_root)
+                    with driver.open_keyboard_session(
+                        binary, copy_path, copy_root, scale=1, timeout_s=timeout_s
+                    ) as session:
+                        loaded = _press_ctrl_s_and_verify_loaded(
+                            session, copy_path, copy_before,
+                            _workspace_requests(original_document),
+                        )
+                if ws_path.read_bytes() != original:
+                    raise RuntimeError("O workspace v1 restaurado mudou durante a prova de carga.")
             except RuntimeError as error:
                 stages.append({
                     "stage": "restaurado-v1", "result": "failed",
@@ -1607,6 +1784,7 @@ def run_recover(driver, binary, evidence_dir, timeout_s=DEFAULT_TIMEOUT_S):
                     "workspace_version": 1,
                     "workspace_unchanged_after_open": True,
                     "workspace_equals_backup": True,
+                    **loaded,
                 },
             })
         return True, stages, None

@@ -14,11 +14,62 @@ import urllib.request
 from tools import smoke_desktop as sd
 
 
+class FakeOpenSession:
+    def __init__(self, driver, workspace_path, scale, timeout_s):
+        self.driver = driver
+        self.workspace_path = Path(workspace_path)
+        self.scale = scale
+        self.timeout_s = timeout_s
+        self.presses = []
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.closed = True
+        return False
+
+    def check_alive(self, _phase):
+        pass
+
+    def focus_window(self):
+        pass
+
+    def press(self, keystroke, pause_s=0.0):
+        self.presses.append(keystroke)
+        if keystroke != "ctrl+s":
+            return
+        try:
+            document = json.loads(self.workspace_path.read_text(encoding="utf-8"))
+        except ValueError:
+            return
+        if self.driver.mutate_open_save is not None:
+            self.driver.mutate_open_save(document)
+        sd.write_private_bytes(
+            self.workspace_path,
+            (json.dumps(document, ensure_ascii=False) + "\n").encode("utf-8"),
+        )
+
+    def measurement(self, screenshot_path=None):
+        shot_bytes = None
+        if screenshot_path is not None:
+            screenshot_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = sd.PNG_SIGNATURE + b"fake-png"
+            screenshot_path.write_bytes(payload)
+            shot_bytes = len(payload)
+        return sd.WindowMeasurement(
+            "0x330001", sd.EXPECTED_TITLE, 321.0, 220_000, 225_000, shot_bytes
+        )
+
+
 class FakeDriver:
     instances = []
 
-    def __init__(self, behavior=None):
-        self.behavior, self.entered, self.closed, self.calls = behavior, False, False, []
+    def __init__(self, behavior=None, mutate_open_save=None):
+        self.behavior, self.mutate_open_save = behavior, mutate_open_save
+        self.entered, self.closed, self.calls = False, False, []
+        self.open_sessions = []
         FakeDriver.instances.append(self)
 
     def __enter__(self):
@@ -28,6 +79,11 @@ class FakeDriver:
     def __exit__(self, *_exc):
         self.closed = True
         return False
+
+    def open_keyboard_session(self, binary, workspace_path, sandbox_dir, scale=1, timeout_s=sd.DEFAULT_TIMEOUT_S):
+        session = FakeOpenSession(self, workspace_path, scale, timeout_s)
+        self.open_sessions.append(session)
+        return session
 
     def open_window(self, binary, workspace_path, sandbox_dir, screenshot_path=None, diagnostic_screenshot_path=None, timeout_s=sd.DEFAULT_TIMEOUT_S):
         idx = len(self.calls)
@@ -199,6 +255,8 @@ class FakeCurlSession:
             self.document["collections"][0]["requests"].append(request)
             self.pasted = True
         elif keystroke == "ctrl+s" and self.pasted:
+            if self.driver.mutate_import_saved is not None:
+                self.driver.mutate_import_saved(self.document)
             sd.write_private_json(self.workspace_path, self.document)
 
     def type_text(self, text, delay_ms=sd.KEYBOARD_TYPE_DELAY_MS, pause_s=0.0):
@@ -215,9 +273,10 @@ class FakeCurlSession:
 
 
 class FakeImportDriver(FakeDriver):
-    def __init__(self, missing_clipboard=False):
+    def __init__(self, missing_clipboard=False, mutate_import_saved=None):
         super().__init__()
         self.missing_clipboard = missing_clipboard
+        self.mutate_import_saved = mutate_import_saved
         self.required_keyboard = 0
         self.required_clipboard = 0
         self.clipboard = None
@@ -241,9 +300,11 @@ class FakeImportDriver(FakeDriver):
 
 
 class FakeRecoverSession:
-    def __init__(self, workspace_path, corrupt_backup=False):
+    def __init__(self, workspace_path, corrupt_backup=False, mutate_migrated=None, block_save=False):
         self.workspace_path = Path(workspace_path)
         self.corrupt_backup = corrupt_backup
+        self.mutate_migrated = mutate_migrated
+        self.block_save = block_save
         self.frame_byte = 0x21
         self.window_id = "0x320001"
         self.title = sd.EXPECTED_TITLE
@@ -269,12 +330,16 @@ class FakeRecoverSession:
     def press(self, keystroke, pause_s=0.0):
         self._advance()
         if keystroke == "ctrl+s":
+            if self.block_save:
+                return
             original = self.workspace_path.read_bytes()
             backup = Path(str(self.workspace_path) + ".v1.bak")
             payload = original + b"corrompido" if self.corrupt_backup else original
             sd.write_private_bytes(backup, payload)
             document = json.loads(original.decode("utf-8"))
             document["version"] = 2
+            if self.mutate_migrated is not None:
+                self.mutate_migrated(document)
             sd.write_private_json(self.workspace_path, document)
             self.saved = True
 
@@ -292,9 +357,11 @@ class FakeRecoverSession:
 
 
 class FakeRecoverDriver(FakeDriver):
-    def __init__(self, corrupt_backup=False):
+    def __init__(self, corrupt_backup=False, mutate_migrated=None, block_restored_save=False):
         super().__init__()
         self.corrupt_backup = corrupt_backup
+        self.mutate_migrated = mutate_migrated
+        self.block_restored_save = block_restored_save
         self.required_keyboard = 0
         self.sessions = []
 
@@ -302,7 +369,11 @@ class FakeRecoverDriver(FakeDriver):
         self.required_keyboard += 1
 
     def open_keyboard_session(self, binary, workspace_path, sandbox_dir, scale=1, timeout_s=sd.DEFAULT_TIMEOUT_S):
-        session = FakeRecoverSession(workspace_path, corrupt_backup=self.corrupt_backup)
+        block_save = self.block_restored_save and bool(self.sessions)
+        session = FakeRecoverSession(
+            workspace_path, corrupt_backup=self.corrupt_backup,
+            mutate_migrated=self.mutate_migrated, block_save=block_save,
+        )
         self.sessions.append(session)
         return session
 
@@ -640,6 +711,42 @@ class SuiteTests(unittest.TestCase):
             self.assertEqual(stages["salvo"]["details"]["imported"], sd.IMPORT_EXPECTED)
             self.assertEqual(stages["salvo"]["details"]["request_count"], 4)
             self.assertEqual(stages["salvo"]["details"]["desktop_version"], 2)
+            self.assertTrue(stages["salvo"]["details"]["original_requests_unchanged"])
+            self.assertEqual(stages["salvo"]["details"]["new_requests"], 1)
+
+    def test_import_mode_fails_if_original_request_changes(self):
+        def damage(document):
+            document["collections"][0]["requests"][0]["url"] = "http://127.0.0.1:9/quebrada"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            driver = FakeImportDriver(mutate_import_saved=damage)
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(["import", str(self._dummy_binary(root)), str(evidence)], lambda: driver)
+            self.assertEqual(code, 1)
+            report = json.loads((evidence / "importar-desktop.json").read_text(encoding="utf-8"))
+            self.assertFalse(report["success"])
+            self.assertIn("request-1", report["error"])
+            stages = {s["stage"]: s for s in report["stages"]}
+            self.assertEqual(stages["salvo"]["result"], "failed")
+
+    def test_import_mode_fails_if_more_than_one_new_request_is_added(self):
+        def add_extra(document):
+            extra = json.loads(json.dumps(document["collections"][0]["requests"][0]))
+            extra.update({"id": "extra-1", "url": "http://127.0.0.1:9/extra"})
+            document["collections"][0]["requests"].append(extra)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            driver = FakeImportDriver(mutate_import_saved=add_extra)
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(["import", str(self._dummy_binary(root)), str(evidence)], lambda: driver)
+            self.assertEqual(code, 1)
+            report = json.loads((evidence / "importar-desktop.json").read_text(encoding="utf-8"))
+            self.assertFalse(report["success"])
+            self.assertIn("exatamente uma", report["error"])
+            stages = {s["stage"]: s for s in report["stages"]}
+            self.assertEqual(stages["salvo"]["result"], "failed")
 
     def test_import_mode_reports_missing_clipboard_tool(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -672,8 +779,13 @@ class SuiteTests(unittest.TestCase):
             self.assertTrue(stages["salvo-v2"]["details"]["backup_equals_original"])
             self.assertEqual(stages["salvo-v2"]["details"]["workspace_version_after"], 2)
             self.assertEqual(stages["salvo-v2"]["details"]["backup_mode"], "0600")
+            self.assertTrue(stages["salvo-v2"]["details"]["v1_collection_preserved"])
+            self.assertTrue(stages["salvo-v2"]["details"]["v1_request_preserved"])
+            self.assertTrue(stages["salvo-v2"]["details"]["v1_environment_preserved"])
             self.assertEqual(stages["restaurado-v1"]["details"]["workspace_version"], 1)
             self.assertTrue(stages["restaurado-v1"]["details"]["workspace_equals_backup"])
+            self.assertTrue(stages["restaurado-v1"]["details"]["workspace_rewritten"])
+            self.assertTrue(stages["restaurado-v1"]["details"]["original_requests_preserved"])
             for stage in sd.RECOVER_STAGES:
                 shot = evidence / (
                     "recuperar-restaurado-v1.png" if stage == "restaurado-v1"
@@ -699,6 +811,44 @@ class SuiteTests(unittest.TestCase):
             self.assertEqual(stages["salvo-v2"]["result"], "failed")
             self.assertEqual(stages["restaurado-v1"]["result"], "skipped")
 
+    def test_recover_mode_fails_when_v2_drops_v1_collection_request_or_environment(self):
+        cases = (
+            ("requisição", lambda doc: doc["collections"][0]["requests"].clear(), "legacy-request"),
+            ("coleção", lambda doc: doc["collections"].clear(), "legacy-collection"),
+            ("ambiente", lambda doc: doc["environments"].clear(), "legacy-env"),
+        )
+        for label, mutate, expected in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+                driver = FakeRecoverDriver(mutate_migrated=mutate)
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    code = sd.main(["recover", str(self._dummy_binary(root)), str(evidence)], lambda: driver)
+                self.assertEqual(code, 1)
+                report = json.loads((evidence / "recuperar-desktop.json").read_text(encoding="utf-8"))
+                self.assertFalse(report["success"])
+                self.assertIn(expected, report["error"])
+                stages = {s["stage"]: s for s in report["stages"]}
+                self.assertEqual(stages["salvo-v2"]["result"], "failed")
+                self.assertEqual(stages["restaurado-v1"]["result"], "skipped")
+
+    def test_recover_mode_fails_when_restored_v1_copy_does_not_load(self):
+        original_timeout = sd.KEYBOARD_SAVE_TIMEOUT_S
+        sd.KEYBOARD_SAVE_TIMEOUT_S = 0.05
+        self.addCleanup(setattr, sd, "KEYBOARD_SAVE_TIMEOUT_S", original_timeout)
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            driver = FakeRecoverDriver(block_restored_save=True)
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(["recover", str(self._dummy_binary(root)), str(evidence)], lambda: driver)
+            self.assertEqual(code, 1)
+            self.assertTrue(driver.sessions and all(session.closed for session in driver.sessions))
+            report = json.loads((evidence / "recuperar-desktop.json").read_text(encoding="utf-8"))
+            self.assertFalse(report["success"])
+            self.assertIn("não regravou", report["error"])
+            stages = {s["stage"]: s for s in report["stages"]}
+            self.assertEqual(stages["salvo-v2"]["result"], "passed")
+            self.assertEqual(stages["restaurado-v1"]["result"], "failed")
+
     def test_open_mode_opens_existing_workspace_without_changing_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
@@ -720,6 +870,9 @@ class SuiteTests(unittest.TestCase):
             self.assertTrue(report["success"])
             self.assertEqual([s["stage"] for s in report["stages"]], list(sd.OPEN_STAGES))
             self.assertTrue(report["stages"][0]["details"]["workspace_unchanged"])
+            self.assertTrue(report["stages"][0]["details"]["workspace_rewritten"])
+            self.assertTrue(report["stages"][0]["details"]["original_requests_preserved"])
+            self.assertTrue(driver.open_sessions and driver.open_sessions[0].closed)
             self.assertEqual((evidence / "abertura-janela.png").read_bytes()[:8], sd.PNG_SIGNATURE)
 
     def test_open_mode_fails_if_workspace_changes_during_open(self):
@@ -741,6 +894,32 @@ class SuiteTests(unittest.TestCase):
             report = json.loads((evidence / "abertura-desktop.json").read_text(encoding="utf-8"))
             self.assertFalse(report["success"])
             self.assertIn("alterado", report["error"])
+            self.assertEqual(report["stages"][0]["result"], "failed")
+
+    def test_open_mode_fails_when_workspace_does_not_load_and_save_is_blocked(self):
+        original_timeout = sd.KEYBOARD_SAVE_TIMEOUT_S
+        sd.KEYBOARD_SAVE_TIMEOUT_S = 0.05
+        self.addCleanup(setattr, sd, "KEYBOARD_SAVE_TIMEOUT_S", original_timeout)
+        with tempfile.TemporaryDirectory() as directory:
+            root, evidence, err = Path(directory), Path(directory) / "evidence", io.StringIO()
+            workspace_dir = root / "ws"
+            workspace_dir.mkdir()
+            workspace = workspace_dir / "desktop.json"
+            sd.write_private_bytes(workspace, sd.CORRUPTED_BYTES)
+            original = workspace.read_bytes()
+            driver = FakeDriver()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = sd.main(
+                    ["open", str(self._dummy_binary(root)), str(evidence), "--workspace", str(workspace)],
+                    lambda: driver,
+                )
+            self.assertEqual(code, 1)
+            self.assertTrue(driver.entered and driver.closed)
+            self.assertEqual(workspace.read_bytes(), original)
+            self.assertTrue(driver.open_sessions and driver.open_sessions[0].closed)
+            report = json.loads((evidence / "abertura-desktop.json").read_text(encoding="utf-8"))
+            self.assertFalse(report["success"])
+            self.assertIn("não regravou", report["error"])
             self.assertEqual(report["stages"][0]["result"], "failed")
 
     def test_resolve_display_tools_does_not_require_xdotool(self):
