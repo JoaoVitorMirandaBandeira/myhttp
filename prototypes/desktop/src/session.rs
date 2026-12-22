@@ -47,11 +47,6 @@ impl CloseWarning {
     }
 }
 
-/// Uma aba de ambiente descartado não abre: quem a pede recebe o menu de ambientes.
-pub fn tab_opens(key: TabKey, removed: impl Fn(usize) -> bool) -> bool {
-    !matches!(key, TabKey::Environment(id) if removed(id))
-}
-
 impl Draft {
     /// O que a aba tem para salvar ou guardar.
     pub fn edit(&self, cx: &App) -> Result<Edit, String> {
@@ -437,17 +432,7 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseWarning, tab_opens};
-    use crate::TabKey;
-
-    #[test]
-    fn only_a_discarded_environment_refuses_its_tab() {
-        let discarded = |id: usize| id == 1;
-        assert!(!tab_opens(TabKey::Environment(1), discarded));
-        assert!(tab_opens(TabKey::Environment(0), discarded));
-        assert!(tab_opens(TabKey::Request(1), discarded));
-        assert!(tab_opens(TabKey::Scope(1), discarded));
-    }
+    use super::CloseWarning;
 
     #[test]
     fn closing_warns_only_when_something_would_be_lost() {

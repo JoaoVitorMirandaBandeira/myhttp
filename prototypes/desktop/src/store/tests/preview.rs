@@ -1,16 +1,10 @@
 //! Envio, inspeção e escopos.
 
-use std::time::Duration;
-
 use myhttp_secrets::{
     MapEnv, MemorySecretStore, SecretResolver, SecretStore, SecretValue, UnavailableStore,
 };
-use myhttp_transport::{HttpResponse, HttpVersion, ResponseTiming};
 
-use crate::{
-    auth_response::{contextualize, describe_auth},
-    demo::Exchange,
-};
+use crate::auth_response::masker;
 
 use super::{
     super::{
@@ -535,8 +529,9 @@ fn explicit_headers_and_parameters_lose_to_the_authentication_rule() {
         sent.request.url.query(),
         Some("token=%77%78%79%7a&token_curto=%78%79%7a&chave=abc")
     );
-    assert_eq!(sent.auth.kind, AuthType::ApiQuery);
-    assert_eq!(sent.auth.origin, "Requisição");
+    let rule = store.outgoing(&edit, &screen(&store)).ok().unwrap().auth;
+    assert_eq!(rule.kind, AuthType::ApiQuery);
+    assert_eq!(rule.origin, "Requisição");
     for value in ["abc", "xyz", "wxyz", "%77%78%79%7a"] {
         assert!(sent.credentials.iter().any(|candidate| candidate == value));
     }
@@ -637,7 +632,8 @@ fn unsaved_scopes_are_applied_to_what_is_sent() {
     screen.scopes.push((folder.clone(), form));
     let sent = store.prepare(&tab(&store, 0), &screen).ok().unwrap();
     assert_eq!(header(&sent.request, "authorization"), "Basic YW5hOnNlbmhh");
-    assert_eq!(sent.auth.origin, "Pasta Contas");
+    let rule = store.outgoing(&tab(&store, 0), &screen).ok().unwrap().auth;
+    assert_eq!(rule.origin, "Pasta Contas");
     for part in ["ana", "senha", "YW5hOnNlbmhh"] {
         assert!(sent.credentials.iter().any(|value| value == part));
     }
@@ -834,7 +830,7 @@ fn the_simulation_checks_the_reference_but_sends_a_placeholder() {
 }
 
 #[test]
-fn a_credential_from_the_vault_never_reaches_the_authentication_panel() {
+fn a_credential_from_the_vault_is_listed_for_masking() {
     let (_dir, store) = scoped();
     let mut screen = screen(&store);
     screen.environment.as_mut().unwrap().variables[0].value = KEY.into();
@@ -869,29 +865,14 @@ fn a_credential_from_the_vault_never_reaches_the_authentication_panel() {
         ),
     ] {
         let sent = send_with(&store, edit, &screen, &vault).ok().unwrap();
+        // O servidor devolve as credenciais do envio, em texto e em cabeçalho.
         let body = format!(r#"{{"message":"Recusado {echo}"}}"#);
-        let response = Exchange::from_http(HttpResponse {
-            status: 401,
-            reason: None,
-            version: HttpVersion::Http11,
-            final_url: sent.request.url.clone(),
-            redirects: Vec::new(),
-            headers: vec![("www-authenticate".into(), format!("Basic realm=\"{echo}\""))],
-            body: body.clone().into_bytes(),
-            content_type: None,
-            timing: ResponseTiming {
-                ttfb: Duration::ZERO,
-                total: Duration::ZERO,
-            },
-        });
-        let authorization = describe_auth(&sent.request, &sent.auth, &sent.redactor);
-        let context = contextualize(&response, &authorization, "Local", &sent.credentials).unwrap();
-        assert_eq!(context.message, Some(format!("Recusado {masked}")));
-        assert_eq!(context.challenges, [format!("Basic realm=\"{masked}\"")]);
-        assert!(!context.authorization.contains("valor-do"));
-        // O corpo recebido não muda.
-        assert_eq!(response.original, body);
-        assert_eq!(response.bytes.as_deref(), Some(body.as_bytes()));
+        let mask = masker(&sent.credentials);
+        assert_eq!(mask(&body), format!(r#"{{"message":"Recusado {masked}"}}"#));
+        assert_eq!(
+            mask(&format!("Basic realm=\"{echo}\"")),
+            format!("Basic realm=\"{masked}\"")
+        );
     }
 }
 
