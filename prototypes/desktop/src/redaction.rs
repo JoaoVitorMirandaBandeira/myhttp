@@ -1,6 +1,8 @@
 //! Retrato já mascarado da requisição enviada. A janela guarda só este retrato, nunca a
 //! requisição preparada nem as credenciais.
 
+use std::fmt;
+
 use http::header::{AUTHORIZATION, CONTENT_TYPE, PROXY_AUTHORIZATION};
 use myhttp_core::PreparedRequest;
 use serde_json::Value;
@@ -222,22 +224,46 @@ pub struct SentRequest {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// Valor real dos cabeçalhos mascarados, alinhado com `headers`. Só fica em memória.
+    unmasked_headers: Vec<Option<String>>,
     /// Ausente quando nada foi enviado no corpo.
     pub body: Option<String>,
     pub body_clipped: bool,
 }
 
+impl fmt::Debug for SentRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked = self
+            .unmasked_headers
+            .iter()
+            .filter(|value| value.is_some())
+            .count();
+        formatter
+            .debug_struct("SentRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &self.headers)
+            .field("masked_headers", &masked)
+            .field("body", &self.body)
+            .field("body_clipped", &self.body_clipped)
+            .finish()
+    }
+}
+
 impl SentRequest {
     pub fn new(request: &PreparedRequest, redactor: &Redactor) -> Self {
+        let mut unmasked_headers = Vec::with_capacity(request.headers.len());
         let headers = request
             .headers
             .iter()
             .map(|(name, value)| {
-                let text = String::from_utf8_lossy(value.as_bytes());
+                let text = String::from_utf8_lossy(value.as_bytes()).into_owned();
                 let authorization = *name == AUTHORIZATION || *name == PROXY_AUTHORIZATION;
+                let mut hidden = false;
                 let shown = if text.is_empty() {
                     String::new()
                 } else if value.is_sensitive() || sensitive_name(name.as_str()) {
+                    hidden = true;
                     match text
                         .split_once(' ')
                         .and_then(|(scheme, _)| known_scheme(scheme).filter(|_| authorization))
@@ -246,8 +272,11 @@ impl SentRequest {
                         None => MASK.to_owned(),
                     }
                 } else {
-                    redactor.text(&text)
+                    let shown = redactor.text(&text);
+                    hidden = shown != text;
+                    shown
                 };
+                unmasked_headers.push(hidden.then_some(text));
                 (name.as_str().to_owned(), shown)
             })
             .collect();
@@ -276,9 +305,17 @@ impl SentRequest {
             method: request.method.as_str().to_owned(),
             url: redactor.url(&request.url),
             headers,
+            unmasked_headers,
             body,
             body_clipped,
         }
+    }
+
+    /// Valor enviado de um cabeçalho que a resposta mostra mascarado.
+    pub fn revealable_header(&self, index: usize) -> Option<&str> {
+        self.unmasked_headers
+            .get(index)
+            .and_then(|value| value.as_deref())
     }
 }
 
@@ -360,6 +397,15 @@ mod tests {
                 ("accept".to_owned(), "application/json".to_owned()),
             ]
         );
+        // O valor real fica só para revelar na tela; o Debug continua mascarado.
+        assert_eq!(sent.revealable_header(0), Some("Bearer abcdef"));
+        assert_eq!(sent.revealable_header(1), Some("s=1"));
+        assert_eq!(sent.revealable_header(2), Some("valor/muito secreto"));
+        assert_eq!(sent.revealable_header(3), None);
+        let debug = format!("{sent:?}");
+        for secret in ["abcdef", "s=1", "valor/muito secreto"] {
+            assert!(!debug.contains(secret), "{secret}: {debug}");
+        }
         let body: Value = serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
         assert_eq!(
             body,
