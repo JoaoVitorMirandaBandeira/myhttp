@@ -88,6 +88,7 @@ fn transport_error(error: &TransportError) -> SendError {
         ErrorKind::InvalidRequest => "Requisição inválida",
         ErrorKind::Dns => "Falha de DNS",
         ErrorKind::Connect => "Falha de conexão",
+        ErrorKind::Proxy => "Falha de proxy",
         ErrorKind::Tls => "Falha de TLS",
         ErrorKind::Timeout => "Tempo limite excedido",
         ErrorKind::Cancelled => "Envio cancelado",

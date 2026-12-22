@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 myhttp-core = { path = "../myhttp-core" }
+base64.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
@@ -19,6 +20,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tower-service.workspace = true
 url.workspace = true
 
 [dev-dependencies]

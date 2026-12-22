@@ -1,13 +1,16 @@
+mod alert;
 mod client;
 mod config;
 mod error;
+mod proxy;
 mod response;
 mod runtime;
 
 pub use client::TransportClient;
 pub use config::{
-    CancelHandle, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_REDIRECTS,
-    DEFAULT_PREVIEW_BYTES, DEFAULT_TIMEOUT, RedirectPolicy, TlsOptions, TransportOptions,
+    CancelHandle, ClientIdentity, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_REDIRECTS, DEFAULT_PREVIEW_BYTES, DEFAULT_TIMEOUT, ProxyAuth, ProxyOptions,
+    RedirectPolicy, TlsOptions, TransportOptions,
 };
 pub use error::{ErrorKind, TransportError};
 pub use response::{HttpResponse, HttpVersion, RedirectHop, ResponsePreview, ResponseTiming};

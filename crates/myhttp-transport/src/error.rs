@@ -4,6 +4,9 @@ use std::io;
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::alert::received_alert;
+use crate::proxy::ProxyConnectError;
+
 /// Categoria estruturada de falha no transporte HTTP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -11,6 +14,7 @@ pub enum ErrorKind {
     InvalidRequest,
     Dns,
     Connect,
+    Proxy,
     Tls,
     Timeout,
     Cancelled,
@@ -25,6 +29,7 @@ impl ErrorKind {
             Self::InvalidRequest => "invalid_request",
             Self::Dns => "dns",
             Self::Connect => "connect",
+            Self::Proxy => "proxy",
             Self::Tls => "tls",
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
@@ -77,6 +82,14 @@ impl TransportError {
         Self::new(ErrorKind::Connect, message)
     }
 
+    pub fn proxy(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Proxy, message)
+    }
+
+    pub(crate) fn proxy_auth_refused() -> Self {
+        Self::proxy("Autenticação recusada pelo proxy HTTP (status 407).")
+    }
+
     pub fn tls(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Tls, message)
     }
@@ -108,9 +121,27 @@ impl TransportError {
     }
 }
 
-pub(crate) fn classify_client_error(error: &hyper_util::client::legacy::Error) -> TransportError {
+pub(crate) fn classify_client_error(
+    error: &hyper_util::client::legacy::Error,
+    via_http_proxy: bool,
+) -> TransportError {
+    // A requisição pode falhar só como "conexão encerrada": o motivo fica na conexão.
+    if let Some(alert) = error.connect_info().and_then(received_alert) {
+        return TransportError::tls(format!("Falha na verificação ou negociação TLS: {alert}"));
+    }
     if let Some(classified) = classify_error_chain(error) {
+        if via_http_proxy
+            && matches!(
+                classified.kind(),
+                ErrorKind::Connect | ErrorKind::Dns | ErrorKind::Protocol
+            )
+        {
+            return TransportError::proxy("Falha na comunicação com o servidor proxy HTTP.");
+        }
         return classified;
+    }
+    if via_http_proxy {
+        return TransportError::proxy("Não foi possível comunicar com o servidor proxy HTTP.");
     }
     if error.is_connect() {
         return TransportError::connect("Não foi possível conectar ao servidor de destino.");
@@ -134,6 +165,9 @@ pub(crate) fn classify_hyper_error(error: &hyper::Error) -> TransportError {
 fn classify_error_chain(root: &(dyn StdError + 'static)) -> Option<TransportError> {
     let mut current: Option<&(dyn StdError + 'static)> = Some(root);
     while let Some(err) = current {
+        if let Some(proxy_err) = err.downcast_ref::<ProxyConnectError>() {
+            return Some(proxy_err.to_transport_error());
+        }
         if let Some(tls) = err.downcast_ref::<rustls::Error>() {
             return Some(TransportError::tls(format!(
                 "Falha na verificação ou negociação TLS: {tls}"
@@ -149,7 +183,15 @@ fn classify_error_chain(root: &(dyn StdError + 'static)) -> Option<TransportErro
                 return Some(classified);
             }
         }
-        if looks_like_dns_error(&err.to_string()) {
+        let text = err.to_string();
+        // O `h2` guarda só o texto do erro de E/S, sem o `rustls::Error`; isto cobre o alerta
+        // TLS em falhas sem conexão associada (handshake HTTP/2, leitura do corpo).
+        if text.contains("received fatal alert:") {
+            return Some(TransportError::tls(format!(
+                "Falha na verificação ou negociação TLS: {text}"
+            )));
+        }
+        if looks_like_dns_error(&text) {
             return Some(TransportError::dns(
                 "Não foi possível resolver o endereço DNS do servidor.",
             ));

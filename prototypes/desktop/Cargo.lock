@@ -4184,6 +4184,7 @@ dependencies = [
 name = "myhttp-transport"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "http",
  "http-body-util",
@@ -4199,6 +4200,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tower-service",
  "url",
 ]
 
