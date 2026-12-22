@@ -18,8 +18,8 @@ use myhttp_core::{
 use regex::{Captures, Regex};
 
 use super::{
-    Edit, EnvForm, NodeRef, ScopeForm, Store, apply_scope, collect_variables, drafts, new_request,
-    query_pairs, scope_target, scopes::Variables,
+    Edit, EnvForm, NodeRef, ScopeForm, Store, apply_scope, collect_variables, drafts, env_form,
+    new_request, query_pairs, scope_target, scopes::Variables, variable_name_error,
 };
 use crate::{auth_response::known_scheme, demo::SendError};
 
@@ -37,7 +37,7 @@ pub struct Screen {
 
 // Mesmos nomes e prefixo de `myhttp-secrets`, que o desktop não pode incluir: ele liga o
 // `oo7` com tokio e o GPUI usa async-io.
-const SECRET_REF_PREFIX: &str = "myhttp-secret://";
+pub(super) const SECRET_REF_PREFIX: &str = "myhttp-secret://";
 const SENSITIVE_PARTS: [&str; 16] = [
     "token",
     "secret",
@@ -64,7 +64,7 @@ pub fn sensitive_name(name: &str) -> bool {
 }
 
 /// A mesma expressão do núcleo.
-static REFERENCE: LazyLock<Regex> =
+pub(super) static REFERENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{\s*([^{}]+?)\s*\}\}").expect("expressão de variável válida"));
 
 /// Como `sensitive_name`, sobre o nome de cabeçalho já resolvido. Um nome que não resolve
@@ -125,6 +125,8 @@ pub struct Scopes {
     /// Pasta e variáveis próprias da requisição.
     request: Request,
     secrets: HashSet<String>,
+    /// Nomes inválidos já salvos no ambiente; só impedem o envio de quem os usa.
+    invalid: HashSet<String>,
 }
 
 impl Store {
@@ -191,12 +193,41 @@ impl Store {
             ..Workspace::default()
         };
         let mut secrets = HashSet::new();
+        let mut invalid = HashSet::new();
         if let Some(form) = &screen.environment {
             let enabled = || form.variables.iter().filter(|variable| variable.enabled);
-            let variables = collect_variables(
-                enabled().map(|variable| (variable.name.as_str(), variable.value.as_str())),
+            let saved_names: HashSet<String> = self
+                .workspace()
+                .environments
+                .iter()
+                .flat_map(|environment| env_form(environment).variables)
+                .map(|variable| variable.name)
+                .collect();
+            // Um nome inválido ainda não salvo continua recusado logo aqui.
+            let (old, rows): (Vec<_>, Vec<_>) = enabled().partition(|variable| {
+                // A linha em branco do editor não é uma variável.
+                !(variable.name.is_empty() && variable.value.is_empty())
+                    && variable_name_error(&variable.name).is_some()
+                    && saved_names.contains(&variable.name)
+            });
+            let in_environment = |error| format!("Ambiente \"{}\": {error}", form.name);
+            let mut variables = collect_variables(
+                rows.iter()
+                    .map(|variable| (variable.name.as_str(), variable.value.as_str())),
             )
-            .map_err(|error| format!("Ambiente \"{}\": {error}", form.name))?;
+            .map_err(in_environment)?;
+            for variable in old {
+                if variables
+                    .insert(variable.name.clone(), variable.value.clone())
+                    .is_some()
+                {
+                    return Err(in_environment(format!(
+                        "A variável \"{}\" está repetida.",
+                        variable.name
+                    )));
+                }
+                invalid.insert(variable.name.clone());
+            }
             secrets.extend(
                 enabled()
                     .filter(|variable| variable.secret)
@@ -214,6 +245,7 @@ impl Store {
             workspace,
             request,
             secrets,
+            invalid,
         })
     }
 
@@ -291,9 +323,42 @@ impl Scopes {
         workspace
     }
 
+    /// Recusa de um nome inválido do ambiente que a requisição usa, direta ou indiretamente.
+    /// Quem diz o que é usado, e qual definição vence, é o núcleo.
+    fn invalid_used(&self, workspace: &Workspace) -> Option<String> {
+        if self.invalid.is_empty() {
+            return None;
+        }
+        let name = match workspace.inspect(PREVIEW_ID) {
+            Ok(inspection) => inspection
+                .variables
+                .iter()
+                .find(|(name, scopes)| {
+                    self.invalid.contains(**name)
+                        && matches!(scopes.first(), Some(Scope::Environment(_)))
+                })
+                .map(|(name, _)| (*name).to_owned()),
+            // O núcleo procura o nome sem os espaços das pontas.
+            Err(PrepareError::Undefined { name, .. }) => self
+                .invalid
+                .iter()
+                .find(|invalid| invalid.trim() == name)
+                .cloned(),
+            Err(_) => None,
+        }?;
+        let environment = &workspace.environments.first()?.name;
+        variable_name_error(&name).map(|error| format!("Ambiente \"{environment}\": {error}"))
+    }
+
     fn prepare(&self, request: Request) -> Result<PreparedSend, SendError> {
         let (auth, auth_name, auth_value) = self.auth(&request);
         let workspace = self.with(request);
+        if let Some(detail) = self.invalid_used(&workspace) {
+            return Err(SendError {
+                title: "Requisição não enviada",
+                detail,
+            });
+        }
         let mut prepared = workspace
             .prepare_with_secrets(PREVIEW_ID, |text| {
                 if text.contains(SECRET_REF_PREFIX) {
@@ -630,6 +695,11 @@ impl Scopes {
         let mut errors: Vec<String> = Vec::new();
         for probe in probes {
             let workspace = self.with(probe);
+            if let Some(error) = self.invalid_used(&workspace)
+                && !errors.contains(&error)
+            {
+                errors.push(error);
+            }
             match workspace.inspect(PREVIEW_ID) {
                 Ok(inspection) => {
                     for (name, scopes) in inspection.variables {

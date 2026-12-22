@@ -1395,12 +1395,14 @@ impl Workbench {
         let saves_active = active != Active::Keep;
         let draft = &self.drafts[id];
         let name = draft.name.read(cx).value();
+        let mut notice = None;
         let result = draft
             .edit(cx)
             .and_then(|edit| self.store.save_edit(&edit, active))
-            .map(|slot| {
+            .map(|outcome| {
                 let draft = &mut self.drafts[id];
-                draft.slot = Some(slot);
+                draft.slot = Some(outcome.slot);
+                notice = outcome.notice;
                 draft.settle();
                 if saves_active {
                     self.active_environment_touched = false;
@@ -1413,7 +1415,29 @@ impl Workbench {
             self.schedule_autosave(cx);
         }
         self.report_save(result, cx);
+        if let Some(notice) = notice {
+            self.show_saved_credentials(id, window, cx);
+            self.save_error = Some(notice);
+        }
         saved
+    }
+
+    /// Mostra o que o salvamento manteve do arquivo; o campo vazio na tela o apagaria no
+    /// próximo. Recriar os campos não conta como edição.
+    fn show_saved_credentials(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((collection, request)) = self.drafts[id].slot else {
+            return;
+        };
+        let saved = &self.store.workspace().collections[collection].requests[request];
+        let form = store::form_from_request(saved);
+        self.drafts[id].auth = AuthInputs::new(
+            TabKey::Request(id),
+            form.auth,
+            &form.auth_fields(),
+            window,
+            cx,
+        );
+        self.drafts[id].headers = PairEditor::new(id, PairKind::Headers, &form.headers, window, cx);
     }
 
     fn save_environment(&mut self, id: usize, cx: &mut Context<Self>) {

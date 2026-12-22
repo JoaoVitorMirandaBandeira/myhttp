@@ -5,16 +5,32 @@ use myhttp_core::{Draft, OrganizeError, Request, Workspace};
 use serde_json::{Value, json};
 
 use super::{
-    Active, Form, REDACTED_DRAFT, Store, apply_form, fresh_id, new_request, sensitive_name,
+    Active, Form, REDACTED_DRAFT, Store, apply_form, fresh_id, new_request,
+    preview::{REFERENCE, SECRET_REF_PREFIX},
+    sensitive_name,
 };
 
 const REDACTED_NOTICE: &str =
     "O token, a senha ou o cabeçalho de autorização ainda não salvo não foi guardado no rascunho.";
 const RECOVERED_REDACTED_NOTICE: &str = "O token, a senha ou o cabeçalho de autorização ainda não salvo não voltou no rascunho; informe-o de novo.";
+const KEPT_NOTICE: &str = "Salvo. O token, a senha ou o cabeçalho que não voltou no rascunho continua com o valor do arquivo; para apagá-lo, mude o tipo de autenticação ou remova o cabeçalho.";
 
-/// Referência que o núcleo resolve no envio; pode ir para o rascunho como está.
+/// Só referências que o envio resolve, com ou sem esquema; pode ir para o rascunho como
+/// está. Um literal junto delas também é segredo.
 fn is_reference(value: &str) -> bool {
-    value.contains("{{") || value.contains("myhttp-secret://")
+    let value = value.trim();
+    let value = match value.split_once(char::is_whitespace) {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic") =>
+        {
+            rest.trim_start()
+        }
+        _ => value,
+    };
+    if let Some(target) = value.strip_prefix(SECRET_REF_PREFIX) {
+        return !target.contains(char::is_whitespace);
+    }
+    REFERENCE.is_match(value) && REFERENCE.replace_all(value, "").trim().is_empty()
 }
 
 /// Um valor literal e não vazio, que não pode ir para o rascunho antes de salvo.
@@ -28,11 +44,16 @@ fn auth_is_saved(request: &Request, saved: Option<&Request>) -> bool {
     saved.is_some_and(|saved| saved.auth_value == request.auth_value)
 }
 
-fn saved_header<'a>(saved: Option<&'a Request>, name: &str) -> Option<&'a str> {
-    saved?.headers.split('\n').find_map(|line| {
+/// Valores de um cabeçalho, na ordem das linhas.
+fn header_values<'a>(headers: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
+    headers.split('\n').filter_map(move |line| {
         let (key, value) = line.split_once(':')?;
         key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
     })
+}
+
+fn saved_header<'a>(saved: Option<&'a Request>, name: &str) -> Option<&'a str> {
+    header_values(&saved?.headers, name).next()
 }
 
 /// Campos retirados de um rascunho que ainda faltam informar.
@@ -121,6 +142,53 @@ fn redact_unsaved(request: &mut Request, saved: Option<&Request>) -> Missing {
         request.headers = headers;
     }
     missing
+}
+
+/// Repõe o valor do arquivo no que foi retirado do rascunho e continua vazio. Trocar o
+/// tipo de autenticação ou remover o cabeçalho apaga. Devolve se repôs algo.
+fn keep_saved(request: &mut Request, saved: &Request, missing: &Missing) -> bool {
+    let mut kept = false;
+    // Com outro tipo, a senha salva viraria token.
+    if missing.auth
+        && request.auth_type == saved.auth_type
+        && request.auth_value.trim().is_empty()
+        && !saved.auth_value.trim().is_empty()
+    {
+        request.auth_value.clone_from(&saved.auth_value);
+        kept = true;
+    }
+    for name in &missing.headers {
+        // A n-ésima linha do cabeçalho recebe o n-ésimo valor do arquivo.
+        let mut old = header_values(&saved.headers, name);
+        let lines: Vec<String> = request
+            .headers
+            .split('\n')
+            .map(|line| {
+                if let Some((key, value)) = line.split_once(':')
+                    && key.trim().eq_ignore_ascii_case(name)
+                    && let Some(old) = old.next()
+                    && value.trim().is_empty()
+                    && !old.is_empty()
+                {
+                    kept = true;
+                    format!("{key}: {old}")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect();
+        request.headers = lines.join("\n");
+    }
+    kept
+}
+
+/// Onde a requisição salva ficou e o que avisar sobre ela.
+#[derive(Debug)]
+pub struct SavedEdit {
+    /// Posição (coleção, requisição).
+    pub slot: (usize, usize),
+    /// Há valor do arquivo mantido, que a aba não mostra.
+    pub notice: Option<String>,
 }
 
 /// O que uma aba de requisição tem na tela.
@@ -215,10 +283,23 @@ fn discard_in(workspace: &mut Workspace, draft_id: &str) -> Result<(), String> {
 }
 
 impl Store {
-    /// Salva a requisição de uma aba, descarta o rascunho na mesma gravação e devolve a
-    /// posição (coleção, requisição).
-    pub fn save_edit(&mut self, edit: &Edit, active: Active) -> Result<(usize, usize), String> {
-        let request = edited(&self.workspace, edit)?;
+    /// Salva a requisição de uma aba e descarta o rascunho na mesma gravação.
+    pub fn save_edit(&mut self, edit: &Edit, active: Active) -> Result<SavedEdit, String> {
+        let mut request = edited(&self.workspace, edit)?;
+        let mut notice = None;
+        // Só a aba recuperada voltou sem o que foi retirado.
+        if edit.base.is_some()
+            && let Some(slot) = edit.slot
+            && let Ok(drafts) = self.workspace.list_drafts()
+            && let Some(draft) = drafts.iter().find(|draft| draft.id == edit.draft_id)
+            && keep_saved(
+                &mut request,
+                saved_request(&self.workspace, slot)?,
+                &Missing::read(&draft.request),
+            )
+        {
+            notice = Some(KEPT_NOTICE.to_owned());
+        }
         let mut next = self.workspace.clone();
         let position = match edit.slot {
             Some((collection, index)) => {
@@ -246,7 +327,10 @@ impl Store {
         // Um rascunho de ID repetido fica no arquivo; não impede salvar.
         let _ = discard_in(&mut next, &edit.draft_id);
         self.write(next)?;
-        Ok(position)
+        Ok(SavedEdit {
+            slot: position,
+            notice,
+        })
     }
 
     /// Guarda as edições como rascunhos, numa gravação só, sem tocar nas requisições.
