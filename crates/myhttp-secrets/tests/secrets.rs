@@ -311,6 +311,124 @@ fn reviewable_migration_plans_applies_selectively_and_preserves_on_vault_failure
 }
 
 #[test]
+fn migration_gives_repeated_ids_distinct_and_stable_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_path = dir.path().join("workspace.json");
+    let request = |token: &str| json!({"id": "r1", "name": "Req", "auth_type": "Bearer", "auth_value": token});
+    let draft = |token: &str| json!({"id": "d1", "request": request(token)});
+    let environment = |token: &str| json!({"id": "e1", "variables": {"token": token}});
+    let collection = |token: &str| json!({"id": "c1", "variables": {"token": format!("var-{token}")}, "requests": [request(token)]});
+    let doc = json!({
+        "version": 2,
+        "collections": [collection("requisicao-um"), collection("requisicao-dois")],
+        "drafts": [draft("rascunho-um"), draft("rascunho-dois")],
+        "environments": [environment("ambiente-um"), environment("ambiente-dois")]
+    });
+    let bytes = serde_json::to_vec_pretty(&doc).unwrap();
+    let slots = [
+        ("col:c1:token", "/collections/0/variables/token"),
+        ("req:r1:auth", "/collections/0/requests/0/auth_value"),
+        ("col:c1:token-2", "/collections/1/variables/token"),
+        ("req:r1:auth-2", "/collections/1/requests/0/auth_value"),
+        ("draft:d1:auth", "/drafts/0/request/auth_value"),
+        ("draft:d1:auth-2", "/drafts/1/request/auth_value"),
+        ("env:e1:token", "/environments/0/variables/token"),
+        ("env:e1:token-2", "/environments/1/variables/token"),
+    ];
+
+    let plan = plan_workspace_migration(&bytes, None).unwrap();
+    let ids: Vec<_> = plan.candidates.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, slots.map(|(id, _)| id));
+
+    let store = MemorySecretStore::new();
+    for (id, pointer) in slots {
+        std::fs::write(&workspace_path, &bytes).unwrap();
+        let selected = BTreeSet::from([id.to_owned()]);
+        let outcome = apply_workspace_migration(&workspace_path, Some(&selected), &store).unwrap();
+        assert_eq!(outcome.migrated_count, 1, "{id}");
+
+        let updated: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&workspace_path).unwrap()).unwrap();
+        for (other, other_pointer) in slots {
+            let changed = updated.pointer(other_pointer) != doc.pointer(other_pointer);
+            assert_eq!(changed, other_pointer == pointer, "{id} → {other}");
+        }
+
+        // Repetir a mesma aprovação não alcança o outro item de mesmo ID.
+        let again = apply_workspace_migration(&workspace_path, Some(&selected), &store).unwrap();
+        assert_eq!(again.migrated_count, 0, "{id}");
+    }
+}
+
+#[test]
+fn export_removes_sensitive_query_values_from_params_and_url() {
+    let request = json!({
+        "id": "r1",
+        "auth_type": "API key na URL",
+        "auth_name": "chave",
+        "auth_value": "s-auth",
+        "url": "{{baseUrl}}/a%20b?q=x+y&flag&api_key=s-url&api%5Fkey=s-cod&ch%61ve=s-chave&token={{token}}&secret=myhttp-secret://env/X&x-api-key=s-header&senha=#access_token=s-fragmento&aba=%20",
+        "params": "q=a%20b\napi_key=s-params\n# chave=s-desativado\napi%5Fkey=s-params-cod\ntoken={{ token }}\nsecret=myhttp-secret://env/X\napi-key=s-hifen\nmisto_token=abc{{x}}\nsenha=\n"
+    });
+    let doc = json!({
+        "version": 2,
+        "collections": [{"id": "c1", "requests": [request]}],
+        "drafts": [{"id": "d1", "request": request}]
+    });
+
+    let sanitized = sanitize_workspace_for_export(&doc);
+    for pointer in ["/collections/0/requests/0", "/drafts/0/request"] {
+        let exported = sanitized.document.pointer(pointer).unwrap();
+        assert_eq!(
+            exported["url"],
+            "{{baseUrl}}/a%20b?q=x+y&flag&api_key=&api%5Fkey=&ch%61ve=&token={{token}}&secret=myhttp-secret://env/X&x-api-key=&senha=#access_token=&aba=%20"
+        );
+        assert_eq!(
+            exported["params"],
+            "q=a%20b\napi_key=\n# chave=\napi%5Fkey=\ntoken={{ token }}\nsecret=myhttp-secret://env/X\napi-key=\nmisto_token=\nsenha=\n"
+        );
+    }
+    // Por requisição: 5 na URL, 5 em `params` e 1 em `auth_value`.
+    assert_eq!(sanitized.stripped_count, 22);
+    assert_eq!(sanitized.preserved_references, 4);
+}
+
+#[test]
+fn export_keeps_query_text_that_is_not_a_credential() {
+    let urls = [
+        "https://example.invalid/#/authors?page=2",
+        "https://example.invalid/token?q=a?b&%é=1&chave=visivel#topo",
+        "{{baseUrl}}/sem-query",
+    ];
+    for url in urls {
+        // Sem "API key na URL", `auth_name` não torna o parâmetro sensível.
+        let doc = json!({"auth_type": "Basic", "auth_name": "chave", "url": url});
+        let sanitized = sanitize_workspace_for_export(&doc);
+        assert_eq!(sanitized.document["url"], url);
+        assert_eq!(sanitized.stripped_count, 0);
+    }
+
+    let doc = json!({"url": "https://example.invalid/?api_key=s-um#/rota?token=s-dois"});
+    let sanitized = sanitize_workspace_for_export(&doc);
+    assert_eq!(
+        sanitized.document["url"],
+        "https://example.invalid/?api_key=#/rota?token="
+    );
+
+    // Fora do fragmento, `?` faz parte do nome e não descarta o que vem antes dele.
+    let doc = json!({
+        "params": "token?=s-um",
+        "url": "https://example.invalid/?api_key?v2=s-dois#access_token=s-tres?y=1"
+    });
+    let sanitized = sanitize_workspace_for_export(&doc);
+    assert_eq!(sanitized.document["params"], "token?=");
+    assert_eq!(
+        sanitized.document["url"],
+        "https://example.invalid/?api_key?v2=#access_token="
+    );
+}
+
+#[test]
 fn migration_and_sanitization_cover_recognized_drafts_list_format() {
     let dir = tempfile::tempdir().unwrap();
     let workspace_path = dir.path().join("workspace.json");

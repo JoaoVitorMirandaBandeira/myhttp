@@ -115,7 +115,14 @@ impl Workspace {
         collection_id: &str,
         path: impl Into<String>,
     ) -> Result<String, OrganizeError> {
-        let path = normalize_folder_path(path)?;
+        // Um caminho já listado vale como está: requisições antigas podem citá-lo com espaços.
+        let mut path = path.into();
+        let listed = self
+            .list_folders(collection_id)
+            .is_ok_and(|folders| folders.iter().any(|f| f.path == path));
+        if !listed {
+            path = normalize_folder_path(path)?;
+        }
         let col = self.single_collection_index(collection_id)?;
         if self.collections[col].folders.iter().any(|f| f.path == path) {
             return Err(OrganizeError::FolderPathConflict);
@@ -230,50 +237,35 @@ impl Workspace {
 
         self.validate_folder_move(src_col, dst_col, &old_path, &new_path)?;
 
-        let mut moving_folders = Vec::new();
-        let mut staying_folders = Vec::new();
-        for folder in self.collections[src_col].folders.clone() {
-            if is_same_or_descendant(&folder.path, &old_path) {
-                let mut moved = folder;
-                moved.path = remap_path(&moved.path, &old_path, &new_path);
-                moving_folders.push(moved);
-            } else {
-                staying_folders.push(folder);
-            }
+        // A pasta movida vai à frente das descendentes, que mantêm a ordem relativa.
+        let source = &mut self.collections[src_col];
+        let root = source.folders.remove(src_idx);
+        let (descendants, staying_folders): (Vec<_>, Vec<_>) = std::mem::take(&mut source.folders)
+            .into_iter()
+            .partition(|f| is_same_or_descendant(&f.path, &old_path));
+        let (mut moving_requests, staying_requests): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut source.requests)
+                .into_iter()
+                .partition(|r| is_same_or_descendant(&r.folder, &old_path));
+        source.folders = staying_folders;
+        source.requests = staying_requests;
+
+        let mut moving_folders = vec![root];
+        moving_folders.extend(descendants);
+        for folder in &mut moving_folders {
+            folder.path = remap_path(&folder.path, &old_path, &new_path);
         }
-        let mut moving_requests = Vec::new();
-        let mut staying_requests = Vec::new();
-        for request in self.collections[src_col].requests.clone() {
-            if is_same_or_descendant(&request.folder, &old_path) {
-                let mut moved = request;
-                moved.folder = remap_path(&moved.folder, &old_path, &new_path);
-                moving_requests.push(moved);
-            } else {
-                staying_requests.push(request);
-            }
+        for request in &mut moving_requests {
+            request.folder = remap_path(&request.folder, &old_path, &new_path);
         }
 
-        if src_col == dst_col {
-            let to = new_index
-                .unwrap_or(staying_folders.len())
-                .min(staying_folders.len());
-            staying_folders.splice(to..to, moving_folders);
-            let mut requests = staying_requests;
-            let insert_at = requests.len();
-            requests.splice(insert_at..insert_at, moving_requests);
-            self.collections[src_col].folders = staying_folders;
-            self.collections[src_col].requests = requests;
-        } else {
-            self.collections[src_col].folders = staying_folders;
-            self.collections[src_col].requests = staying_requests;
-            let dst = &mut self.collections[dst_col];
-            let folder_to = new_index
-                .unwrap_or(dst.folders.len())
-                .min(dst.folders.len());
-            dst.folders.splice(folder_to..folder_to, moving_folders);
-            let req_to = dst.requests.len();
-            dst.requests.splice(req_to..req_to, moving_requests);
-        }
+        // A origem já ficou só com o que não se move, então vale também para a mesma coleção.
+        let dst = &mut self.collections[dst_col];
+        let to = new_index
+            .unwrap_or(dst.folders.len())
+            .min(dst.folders.len());
+        dst.folders.splice(to..to, moving_folders);
+        dst.requests.extend(moving_requests);
         Ok(())
     }
 
@@ -493,32 +485,37 @@ impl Workspace {
         }
     }
 
-    /// Calcula, antes da exclusão, os rascunhos que sobram. Um rascunho reconhecido só sai se
-    /// nenhuma requisição restante tem o ID dele e ele se liga ao que foi excluído.
+    /// Calcula, antes da exclusão, os rascunhos que sobram. O alvo de um rascunho é a requisição
+    /// de mesmo ID na coleção `collection_id` dele; se não houver ali, a de mesmo ID em qualquer
+    /// coleção. O rascunho sai quando o alvo é excluído. Sem alvo (requisição nova), sai só quando
+    /// a coleção dele é excluída.
     fn drafts_after_removal(
         &self,
         collection_id: Option<&str>,
         is_removed: impl Fn(usize, &Request) -> bool,
     ) -> Result<Vec<DraftEntry>, OrganizeError> {
-        let mut removed = BTreeSet::new();
-        let mut remaining = BTreeSet::new();
-        for (ci, collection) in self.collections.iter().enumerate() {
-            for request in &collection.requests {
-                if is_removed(ci, request) {
-                    removed.insert(request.id.as_str());
-                } else {
-                    remaining.insert(request.id.as_str());
-                }
-            }
-        }
         // Entradas desconhecidas são sempre mantidas.
         let mut entries = self.read_drafts()?;
         entries.retain(|e| {
             e.recognized.as_ref().is_none_or(|d| {
-                let id = d.request.id.as_str();
-                let related = removed.contains(id)
-                    || collection_id.is_some_and(|c| d.collection_id.as_deref() == Some(c));
-                remaining.contains(id) || !related
+                let mut targets: Vec<(usize, &Request)> = self
+                    .collections
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(ci, c)| c.requests.iter().map(move |r| (ci, r)))
+                    .filter(|(_, r)| r.id == d.request.id)
+                    .collect();
+                let is_own = |ci: usize| {
+                    d.collection_id.as_deref() == Some(self.collections[ci].id.as_str())
+                };
+                if targets.iter().any(|&(ci, _)| is_own(ci)) {
+                    targets.retain(|&(ci, _)| is_own(ci));
+                }
+                if targets.is_empty() {
+                    return collection_id.is_none_or(|c| d.collection_id.as_deref() != Some(c));
+                }
+                // Com IDs repetidos no mesmo alvo, basta um sobreviver para manter o rascunho.
+                targets.iter().any(|&(ci, r)| !is_removed(ci, r))
             })
         });
         Ok(entries)

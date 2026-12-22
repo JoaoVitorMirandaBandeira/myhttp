@@ -706,32 +706,8 @@ fn apply_draft_preserves_current_folder_after_move_request() {
     assert_eq!(req.folder, "Movida");
 }
 
-#[test]
-fn deleting_collection_keeps_draft_when_request_still_exists_elsewhere() {
-    let mut ws = ws();
-    ws.collections.push(Collection {
-        id: "c2".into(),
-        name: "C2".into(),
-        folders: vec![],
-        requests: vec![req("r1", "R1 em c2", "A")],
-        variables: BTreeMap::new(),
-        extra: BTreeMap::new(),
-    });
-    ws.save_draft(Draft {
-        id: "d1".into(),
-        collection_id: Some("c1".into()),
-        request: req("r1", "Draft", "A"),
-    })
-    .unwrap();
-
-    ws.delete_collection("c1").unwrap();
-    let drafts = ws.list_drafts().unwrap();
-    assert_eq!(drafts.len(), 1);
-    assert_eq!(drafts[0].id, "d1");
-}
-
-#[test]
-fn deleting_folder_keeps_draft_when_same_id_exists_elsewhere() {
+/// `c1` e `c2` com requisições diferentes sob o mesmo ID `r1`.
+fn ws_with_r1_also_in_c2() -> Workspace {
     let mut ws = ws();
     ws.collections.push(Collection {
         id: "c2".into(),
@@ -741,23 +717,167 @@ fn deleting_folder_keeps_draft_when_same_id_exists_elsewhere() {
         variables: BTreeMap::new(),
         extra: BTreeMap::new(),
     });
-    for (draft_id, request_id) in [("d1", "r1"), ("d2", "r2")] {
+    ws
+}
+
+fn save_drafts(ws: &mut Workspace, drafts: &[(&str, Option<&str>, &str)]) {
+    for &(draft_id, collection_id, request_id) in drafts {
         ws.save_draft(Draft {
             id: draft_id.into(),
-            collection_id: Some("c1".into()),
-            request: req(request_id, "Draft", "A"),
+            collection_id: collection_id.map(Into::into),
+            request: req(request_id, &format!("Rascunho {draft_id}"), ""),
         })
         .unwrap();
     }
+}
 
-    ws.delete_folder("f1").unwrap();
-    let ids: Vec<_> = ws
-        .list_drafts()
+fn draft_ids(ws: &Workspace) -> Vec<String> {
+    ws.list_drafts()
         .unwrap()
         .into_iter()
         .map(|d| d.id)
+        .collect()
+}
+
+#[test]
+fn deleting_collection_drops_draft_of_deleted_target_even_with_same_id_elsewhere() {
+    let mut ws = ws_with_r1_also_in_c2();
+    save_drafts(
+        &mut ws,
+        &[
+            ("d1", Some("c1"), "r1"),
+            ("d2", Some("c2"), "r1"),
+            ("d3", None, "r1"),
+            ("d4", Some("c2"), "nova"),
+            ("d5", Some("c1"), "outra-nova"),
+        ],
+    );
+
+    ws.delete_collection("c1").unwrap();
+    assert_eq!(draft_ids(&ws), vec!["d2", "d3", "d4"]);
+
+    let before = ws.clone();
+    assert_eq!(ws.apply_draft("d1"), Err(OrganizeError::DraftNotFound));
+    assert_eq!(ws, before);
+
+    ws.apply_draft("d2").unwrap();
+    assert_eq!(ws.collections[0].id, "c2");
+    assert_eq!(ws.collections[0].requests[0].name, "Rascunho d2");
+    assert_eq!(ws.collections[0].requests[0].folder, "X");
+}
+
+#[test]
+fn deleting_folder_drops_draft_of_deleted_target_even_with_same_id_elsewhere() {
+    let mut ws = ws_with_r1_also_in_c2();
+    save_drafts(
+        &mut ws,
+        &[
+            ("d1", Some("c1"), "r1"),
+            ("d2", Some("c1"), "r2"),
+            ("d3", Some("c2"), "r1"),
+        ],
+    );
+
+    ws.delete_folder("f1").unwrap();
+    assert_eq!(draft_ids(&ws), vec!["d3"]);
+
+    ws.apply_draft("d3").unwrap();
+    assert_eq!(ws.collections[1].requests[0].name, "Rascunho d3");
+}
+
+#[test]
+fn deleting_in_one_collection_keeps_draft_linked_to_another() {
+    let mut ws = ws_with_r1_also_in_c2();
+    save_drafts(&mut ws, &[("d1", Some("c2"), "r1")]);
+
+    ws.delete_folder("f1").unwrap();
+    assert_eq!(draft_ids(&ws), vec!["d1"]);
+
+    ws.delete_collection("c1").unwrap();
+    assert_eq!(draft_ids(&ws), vec!["d1"]);
+}
+
+#[test]
+fn move_folder_places_folder_before_descendants_when_changing_parent() {
+    let mut ws = ws_with_folders(
+        &[
+            ("fac", "A / C"),
+            ("fab", "A / B"),
+            ("fz", "Z"),
+            ("fa", "A"),
+            ("fy", "Y"),
+        ],
+        vec![
+            req("r1", "R1", "A / B"),
+            req("r2", "R2", "Z"),
+            req("r3", "R3", "A"),
+        ],
+    );
+
+    ws.move_folder("fa", "c1", Some("Z".into()), Some(1))
+        .unwrap();
+    let c = &ws.collections[0];
+    let folders: Vec<_> = c
+        .folders
+        .iter()
+        .map(|f| (f.id.as_str(), f.path.as_str()))
         .collect();
-    assert_eq!(ids, vec!["d1"]);
+    assert_eq!(
+        folders,
+        vec![
+            ("fz", "Z"),
+            ("fa", "Z / A"),
+            ("fac", "Z / A / C"),
+            ("fab", "Z / A / B"),
+            ("fy", "Y"),
+        ]
+    );
+    let requests: Vec<_> = c
+        .requests
+        .iter()
+        .map(|r| (r.id.as_str(), r.folder.as_str()))
+        .collect();
+    assert_eq!(
+        requests,
+        vec![("r2", "Z"), ("r1", "Z / A / B"), ("r3", "Z / A")]
+    );
+}
+
+#[test]
+fn move_folder_places_folder_before_descendants_in_other_collection() {
+    let mut ws = ws_with_folders(&[("fab", "A / B"), ("fa", "A")], vec![]);
+    let c2 = ws.create_collection("C2").unwrap();
+    ws.create_folder(&c2, "Z").unwrap();
+
+    ws.move_folder("fa", &c2, None, Some(0)).unwrap();
+    assert!(ws.collections[0].folders.is_empty());
+    let paths: Vec<_> = ws.collections[1]
+        .folders
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["A", "A / B", "Z"]);
+}
+
+#[test]
+fn create_folder_declares_listed_implicit_path_without_normalizing() {
+    let mut ws = ws_with_folders(&[], vec![req("r1", "R1", " A "), req("r2", "R2", " B / C")]);
+
+    // O ancestral implícito de " B / C" é listado como " B".
+    for path in [" A ", " B"] {
+        let id = ws.create_folder("c1", path).unwrap();
+        let listed = ws.list_folders("c1").unwrap();
+        assert_eq!(listed.iter().find(|f| f.path == path).unwrap().id, id);
+        assert!(listed.iter().all(|f| f.path != path.trim()));
+    }
+    assert_eq!(
+        ws.create_folder("c1", " A "),
+        Err(OrganizeError::FolderPathConflict)
+    );
+
+    // Texto que não é um caminho listado continua normalizado.
+    ws.create_folder("c1", " Nova ").unwrap();
+    assert!(ws.collections[0].folders.iter().any(|f| f.path == "Nova"));
 }
 
 #[test]
