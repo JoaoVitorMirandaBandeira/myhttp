@@ -11,11 +11,17 @@ use std::{
     time::Duration,
 };
 
-use myhttp_core::{Upload, UploadField, export_insomnia};
-use myhttp_transport::CancelHandle;
+use myhttp_core::{
+    PreparedField, PreparedRequest, PreparedUpload, Upload, UploadField, export_insomnia,
+};
+use myhttp_transport::{
+    CancelHandle, HttpResponse, HttpRuntime, HttpVersion, ResponseTiming, TransportOptions,
+};
 
 use super::*;
 use crate::{
+    auth_response::contextualize,
+    demo::Exchange,
     live_http,
     store::{
         MultipartRow, UploadPreview, UploadPreviewField, inspect_path, preview::MASK,
@@ -295,7 +301,7 @@ fn missing_paths_are_reported_in_preview_and_refused_before_sending() {
     assert!(matches!(
         &inspected.upload,
         Some(UploadPreview::Multipart(fields))
-            if matches!(&fields[0], UploadPreviewField::Text { name, value, sensitive: true } if name == "password" && value == MASK)
+            if matches!(&fields[0], UploadPreviewField::Text { name, value } if name == "password" && value == MASK)
             && matches!(&fields[1], UploadPreviewField::File { name, issue: None, .. } if name == "doc")
             && matches!(&fields[2], UploadPreviewField::File { name, issue: Some(UploadPathIssue::NotFound(_)), .. } if name == "falta")
     ));
@@ -414,6 +420,240 @@ fn sends_multipart_and_files_to_local_server_with_streaming() {
     assert_eq!(received[1].1, binary_bytes);
     assert!(received[2].0.starts_with("PUT /vazio HTTP/1.1\r\n"));
     assert!(received[2].1.is_empty());
+}
+
+#[test]
+fn only_uploads_are_free_from_the_total_time_limit() {
+    let dir = TempDir::new();
+    let file = dir.0.join("lento.bin");
+    fs::write(&file, b"abc").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    // Responde depois do limite total dado ao transporte.
+    let server = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Dorme antes de ler, para o pedido inteiro já ter chegado: fechar com bytes por
+            // ler derrubaria a conexão antes da resposta.
+            thread::sleep(Duration::from_millis(600));
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            // Quem desistiu por tempo já pode ter fechado a conexão.
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let runtime = HttpRuntime::new().unwrap();
+    let clients = live_http::Clients::new(TransportOptions {
+        timeout: Duration::from_millis(200),
+        ..TransportOptions::default()
+    })
+    .unwrap();
+    let send = |upload| {
+        let request = PreparedRequest {
+            method: http::Method::POST,
+            url: url.parse().unwrap(),
+            headers: Vec::new(),
+            body: None,
+        };
+        block_on(live_http::send_with(
+            &runtime,
+            &clients,
+            request,
+            upload,
+            CancelHandle::new(),
+        ))
+    };
+
+    let error = send(None)
+        .err()
+        .expect("envio sem arquivo tem limite total");
+    assert_eq!(error.title, "Tempo limite excedido");
+    let multipart = PreparedUpload::Multipart(vec![PreparedField::Text {
+        name: "campo".into(),
+        value: "valor".into(),
+    }]);
+    assert_eq!(send(Some(multipart)).ok().unwrap().status, 200);
+    let single = PreparedUpload::File(file);
+    assert_eq!(send(Some(single)).ok().unwrap().status, 200);
+    server.join().unwrap();
+}
+
+#[test]
+fn preview_masks_secret_variables_in_paths_file_names_and_mime() {
+    let dir = TempDir::new();
+    let folder = dir.0.join("pasta-oculta");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("presente.bin"), b"abc").unwrap();
+    write(&dir.file(), &document());
+    let store = open(&dir.file());
+
+    let mut screen = Screen {
+        environment: store.workspace().environments.first().map(env_form),
+        scopes: Vec::new(),
+    };
+    let variables = &mut screen.environment.as_mut().unwrap().variables;
+    // Nomes neutros: só a marca de secreta identifica estas variáveis.
+    for (name, value) in [("pasta", "pasta-oculta"), ("sufixo", "marca-oculta")] {
+        variables.push(Variable {
+            name: name.into(),
+            value: value.into(),
+            enabled: true,
+            secret: true,
+        });
+    }
+    let root = dir.0.to_string_lossy();
+    let present = format!("{root}/{{{{pasta}}}}/presente.bin");
+    let shown = format!("{root}/{MASK}/presente.bin");
+    let absent = format!("{root}/{{{{pasta}}}}/ausente.bin");
+    let shown_absent = PathBuf::from(format!("{root}/{MASK}/ausente.bin"));
+
+    let mut multipart = edit(Some((0, 0)), form_at(&store, 0, 0));
+    multipart.form.method = "POST".into();
+    multipart.form.body_kind = BodyKind::FormData;
+    multipart.form.multipart = vec![
+        MultipartRow::file("a", &present, "{{sufixo}}.bin", "application/{{sufixo}}"),
+        MultipartRow::file("b", &absent, "", ""),
+        MultipartRow::file("c", format!("{root}/{{{{pasta}}}}"), "", ""),
+    ];
+    let preview = store.inspect(&multipart, &screen).unwrap().upload.unwrap();
+    let Some([first, second, third]) = (match &preview {
+        UploadPreview::Multipart(fields) => <&[_; 3]>::try_from(fields.as_slice()).ok(),
+        UploadPreview::File { .. } => None,
+    }) else {
+        panic!("três campos esperados: {preview:?}");
+    };
+    assert_eq!(
+        first,
+        &UploadPreviewField::File {
+            name: "a".into(),
+            path: shown.clone(),
+            file_name: Some(format!("{MASK}.bin")),
+            content_type: Some(format!("application/{MASK}")),
+            size: Some(3),
+            issue: None,
+        }
+    );
+    assert!(matches!(
+        second,
+        UploadPreviewField::File { issue: Some(UploadPathIssue::NotFound(path)), .. }
+            if *path == shown_absent
+    ));
+    assert!(matches!(
+        third,
+        UploadPreviewField::File { issue: Some(UploadPathIssue::NotRegularFile(path)), .. }
+            if path.as_os_str() == format!("{root}/{MASK}").as_str()
+    ));
+    let text = format!("{preview:?}");
+    assert!(!text.contains("oculta"), "{text}");
+
+    let mut single = multipart;
+    single.form.body_kind = BodyKind::Binary;
+    single.form.file_path = present;
+    assert_eq!(
+        store.inspect(&single, &screen).unwrap().upload,
+        Some(UploadPreview::File {
+            path: shown,
+            size: Some(3),
+            issue: None,
+        })
+    );
+    single.form.file_path = absent;
+    let preview = store.inspect(&single, &screen).unwrap().upload;
+    assert!(matches!(
+        &preview,
+        Some(UploadPreview::File { issue: Some(UploadPathIssue::NotFound(path)), .. })
+            if *path == shown_absent
+    ));
+    assert!(!format!("{preview:?}").contains("oculta"), "{preview:?}");
+}
+
+#[test]
+fn missing_file_line_number_counts_blank_rows() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    let mut store = open(&dir.file());
+    let refusal = |store: &Store, tab: &Edit| match store.prepare(tab, &Screen::default()) {
+        Ok(_) => panic!("envio deveria ser recusado"),
+        Err(error) => error.detail,
+    };
+
+    for path in ["", "/caminho/que/nao/existe.txt"] {
+        let mut tab = edit(Some((0, 0)), form_at(&store, 0, 0));
+        tab.form.method = "POST".into();
+        tab.form.body_kind = BodyKind::FormData;
+        tab.form.multipart = vec![
+            MultipartRow::text("", ""),
+            MultipartRow::text("tag", "um"),
+            MultipartRow::file("", "", "", ""),
+            MultipartRow::file("doc", path, "", ""),
+        ];
+        let detail = refusal(&store, &tab);
+        assert!(detail.contains("(linha 4)"), "{detail}");
+    }
+
+    // Um arquivo editado por fora pode trazer um campo em branco, que a tela também mostra.
+    let mut saved = document();
+    saved["collections"][0]["requests"][0]["upload"] = json!({
+        "type": "multipart",
+        "fields": [
+            { "type": "text", "name": "", "value": "" },
+            { "type": "file", "name": "doc", "path": "/caminho/que/nao/existe.txt" }
+        ]
+    });
+    write(&dir.file(), &saved);
+    store = open(&dir.file());
+    let mut tab = edit(Some((0, 0)), form_at(&store, 0, 0));
+    tab.form.method = "POST".into();
+    assert_eq!(tab.form.multipart.len(), 2);
+    let detail = refusal(&store, &tab);
+    assert!(detail.contains("(linha 2)"), "{detail}");
+}
+
+#[test]
+fn the_denial_panel_masks_sensitive_multipart_fields() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    let store = open(&dir.file());
+    let mut tab = edit(Some((0, 0)), form_at(&store, 0, 0));
+    tab.form.method = "POST".into();
+    tab.form.body_kind = BodyKind::FormData;
+    tab.form.multipart = vec![
+        MultipartRow::text("password", "chave-do-formulario"),
+        MultipartRow::text("conta", "conta-visivel"),
+    ];
+    let prepared = store.prepare(&tab, &Screen::default()).ok().unwrap();
+
+    for status in [401, 403] {
+        let response = Exchange::from_http(HttpResponse {
+            status,
+            reason: None,
+            version: HttpVersion::Http11,
+            final_url: "http://localhost/".parse().unwrap(),
+            redirects: Vec::new(),
+            headers: vec![(
+                "www-authenticate".into(),
+                "Basic realm=\"chave-do-formulario\"".into(),
+            )],
+            body: br#"{"message":"conta-visivel enviou chave-do-formulario"}"#.to_vec(),
+            content_type: None,
+            timing: ResponseTiming {
+                ttfb: Duration::ZERO,
+                total: Duration::ZERO,
+            },
+        });
+        let context = contextualize(
+            &response,
+            "Sem autenticação",
+            "Local",
+            &prepared.credentials,
+        )
+        .expect("contexto de recusa");
+        assert_eq!(
+            context.message.as_deref(),
+            Some("conta-visivel enviou ••••")
+        );
+        assert_eq!(context.challenges, ["Basic realm=\"••••\""]);
+    }
 }
 
 #[test]

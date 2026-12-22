@@ -1,7 +1,7 @@
 //! Conversão, validação e prévia de uploads (`Arquivo` e `Multipart`) sem leitura do conteúdo em disco.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt, fs, io,
     path::{Path, PathBuf},
 };
@@ -118,6 +118,19 @@ impl fmt::Display for UploadPathIssue {
 
 impl std::error::Error for UploadPathIssue {}
 
+impl UploadPathIssue {
+    /// O mesmo problema, citando `shown` no lugar do caminho consultado.
+    fn showing(self, shown: &str) -> Self {
+        match self {
+            Self::Empty | Self::UndefinedVariable(_) => self,
+            Self::NotFound(_) => Self::NotFound(shown.into()),
+            Self::PermissionDenied(_) => Self::PermissionDenied(shown.into()),
+            Self::NotRegularFile(_) => Self::NotRegularFile(shown.into()),
+            Self::Unreadable(_) => Self::Unreadable(shown.into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathStatus {
     pub resolved: String,
@@ -141,7 +154,6 @@ pub enum UploadPreviewField {
     Text {
         name: String,
         value: String,
-        sensitive: bool,
     },
     File {
         name: String,
@@ -288,7 +300,11 @@ pub fn write_upload(form: &Form) -> Result<Option<Upload>, String> {
     }
 }
 
-pub fn validate_prepared_upload(upload: &PreparedUpload) -> Result<(), SendError> {
+/// `rows` são as linhas do formulário na tela, para que o número citado seja o que se vê.
+pub fn validate_prepared_upload(
+    upload: &PreparedUpload,
+    rows: &[MultipartRow],
+) -> Result<(), SendError> {
     match upload {
         PreparedUpload::File(path) => {
             if path.as_os_str().is_empty() {
@@ -305,21 +321,28 @@ pub fn validate_prepared_upload(upload: &PreparedUpload) -> Result<(), SendError
                 })
         }
         PreparedUpload::Multipart(fields) => {
-            for (index, field) in fields.iter().enumerate() {
+            // Gravar o formulário descarta as linhas em branco; um upload salvo e não
+            // editado mantém as que o arquivo tiver.
+            let all = fields.len() == rows.len();
+            let lines = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| all || !row.is_blank())
+                .map(|(index, _)| index + 1);
+            for (line, field) in lines.zip(fields) {
                 if let PreparedField::File { name, path, .. } = field {
                     if path.as_os_str().is_empty() {
                         return Err(SendError {
                             title: "Caminho ausente",
                             detail: format!(
-                                "Selecione um arquivo para o campo \"{name}\" (linha {}).",
-                                index + 1
+                                "Selecione um arquivo para o campo \"{name}\" (linha {line})."
                             ),
                         });
                     }
                     if let Err(issue) = check_regular_file(path) {
                         return Err(SendError {
                             title: "Caminho ausente",
-                            detail: format!("Campo \"{name}\" (linha {}): {issue}", index + 1),
+                            detail: format!("Campo \"{name}\" (linha {line}): {issue}"),
                         });
                     }
                 }
@@ -333,13 +356,23 @@ pub fn build_upload_preview(
     upload: &Upload,
     values: &HashMap<String, String>,
     masked_values: &HashMap<String, String>,
-    sensitive_vars: &HashSet<String>,
 ) -> UploadPreview {
     let lookup = |name: &str| values.get(name).map(String::as_str);
     let masked_lookup = |name: &str| masked_values.get(name).map(String::as_str);
+    let masked = |text: &str| resolve_template(text, masked_lookup).0;
+    // O disco é consultado com os valores reais; o texto exibido usa os mascarados.
+    let inspect = |path: &str| {
+        let status = inspect_path(path, lookup);
+        let resolved = masked(path);
+        PathStatus {
+            issue: status.issue.map(|issue| issue.showing(&resolved)),
+            size: status.size,
+            resolved,
+        }
+    };
     match upload {
         Upload::File { path } => {
-            let status = inspect_path(path, lookup);
+            let status = inspect(path);
             UploadPreview::File {
                 path: status.resolved,
                 size: status.size,
@@ -352,21 +385,14 @@ pub fn build_upload_preview(
                 .map(|field| match field {
                     UploadField::Text { name, value } => {
                         let resolved_name = resolve_template(name, lookup).0;
-                        let sensitive = sensitive_header(&resolved_name, lookup)
-                            || REFERENCE.captures_iter(value).any(|capture| {
-                                capture
-                                    .get(1)
-                                    .is_some_and(|var| sensitive_vars.contains(var.as_str().trim()))
-                            });
                         let resolved_value = if sensitive_header(&resolved_name, lookup) {
                             MASK.to_owned()
                         } else {
-                            resolve_template(value, masked_lookup).0
+                            masked(value)
                         };
                         UploadPreviewField::Text {
                             name: resolved_name,
                             value: resolved_value,
-                            sensitive,
                         }
                     }
                     UploadField::File {
@@ -375,19 +401,13 @@ pub fn build_upload_preview(
                         file_name,
                         content_type,
                     } => {
-                        let status = inspect_path(path, lookup);
+                        let status = inspect(path);
                         let resolved_name = resolve_template(name, lookup).0;
-                        let resolved_file_name = file_name
-                            .as_deref()
-                            .map(|text| resolve_template(text, lookup).0);
-                        let resolved_content_type = content_type
-                            .as_deref()
-                            .map(|text| resolve_template(text, lookup).0);
                         UploadPreviewField::File {
                             name: resolved_name,
                             path: status.resolved,
-                            file_name: resolved_file_name,
-                            content_type: resolved_content_type,
+                            file_name: file_name.as_deref().map(masked),
+                            content_type: content_type.as_deref().map(masked),
                             size: status.size,
                             issue: status.issue,
                         }

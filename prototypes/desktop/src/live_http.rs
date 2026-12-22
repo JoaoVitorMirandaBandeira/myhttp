@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Duration};
 
 use myhttp_core::{PreparedRequest, PreparedUpload};
 use myhttp_transport::{
@@ -10,27 +10,56 @@ use crate::{
     upload::to_upload_body,
 };
 
-static HTTP: OnceLock<Result<(HttpRuntime, TransportClient), TransportError>> = OnceLock::new();
+static HTTP: OnceLock<Result<(HttpRuntime, Clients), TransportError>> = OnceLock::new();
+
+pub(crate) struct Clients {
+    /// Com o limite total do transporte.
+    limited: TransportClient,
+    /// Para arquivo e multipart: só o limite de conexão; o envio pode ser cancelado.
+    upload: TransportClient,
+}
+
+impl Clients {
+    pub(crate) fn new(options: TransportOptions) -> Result<Self, TransportError> {
+        Ok(Self {
+            upload: TransportClient::new(TransportOptions {
+                timeout: Duration::MAX,
+                ..options.clone()
+            })?,
+            limited: TransportClient::new(options)?,
+        })
+    }
+}
 
 pub async fn send(
     request: PreparedRequest,
     upload: Option<PreparedUpload>,
     cancel: CancelHandle,
 ) -> Result<Exchange, SendError> {
-    let (runtime, client) = HTTP
+    let (runtime, clients) = HTTP
         .get_or_init(|| {
             Ok((
                 HttpRuntime::new()?,
-                TransportClient::new(TransportOptions::default())?,
+                Clients::new(TransportOptions::default())?,
             ))
         })
         .as_ref()
         .map_err(transport_error)?;
+    send_with(runtime, clients, request, upload, cancel).await
+}
+
+pub(crate) async fn send_with(
+    runtime: &HttpRuntime,
+    clients: &Clients,
+    request: PreparedRequest,
+    upload: Option<PreparedUpload>,
+    cancel: CancelHandle,
+) -> Result<Exchange, SendError> {
     let in_flight = match upload.map(to_upload_body) {
         Some(upload_body) => {
-            runtime.spawn_send_upload(client.clone(), request, upload_body, cancel)
+            runtime.spawn_send_upload(clients.upload.clone(), request, upload_body, cancel)
         }
-        None => runtime.spawn_send(client.clone(), request, cancel),
+        None => runtime.spawn_send(clients.limited.clone(), request, cancel),
     };
     in_flight
         .recv_async()

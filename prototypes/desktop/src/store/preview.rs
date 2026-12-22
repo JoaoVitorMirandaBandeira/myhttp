@@ -21,7 +21,7 @@ use super::{
     Edit, EnvForm, NodeRef, ScopeForm, Store, apply_scope, collect_variables, drafts, new_request,
     query_pairs, scope_target,
     scopes::Variables,
-    upload::{UploadPreview, build_upload_preview, validate_prepared_upload},
+    upload::{MultipartRow, UploadPreview, build_upload_preview, validate_prepared_upload},
 };
 use crate::{auth_response::known_scheme, demo::SendError};
 
@@ -246,7 +246,7 @@ impl Store {
                 title: "Requisição não enviada",
                 detail,
             })?;
-        scopes.prepare(request)
+        scopes.prepare(request, &edit.form.multipart)
     }
 
     pub fn inspect(&self, edit: &Edit, screen: &Screen) -> Result<Inspected, String> {
@@ -296,7 +296,7 @@ impl Scopes {
         workspace
     }
 
-    fn prepare(&self, request: Request) -> Result<PreparedSend, SendError> {
+    fn prepare(&self, request: Request, rows: &[MultipartRow]) -> Result<PreparedSend, SendError> {
         let (auth, auth_name, auth_value) = self.auth(&request);
         let workspace = self.with(request);
         let (mut prepared, upload) = workspace
@@ -312,7 +312,7 @@ impl Scopes {
             })
             .map_err(send_error)?;
         if let Some(upload) = &upload {
-            validate_prepared_upload(upload)?;
+            validate_prepared_upload(upload, rows)?;
         }
         let request = &workspace.collections[0].requests[0];
         let mut credentials = Vec::new();
@@ -767,7 +767,7 @@ impl Scopes {
         let upload = request.upload.as_ref().map(|upload| {
             let values = self.values(false, None);
             let masked = self.values(true, Some(&effective));
-            build_upload_preview(upload, &values, &masked, &sensitive)
+            build_upload_preview(upload, &values, &masked)
         });
         let mut variables = BTreeMap::new();
         let mut errors: Vec<String> = Vec::new();
