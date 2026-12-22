@@ -104,14 +104,7 @@ impl Workspace {
 
     pub fn delete_collection(&mut self, id: &str) -> Result<(), OrganizeError> {
         let index = self.single_collection_index(id)?;
-        let request_ids: BTreeSet<String> = self.collections[index]
-            .requests
-            .iter()
-            .map(|r| r.id.clone())
-            .collect();
-        let collection_id = self.collections[index].id.clone();
-        let mut entries = self.read_drafts()?;
-        entries = self.filtered_drafts_entries(&entries, Some(&collection_id), &request_ids);
+        let entries = self.drafts_after_removal(Some(id), |col, _| col == index)?;
         self.collections.remove(index);
         self.write_drafts(entries);
         Ok(())
@@ -287,14 +280,9 @@ impl Workspace {
     pub fn delete_folder(&mut self, folder_id: &str) -> Result<(), OrganizeError> {
         let (col, idx) = self.single_folder_index(folder_id)?;
         let path = self.collections[col].folders[idx].path.clone();
-        let removed_request_ids: BTreeSet<String> = self.collections[col]
-            .requests
-            .iter()
-            .filter(|r| is_same_or_descendant(&r.folder, &path))
-            .map(|r| r.id.clone())
-            .collect();
-        let mut entries = self.read_drafts()?;
-        entries = self.filtered_drafts_entries(&entries, None, &removed_request_ids);
+        let entries = self.drafts_after_removal(None, |ci, r| {
+            ci == col && is_same_or_descendant(&r.folder, &path)
+        })?;
         let collection = &mut self.collections[col];
         collection
             .folders
@@ -369,10 +357,7 @@ impl Workspace {
 
     pub fn delete_request(&mut self, request_id: &str) -> Result<(), OrganizeError> {
         let (col, idx) = self.single_request_index(request_id)?;
-        let mut ids = BTreeSet::new();
-        ids.insert(self.collections[col].requests[idx].id.clone());
-        let mut entries = self.read_drafts()?;
-        entries = self.filtered_drafts_entries(&entries, None, &ids);
+        let entries = self.drafts_after_removal(None, |_, r| r.id == request_id)?;
         self.collections[col].requests.remove(idx);
         self.write_drafts(entries);
         Ok(())
@@ -508,26 +493,35 @@ impl Workspace {
         }
     }
 
-    fn filtered_drafts_entries(
+    /// Calcula, antes da exclusão, os rascunhos que sobram. Um rascunho reconhecido só sai se
+    /// nenhuma requisição restante tem o ID dele e ele se liga ao que foi excluído.
+    fn drafts_after_removal(
         &self,
-        entries: &[DraftEntry],
         collection_id: Option<&str>,
-        request_ids: &BTreeSet<String>,
-    ) -> Vec<DraftEntry> {
-        // Mantém entradas desconhecidas e não bloqueia rascunhos não relacionados.
-        entries
-            .iter()
-            .filter(|e| {
-                let Some(d) = &e.recognized else {
-                    return true;
-                };
-                if collection_id.is_some_and(|id| d.collection_id.as_deref() == Some(id)) {
-                    return false;
+        is_removed: impl Fn(usize, &Request) -> bool,
+    ) -> Result<Vec<DraftEntry>, OrganizeError> {
+        let mut removed = BTreeSet::new();
+        let mut remaining = BTreeSet::new();
+        for (ci, collection) in self.collections.iter().enumerate() {
+            for request in &collection.requests {
+                if is_removed(ci, request) {
+                    removed.insert(request.id.as_str());
+                } else {
+                    remaining.insert(request.id.as_str());
                 }
-                !request_ids.contains(&d.request.id)
+            }
+        }
+        // Entradas desconhecidas são sempre mantidas.
+        let mut entries = self.read_drafts()?;
+        entries.retain(|e| {
+            e.recognized.as_ref().is_none_or(|d| {
+                let id = d.request.id.as_str();
+                let related = removed.contains(id)
+                    || collection_id.is_some_and(|c| d.collection_id.as_deref() == Some(c));
+                remaining.contains(id) || !related
             })
-            .cloned()
-            .collect()
+        });
+        Ok(entries)
     }
 
     fn single_collection_index(&self, id: &str) -> Result<usize, OrganizeError> {
@@ -626,27 +620,9 @@ impl Workspace {
         old_path: &str,
         new_path: &str,
     ) -> Result<(), OrganizeError> {
-        let src = &self.collections[src_col];
-        let dst = &self.collections[dst_col];
-        let mut targets = BTreeSet::new();
-        for folder in &src.folders {
-            if is_same_or_descendant(&folder.path, old_path) {
-                let target = remap_path(&folder.path, old_path, new_path);
-                if !targets.insert(target.clone()) {
-                    return Err(OrganizeError::FolderPathConflict);
-                }
-                if dst.folders.iter().any(|f| {
-                    !(src_col == dst_col && is_same_or_descendant(&f.path, old_path))
-                        && f.path == target
-                }) {
-                    return Err(OrganizeError::FolderPathConflict);
-                }
-                if folder_path_is_implicit(dst, &target)
-                    && !(src_col == dst_col && is_same_or_descendant(&target, old_path))
-                {
-                    return Err(OrganizeError::FolderPathConflict);
-                }
-            }
+        let moving = (src_col == dst_col).then_some(old_path);
+        if folder_path_is_taken(&self.collections[dst_col], moving, new_path) {
+            return Err(OrganizeError::FolderPathConflict);
         }
         Ok(())
     }
@@ -721,9 +697,6 @@ fn normalize_folder_path(path: impl Into<String>) -> Result<String, OrganizeErro
     if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
         return Err(OrganizeError::EmptyName);
     }
-    if segments.iter().any(|s| s.contains(FOLDER_SEP)) {
-        return Err(OrganizeError::InvalidFolderName);
-    }
     Ok(segments.join(FOLDER_SEP))
 }
 
@@ -778,59 +751,27 @@ fn replace_last_segment(path: &str, name: &str) -> String {
 
 fn next_duplicate_folder_path(collection: &Collection, old_path: &str) -> String {
     let base = format!("{old_path} (cópia)");
-    if !duplicate_target_conflicts(collection, old_path, &base) {
+    if !folder_path_is_taken(collection, None, &base) {
         return base;
     }
     let mut n = 2usize;
     loop {
         let candidate = format!("{old_path} (cópia {n})");
-        if !duplicate_target_conflicts(collection, old_path, &candidate) {
+        if !folder_path_is_taken(collection, None, &candidate) {
             return candidate;
         }
         n += 1;
     }
 }
 
-fn duplicate_target_conflicts(collection: &Collection, old_path: &str, new_path: &str) -> bool {
-    for folder in &collection.folders {
-        if is_same_or_descendant(&folder.path, old_path) {
-            let target = remap_path(&folder.path, old_path, new_path);
-            if collection
-                .folders
-                .iter()
-                .any(|f| !is_same_or_descendant(&f.path, old_path) && f.path == target)
-            {
-                return true;
-            }
-            if folder_path_is_implicit(collection, &target)
-                && !is_same_or_descendant(&target, old_path)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn folder_path_is_implicit(collection: &Collection, path: &str) -> bool {
-    if collection.folders.iter().any(|f| f.path == path) {
-        return false;
-    }
-    collection.requests.iter().any(|r| {
-        let mut current = String::new();
-        for segment in r.folder.split(FOLDER_SEP) {
-            if segment.is_empty() {
-                continue;
-            }
-            if !current.is_empty() {
-                current.push_str(FOLDER_SEP);
-            }
-            current.push_str(segment);
-            if current == path {
-                return true;
-            }
-        }
-        false
+/// Indica se um caminho que não está sendo movido, declarado ou citado por uma requisição,
+/// é o novo caminho raiz ou descende dele.
+fn folder_path_is_taken(collection: &Collection, moving: Option<&str>, new_path: &str) -> bool {
+    let declared = collection.folders.iter().map(|f| f.path.as_str());
+    let cited = collection.requests.iter().map(|r| r.folder.as_str());
+    declared.chain(cited).any(|path| {
+        !moving.is_some_and(|old| is_same_or_descendant(path, old))
+            && is_same_or_descendant(path, new_path)
     })
 }
 

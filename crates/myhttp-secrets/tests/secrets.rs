@@ -345,6 +345,12 @@ fn migration_and_sanitization_cover_recognized_drafts_list_format() {
     let bytes = serde_json::to_vec_pretty(&doc).unwrap();
     std::fs::write(&workspace_path, &bytes).unwrap();
 
+    // Antes da migração o token ainda está em claro: a redação precisa removê-lo.
+    let sanitized = sanitize_workspace_for_export(&doc);
+    let exported = serde_json::to_string(&sanitized.document).unwrap();
+    assert!(!exported.contains("draft-secret-token-1234"));
+    assert_eq!(sanitized.stripped_count, 1);
+
     let plan = plan_workspace_migration(&bytes, Some(&workspace_path)).unwrap();
     assert_eq!(plan.candidates.len(), 1);
     assert_eq!(plan.candidates[0].id, "draft:d1:auth");

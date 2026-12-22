@@ -705,3 +705,170 @@ fn apply_draft_preserves_current_folder_after_move_request() {
     assert_eq!(req.name, "Editado");
     assert_eq!(req.folder, "Movida");
 }
+
+#[test]
+fn deleting_collection_keeps_draft_when_request_still_exists_elsewhere() {
+    let mut ws = ws();
+    ws.collections.push(Collection {
+        id: "c2".into(),
+        name: "C2".into(),
+        folders: vec![],
+        requests: vec![req("r1", "R1 em c2", "A")],
+        variables: BTreeMap::new(),
+        extra: BTreeMap::new(),
+    });
+    ws.save_draft(Draft {
+        id: "d1".into(),
+        collection_id: Some("c1".into()),
+        request: req("r1", "Draft", "A"),
+    })
+    .unwrap();
+
+    ws.delete_collection("c1").unwrap();
+    let drafts = ws.list_drafts().unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].id, "d1");
+}
+
+#[test]
+fn deleting_folder_keeps_draft_when_same_id_exists_elsewhere() {
+    let mut ws = ws();
+    ws.collections.push(Collection {
+        id: "c2".into(),
+        name: "C2".into(),
+        folders: vec![],
+        requests: vec![req("r1", "R1 em c2", "X")],
+        variables: BTreeMap::new(),
+        extra: BTreeMap::new(),
+    });
+    for (draft_id, request_id) in [("d1", "r1"), ("d2", "r2")] {
+        ws.save_draft(Draft {
+            id: draft_id.into(),
+            collection_id: Some("c1".into()),
+            request: req(request_id, "Draft", "A"),
+        })
+        .unwrap();
+    }
+
+    ws.delete_folder("f1").unwrap();
+    let ids: Vec<_> = ws
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(ids, vec!["d1"]);
+}
+
+#[test]
+fn deleting_collection_keeps_draft_of_request_moved_elsewhere() {
+    let mut ws = ws();
+    let c2 = ws.create_collection("C2").unwrap();
+    ws.save_draft(Draft {
+        id: "d1".into(),
+        collection_id: Some("c1".into()),
+        request: req("r1", "Draft", "A"),
+    })
+    .unwrap();
+
+    ws.move_request("r1", &c2, "", None).unwrap();
+    ws.delete_collection("c1").unwrap();
+    let drafts = ws.list_drafts().unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].id, "d1");
+}
+
+fn ws_with_folders(folders: &[(&str, &str)], requests: Vec<Request>) -> Workspace {
+    let mut ws = ws();
+    ws.collections[0].folders = folders
+        .iter()
+        .map(|&(id, path)| Folder {
+            id: id.into(),
+            path: path.into(),
+            extra: BTreeMap::new(),
+        })
+        .collect();
+    ws.collections[0].requests = requests;
+    ws
+}
+
+#[test]
+fn rename_folder_conflicts_with_existing_declared_or_implicit_destination() {
+    let mut ws = ws_with_folders(
+        &[("fx", "X"), ("fab", "A / B")],
+        vec![req("r1", "R1", "X / B")],
+    );
+
+    let before = ws.clone();
+    assert_eq!(
+        ws.rename_folder("fx", "A"),
+        Err(OrganizeError::FolderPathConflict)
+    );
+    assert_eq!(ws, before);
+}
+
+#[test]
+fn move_folder_conflicts_with_existing_descendant_of_destination() {
+    let mut ws = ws_with_folders(
+        &[("fpa", "P / A"), ("fab", "A / B")],
+        vec![req("r1", "R1", "P / A / B")],
+    );
+    let before = ws.clone();
+    assert_eq!(
+        ws.move_folder("fpa", "c1", None, None),
+        Err(OrganizeError::FolderPathConflict)
+    );
+    assert_eq!(ws, before);
+
+    // Mesma colisão entre coleções.
+    let c2 = ws.create_collection("C2").unwrap();
+    ws.create_folder(&c2, "A / B").unwrap();
+    let before = ws.clone();
+    assert_eq!(
+        ws.move_folder("fpa", &c2, None, None),
+        Err(OrganizeError::FolderPathConflict)
+    );
+    assert_eq!(ws, before);
+}
+
+#[test]
+fn duplicate_folder_skips_name_with_existing_descendant() {
+    let mut ws = ws_with_folders(
+        &[("fx", "X"), ("fab", "X (cópia) / B")],
+        vec![req("r1", "R1", "X / B")],
+    );
+    let copy_id = ws.duplicate_folder("fx").unwrap();
+    let copy = ws.collections[0]
+        .folders
+        .iter()
+        .find(|f| f.id == copy_id)
+        .unwrap();
+    assert_eq!(copy.path, "X (cópia 2)");
+    assert!(
+        ws.collections[0]
+            .requests
+            .iter()
+            .any(|r| r.folder == "X (cópia 2) / B")
+    );
+}
+
+#[test]
+fn move_folder_into_existing_parent_without_collision_is_allowed() {
+    let mut ws = ws_with_folders(
+        &[("fx", "X"), ("fab", "A / B")],
+        vec![req("r1", "R1", "X / B"), req("r2", "R2", "A")],
+    );
+    ws.move_folder("fx", "c1", Some("A".into()), None).unwrap();
+    assert!(
+        ws.collections[0]
+            .folders
+            .iter()
+            .any(|f| f.id == "fx" && f.path == "A / X")
+    );
+    assert!(
+        ws.collections[0]
+            .requests
+            .iter()
+            .any(|r| r.id == "r1" && r.folder == "A / X / B")
+    );
+}
