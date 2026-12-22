@@ -1,0 +1,16 @@
+[package]
+name = "myhttp-runner"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+myhttp-core = { path = "../myhttp-core" }
+myhttp-secrets = { path = "../myhttp-secrets" }
+myhttp-transport = { path = "../myhttp-transport" }
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+url.workspace = true

@@ -470,6 +470,28 @@ fn unsupported_serialization_styles_are_reported() {
 }
 
 #[test]
+fn names_that_would_read_as_disabled_lines_are_reported() {
+    let imported = import(&document(json!({"/a": {"post": {
+        "parameters": [
+            {"name": "# a", "in": "query", "example": "1"},
+            {"name": "b", "in": "query", "example": "2"}
+        ],
+        "requestBody": {"content": {"application/x-www-form-urlencoded": {
+            "example": {"# c": "3", "d": "4"}
+        }}}
+    }}})));
+    let request = &imported.collection.requests[0];
+    assert_eq!(request.params, "b=2");
+    assert_eq!(request.body, "d=4");
+    let text = reasons(&imported, "POST", "/a");
+    assert!(
+        text.contains("Nome de parâmetro sem suporte: # a"),
+        "{text}"
+    );
+    assert!(text.contains("Há campos do formulário"), "{text}");
+}
+
+#[test]
 fn only_required_parameters_without_a_value_keep_an_empty_line() {
     let mut data = document(json!({"/a": {"get": {"parameters": [
         {"name": "limit", "in": "query"},

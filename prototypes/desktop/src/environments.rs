@@ -141,7 +141,7 @@ pub struct Resolution {
     pub references: Vec<(Range<usize>, bool)>,
 }
 
-// TODO(P0-07): mover para myhttp-core
+/// Só para destacar referências na tela, sobre os valores que o núcleo já resolveu.
 pub fn resolve(text: &str, vars: &HashMap<SharedString, SharedString>) -> Resolution {
     static REFERENCE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"\{\{\s*([^{}"\r\n]+?)\s*\}\}"#).unwrap());
@@ -172,52 +172,12 @@ pub fn resolve(text: &str, vars: &HashMap<SharedString, SharedString>) -> Resolu
     result
 }
 
-pub fn mask_token(token: &str) -> String {
-    let prefix: String = if token.chars().count() > 4 {
-        token.chars().take(4).collect()
-    } else {
-        String::new()
-    };
-    format!("{prefix}••••")
-}
-
 impl Workbench {
     pub fn environment_name(&self, cx: &App) -> SharedString {
         self.active_environment.map_or_else(
             || "Sem ambiente".into(),
             |id| self.environments[id].label(cx),
         )
-    }
-
-    pub fn variables(&self, cx: &App) -> HashMap<SharedString, SharedString> {
-        self.environment_values(cx, false)
-    }
-
-    pub fn preview_variables(&self, cx: &App) -> HashMap<SharedString, SharedString> {
-        self.environment_values(cx, true)
-    }
-
-    fn environment_values(
-        &self,
-        cx: &App,
-        mask_secrets: bool,
-    ) -> HashMap<SharedString, SharedString> {
-        self.active_environment
-            .into_iter()
-            .flat_map(|id| self.environments[id].variables.iter())
-            .filter(|variable| variable.enabled)
-            .filter_map(|variable| {
-                let key = variable.key.read(cx).value();
-                (!key.is_empty()).then(|| {
-                    let value = if mask_secrets && variable.secret {
-                        "••••".into()
-                    } else {
-                        variable.value.read(cx).value()
-                    };
-                    (key, value)
-                })
-            })
-            .collect()
     }
 
     pub fn new_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -243,7 +203,7 @@ impl Workbench {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_tab(TabKey::Environment(id), cx)))
             }))
             .child(div().mt_3().mx(px(10.)).text_size(px(12.)).line_height(px(18.)).text_color(rgb(TEXT_MUTED))
-                .child("O ambiente ativo resolve as variáveis {{nome}} na URL, nos cabeçalhos, no corpo e na autenticação."))
+                .child("O ambiente ativo resolve as variáveis {{nome}}. Variáveis da requisição têm prioridade; as de pasta e coleção valem quando ele não as define."))
     }
 
     pub fn environment_controls(&self, cx: &Context<Self>) -> Div {
@@ -390,6 +350,7 @@ impl Workbench {
                     })
                     .children(variables.into_iter().map(|v| {
                         let value = v.value.read(cx).value();
+                        let secret = v.secret || store::sensitive_name(&v.key.read(cx).value());
                         div()
                             .flex()
                             .gap_2()
@@ -412,7 +373,7 @@ impl Workbench {
                                     .min_w_0()
                                     .truncate()
                                     .text_color(rgb(TEXT_SECONDARY))
-                                    .child(if v.secret {
+                                    .child(if secret {
                                         "••••••••".into()
                                     } else if value.is_empty() {
                                         "(vazio)".into()
@@ -452,6 +413,7 @@ impl Workbench {
         let env = &self.environments[id];
         let active = self.active_environment == Some(id);
         let dirty = self.environment_dirty(id, cx);
+        let save_label = crate::save_label(dirty);
         div().id("environment-editor").flex_1().min_h_0().overflow_y_scroll().px_6().py_5()
             .child(div().flex().flex_col().gap_4()
                 .child(div().flex().items_center().gap_3()
@@ -467,11 +429,11 @@ impl Workbench {
                             cx.notify();
                         }))))
                     .child(div().flex_1())
-                    .child(action("save-environment").accessibility_label(if dirty { "Salvar" } else { "Salvo" })
+                    .child(action("save-environment").accessibility_label(save_label)
                         .h(px(30.)).px(px(14.)).gap(px(6.)).flex_none().border_1().border_color(rgb(BORDER_STRONG))
                         .text_color(rgb(if dirty { TEXT } else { TEXT_MUTED }))
                         .child(Icon::new(IconName::Save).size(px(14.)))
-                        .child(if dirty { "Salvar" } else { "Salvo" })
+                        .child(save_label)
                         .on_click(cx.listener(move |this, _, _, cx| this.save_environment(id, cx)))))
                 .child(div().max_w(px(720.)).line_height(px(20.)).text_color(rgb(TEXT_MUTED))
                     .child("Use {{variável}} em qualquer campo da requisição. Variáveis desativadas são ignoradas; valores secretos aparecem mascarados e não vão para o histórico."))

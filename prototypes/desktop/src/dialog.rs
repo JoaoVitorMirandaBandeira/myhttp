@@ -1,4 +1,6 @@
-//! Caixas de nome, de exclusão e de fechamento de aba.
+//! Caixas de nome, de exclusão, de fechamento de aba e de importação.
+
+use std::rc::Rc;
 
 use gpui_kit::{
     component::input::{Escape as InputEscape, Input, InputEvent, InputState},
@@ -7,8 +9,9 @@ use gpui_kit::{
 };
 
 use crate::{
-    Workbench, action,
-    store::{Change, NodeRef},
+    TabKey, Workbench, action,
+    import::summary_view,
+    store::{Change, Import, NodeRef, Summary},
     theme::*,
 };
 
@@ -51,7 +54,12 @@ pub enum Dialog {
         highlighted: usize,
     },
     Close {
-        draft: usize,
+        tab: TabKey,
+        highlighted: usize,
+    },
+    Import {
+        import: Rc<Import>,
+        summary: Summary,
         highlighted: usize,
     },
 }
@@ -63,6 +71,8 @@ impl Dialog {
             // A primeira opção, já marcada, não apaga nada.
             Self::Delete { .. } => &["Cancelar", "Excluir"],
             Self::Close { .. } => &["Salvar", "Descartar", "Cancelar"],
+            Self::Import { summary, .. } if summary.is_empty() => &["Cancelar"],
+            Self::Import { .. } => &["Cancelar", "Importar"],
         }
     }
 }
@@ -112,11 +122,11 @@ impl Workbench {
         );
     }
 
-    /// Fecha a caixa. A pergunta de fechar a aba não leva o foco à árvore, onde Delete
-    /// agiria sobre o item selecionado.
+    /// Fecha a caixa. A pergunta de fechar a aba e a de importação, que abre sozinha depois
+    /// da leitura, não levam o foco à árvore, onde Delete agiria sobre o item selecionado.
     pub fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let previous = self.return_focus.take();
-        if let Some(Dialog::Close { .. }) = self.dialog.take() {
+        if let Some(Dialog::Close { .. } | Dialog::Import { .. }) = self.dialog.take() {
             previous
                 .unwrap_or_else(|| self.focus.clone())
                 .focus(window, cx);
@@ -162,17 +172,22 @@ impl Workbench {
                     self.save_error = Some(error);
                 }
             }
-            &Dialog::Close { draft, .. } => {
+            &Dialog::Close { tab, .. } => {
                 self.close_dialog(window, cx);
                 if choice < 2 {
                     // A aba sai da tela, e com ela o que tinha o foco.
                     self.focus.focus(window, cx);
                 }
                 match choice {
-                    0 => self.save_and_close(draft, window, cx),
-                    1 => self.discard_and_close(draft, window, cx),
+                    0 => self.save_and_close(tab, window, cx),
+                    1 => self.discard_and_close(tab, window, cx),
                     _ => {}
                 }
+            }
+            Dialog::Import { import, .. } if choice == 1 => {
+                let import = import.clone();
+                self.close_dialog(window, cx);
+                self.apply_import(&import, window, cx);
             }
             _ => self.close_dialog(window, cx),
         }
@@ -183,7 +198,10 @@ impl Workbench {
             return;
         };
         let length = dialog.answers().len();
-        if let Dialog::Delete { highlighted, .. } | Dialog::Close { highlighted, .. } = dialog {
+        if let Dialog::Delete { highlighted, .. }
+        | Dialog::Close { highlighted, .. }
+        | Dialog::Import { highlighted, .. } = dialog
+        {
             *highlighted = (*highlighted + if forward { 1 } else { length - 1 }) % length;
             cx.notify();
         }
@@ -206,13 +224,29 @@ impl Workbench {
                 highlighted,
                 ..
             } => (question.clone(), *highlighted),
-            &Dialog::Close { draft, highlighted } => (
-                format!(
-                    "\"{}\" tem alterações não salvas.",
-                    self.drafts[draft].name.read(cx).value()
-                ),
+            Dialog::Import {
+                summary,
                 highlighted,
+                ..
+            } => (
+                if summary.is_empty() {
+                    "Nada a importar".to_owned()
+                } else {
+                    "Importar para o workspace?".to_owned()
+                },
+                *highlighted,
             ),
+            &Dialog::Close { tab, highlighted } => {
+                let name = match tab {
+                    TabKey::Request(id) => self.drafts[id].name.read(cx).value().to_string(),
+                    TabKey::Scope(id) => self.scope_name(id),
+                    TabKey::Environment(id) => self.environments[id].label(cx).to_string(),
+                };
+                (
+                    format!("\"{name}\" tem alterações não salvas."),
+                    highlighted,
+                )
+            }
         };
         let buttons = answers.iter().enumerate().map(|(choice, &label)| {
             action(("dialog-answer", choice))
@@ -265,6 +299,7 @@ impl Workbench {
                 card.child(div().text_color(rgb(TEXT_SECONDARY)).child(loss.clone()))
             }
             Dialog::Close { .. } => card,
+            Dialog::Import { summary, .. } => card.child(summary_view(summary)),
         };
         let card = card.child(div().flex().justify_end().gap_2().children(buttons));
         let card = if matches!(dialog, Dialog::Name { .. }) {

@@ -4,6 +4,8 @@ use std::fmt;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use crate::pairs::{is_disabled_line, read_pair_lines, write_pair_line};
+use crate::secret_refs::neutralize_items;
 use crate::workspace::{
     AuthType, BodyType, Collection, Environment, Folder, Request, Variables, new_id,
 };
@@ -40,6 +42,9 @@ pub enum FieldKind {
     FormFields,
     Variables,
     PathVariables,
+    Auth,
+    Url,
+    Body,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +71,7 @@ pub enum ImportIssue {
     ExtraBaseEnvironment,
     RenamedEnvironment,
     UnsupportedResource(&'static str),
+    SecretReference(FieldKind, usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +90,9 @@ impl fmt::Display for FieldKind {
             Self::FormFields => "campos de formulário",
             Self::Variables => "variáveis",
             Self::PathVariables => "variáveis de caminho",
+            Self::Auth => "autenticação",
+            Self::Url => "URL",
+            Self::Body => "corpo",
         })
     }
 }
@@ -155,6 +164,10 @@ impl fmt::Display for ImportIssue {
             Self::UnsupportedResource(kind) => {
                 write!(formatter, "Recurso sem suporte ignorado ({kind}).")
             }
+            Self::SecretReference(field, count) => write!(
+                formatter,
+                "Referências ao cofre vindas do arquivo removidas em {field}: {count}."
+            ),
         }
     }
 }
@@ -188,6 +201,12 @@ pub fn import_postman(bytes: &[u8]) -> Result<PostmanImport, ImportError> {
 }
 
 pub fn import_postman_value(data: &Value) -> Result<PostmanImport, ImportError> {
+    let mut import = read_postman_value(data)?;
+    neutralize_items(std::slice::from_mut(&mut import.item), &mut import.notes);
+    Ok(import)
+}
+
+fn read_postman_value(data: &Value) -> Result<PostmanImport, ImportError> {
     let root = data.as_object().ok_or(ImportError::NotObject)?;
     let mut walk = Walk::default();
     let mut issues = Vec::new();
@@ -423,7 +442,7 @@ impl Walk {
         let (url, params) = extract_url_and_params(request.get("url"), &mut issues);
         let mut headers = match request.get("header") {
             Some(Value::String(raw_headers)) => string_headers(raw_headers, &mut issues),
-            other => pair_lines(other, "key", ": ", FieldKind::Headers, &mut issues),
+            other => pair_lines(other, "key", ':', FieldKind::Headers, &mut issues),
         };
         let (body_type, body, content_type) = extract_body(request.get("body"), &mut issues);
         if let Some(content_type) = content_type {
@@ -450,6 +469,7 @@ impl Walk {
             params,
             body_type,
             body,
+            upload: None,
             auth_type,
             auth_name,
             auth_value,
@@ -461,10 +481,8 @@ impl Walk {
 
 /// Acrescenta o `Content-Type`, a menos que a requisição já defina um.
 pub(crate) fn add_content_type(headers: &mut String, content_type: &str) {
-    let defined = headers.lines().any(|line| {
-        line.split_once(':')
-            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"))
-    });
+    let defined = read_pair_lines(headers, ':')
+        .any(|line| line.enabled && line.name.eq_ignore_ascii_case("content-type"));
     if defined {
         return;
     }
@@ -515,7 +533,7 @@ fn extract_url_and_params(
                 .map(str::to_string)
                 .unwrap_or_else(|| build_structured_url(url_map));
             let mut params = if let Some(query) = url_map.get("query") {
-                let parsed = pair_lines(Some(query), "key", "=", FieldKind::Params, issues);
+                let parsed = pair_lines(Some(query), "key", '=', FieldKind::Params, issues);
                 let (address, fragment) = match raw_url.split_once('#') {
                     Some((address, fragment)) => (address, Some(fragment)),
                     None => (raw_url.as_str(), None),
@@ -538,11 +556,14 @@ fn extract_url_and_params(
                 }
             }
             // O Postman envia `%` e `+` como estão; em `params` o núcleo os codificaria de novo.
-            if params.contains(['%', '+']) {
-                let query: Vec<_> = params.split('\n').map(escape_query_pair).collect();
+            // As linhas desativadas não vão para a URL, onde passariam a ser enviadas.
+            let (disabled, enabled): (Vec<_>, Vec<_>) =
+                params.split('\n').partition(|line| is_disabled_line(line));
+            if enabled.iter().any(|line| line.contains(['%', '+'])) {
+                let query: Vec<_> = enabled.into_iter().map(escape_query_pair).collect();
                 let end = raw_url.find('#').unwrap_or(raw_url.len());
                 raw_url.insert_str(end, &format!("?{}", query.join("&")));
-                params.clear();
+                params = disabled.join("\n");
             }
             (raw_url, params)
         }
@@ -679,7 +700,7 @@ fn extract_body(
             let fields = pair_lines(
                 body.get("urlencoded"),
                 "key",
-                "=",
+                '=',
                 FieldKind::FormFields,
                 issues,
             );
@@ -772,20 +793,36 @@ fn read_auth_attributes(value: Option<&Value>) -> BTreeMap<String, String> {
 
 /// Na forma textual, o Postman marca um cabeçalho desativado com `//`.
 fn string_headers(raw: &str, issues: &mut Vec<ImportIssue>) -> String {
-    let (disabled, enabled): (Vec<_>, Vec<_>) = raw
-        .split('\n')
-        .partition(|line| line.trim_start().starts_with("//"));
-    if !disabled.is_empty() {
-        issues.push(ImportIssue::Disabled(FieldKind::Headers, disabled.len()));
+    let mut lines = Vec::new();
+    let mut incompatible = 0;
+    for line in raw.lines() {
+        let converted = match line.trim_start().strip_prefix("//") {
+            Some(disabled) => {
+                let (name, value) = disabled.split_once(':').unwrap_or(("", disabled));
+                write_pair_line(name, value.trim_start(), ':', false).ok()
+            }
+            // Um cabeçalho ativo começado por `# ` seria desativado em silêncio.
+            None => (!is_disabled_line(line)).then(|| line.to_owned()),
+        };
+        match converted {
+            Some(line) => lines.push(line),
+            None => incompatible += 1,
+        }
     }
-    enabled.join("\n")
+    if incompatible > 0 {
+        issues.push(ImportIssue::IncompatibleFields(
+            FieldKind::Headers,
+            incompatible,
+        ));
+    }
+    lines.join("\n")
 }
 
 /// `name_key` é o campo que guarda o nome de cada linha no formato de origem.
 pub(crate) fn pair_lines(
     items: Option<&Value>,
     name_key: &str,
-    joiner: &str,
+    separator: char,
     field: FieldKind,
     issues: &mut Vec<ImportIssue>,
 ) -> String {
@@ -793,7 +830,6 @@ pub(crate) fn pair_lines(
         return String::new();
     };
     let mut lines = Vec::new();
-    let mut disabled = 0;
     let mut incompatible = 0;
     for item in items {
         let Some(entry) = item.as_object() else {
@@ -802,23 +838,11 @@ pub(crate) fn pair_lines(
         let Some(key) = non_empty_str(entry.get(name_key)) else {
             continue;
         };
-        if is_disabled(entry) {
-            disabled += 1;
-            continue;
-        }
         let text = value_text(entry.get("value"));
-        if key.trim().is_empty()
-            || key.contains(joiner.trim_end())
-            || key.contains(['\r', '\n', '\0'])
-            || text.contains(['\r', '\n', '\0'])
-        {
-            incompatible += 1;
-            continue;
+        match write_pair_line(key, &text, separator, !is_disabled(entry)) {
+            Ok(line) => lines.push(line),
+            Err(_) => incompatible += 1,
         }
-        lines.push(format!("{key}{joiner}{text}"));
-    }
-    if disabled > 0 {
-        issues.push(ImportIssue::Disabled(field, disabled));
     }
     if incompatible > 0 {
         issues.push(ImportIssue::IncompatibleFields(field, incompatible));

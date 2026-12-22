@@ -11,6 +11,7 @@ use regex::Captures;
 use serde_json::{Map, Value, json};
 
 use crate::import::FOLDER_SEP;
+use crate::pairs::read_pair_lines;
 use crate::template::{BRACES, outside_tags};
 use crate::workspace::{
     AuthType, BodyType, Collection, Folder, Request, Variables, Workspace, new_id,
@@ -46,6 +47,7 @@ pub enum ExportLoss {
     UrlCredentials,
     IncompatibleLines,
     InactiveBody,
+    Upload,
     DuplicateFolders,
     VariableNames,
     VariablePrecedence,
@@ -72,6 +74,9 @@ impl fmt::Display for ExportLoss {
                 "Linhas sem nome ou separador em cabeçalhos, parâmetros ou formulários foram omitidas."
             }
             Self::InactiveBody => "O texto guardado em corpos do tipo Nenhum não é exportado.",
+            Self::Upload => {
+                "O campo upload (arquivo ou multipart) não é suportado e não foi exportado."
+            }
             Self::DuplicateFolders => "Pastas com o mesmo caminho foram unidas na primeira delas.",
             Self::VariableNames => "Há nomes de variáveis que o Insomnia não aceita.",
             Self::VariablePrecedence => {
@@ -340,6 +345,9 @@ impl Export {
         if !request.variables.is_empty() {
             self.lose(ExportLoss::RequestVariables);
         }
+        if request.upload.is_some() {
+            self.lose(ExportLoss::Upload);
+        }
         let url = self.without_user_info(&request.url);
         let url = self.text(&url);
         let headers = self.rows(&request.headers, ':');
@@ -435,26 +443,15 @@ impl Export {
         Value::Object(data)
     }
 
-    /// Linhas `nome<separador>valor`; o prefixo `# ` marca as desativadas.
     fn rows(&mut self, text: &str, separator: char) -> Vec<Value> {
         let mut rows = Vec::new();
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            let disabled = line.strip_prefix("# ");
-            let Some((name, value)) = disabled
-                .unwrap_or(line)
-                .split_once(separator)
-                .filter(|(name, _)| !name.trim().is_empty())
-            else {
+        for line in read_pair_lines(text, separator) {
+            if line.name.is_empty() {
                 self.lose(ExportLoss::IncompatibleLines);
                 continue;
-            };
-            let value = if separator == ':' {
-                value.trim_start()
-            } else {
-                value
-            };
-            let mut row = json!({"name": self.text(name.trim()), "value": self.text(value)});
-            if disabled.is_some() {
+            }
+            let mut row = json!({"name": self.text(line.name), "value": self.text(line.value)});
+            if !line.enabled {
                 row["disabled"] = Value::Bool(true);
             }
             rows.push(row);
@@ -479,12 +476,9 @@ impl Export {
 
 /// O tipo do corpo vem do cabeçalho, salvo quando mudaria a leitura do texto.
 fn text_mime_type(headers: &str) -> &str {
-    let declared = headers.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("content-type")
-            .then(|| value.trim())
-    });
+    let declared = read_pair_lines(headers, ':')
+        .find(|line| line.enabled && line.name.eq_ignore_ascii_case("content-type"))
+        .map(|line| line.value.trim());
     let structured = [
         "application/json",
         "application/x-www-form-urlencoded",
