@@ -7,7 +7,7 @@ use gpui_kit::{prelude::*, *};
 use crate::{
     Workbench, action,
     pairs::{flexible_cell, header_cell, table, table_header, table_row},
-    store::{EffectiveAuth, FROM_VAULT, Inspected, Screen, auth_label},
+    store::{EffectiveAuth, FROM_VAULT, Inspected, Scopes, Screen, auth_label},
     theme::*,
     upload::render_upload_preview,
 };
@@ -29,22 +29,30 @@ impl Workbench {
         }
     }
 
+    /// Escopos da requisição, com as alterações que ainda estão na tela.
+    pub fn request_scopes(&self, id: usize, cx: &App) -> Option<Scopes> {
+        let draft = &self.drafts[id];
+        self.store
+            .scopes(
+                draft.slot,
+                draft.collection_id.as_deref(),
+                draft.base.as_ref(),
+                &self.screen(cx),
+            )
+            .ok()
+    }
+
     /// Valor final das variáveis da requisição, com a precedência do núcleo.
     pub fn effective_values(&self, id: usize, cx: &App) -> HashMap<SharedString, SharedString> {
-        let draft = &self.drafts[id];
-        let Ok(scopes) = self.store.scopes(
-            draft.slot,
-            draft.collection_id.as_deref(),
-            draft.base.as_ref(),
-            &self.screen(cx),
-        ) else {
-            return HashMap::new();
-        };
-        scopes
-            .values(false, None)
-            .into_iter()
-            .map(|(name, value)| (name.into(), value.into()))
-            .collect()
+        self.request_scopes(id, cx)
+            .map(|scopes| {
+                scopes
+                    .values(false, None)
+                    .into_iter()
+                    .map(|(name, value)| (name.into(), value.into()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn inspection(&self, id: usize, cx: &App) -> Result<Inspected, String> {

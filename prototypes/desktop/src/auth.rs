@@ -12,7 +12,7 @@ use gpui_kit::{
 use myhttp_core::AuthType;
 
 use crate::{
-    Choice, ChoiceState, TabKey, Workbench, action, choice, field,
+    Choice, ChoiceState, TabKey, Workbench, action, choice, completion, field,
     store::{
         AUTH_KINDS, AuthFields, SaveError, auth_label, can_save, from_session, from_vault,
         replace_saved, save_literal, save_session, shared_keyring, uses_name,
@@ -79,11 +79,19 @@ impl AuthInputs {
                 }),
             ];
         for state in [&token, &name, &value] {
-            subscriptions.push(cx.subscribe(state, move |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.auth_changed(target, cx);
-                }
-            }));
+            subscriptions.push(
+                cx.subscribe(
+                    state,
+                    move |this, input, event: &InputEvent, cx| match event {
+                        InputEvent::Change => {
+                            this.auth_changed(target, cx);
+                            this.completion_auth_changed(target, &input, cx);
+                        }
+                        InputEvent::Blur => this.completion_blurred(&input, cx),
+                        _ => {}
+                    },
+                ),
+            );
         }
         Self {
             kind,
@@ -143,6 +151,34 @@ impl AuthInputs {
 }
 
 pub fn labeled(label: &'static str, state: &Entity<InputState>) -> Div {
+    labeled_input(
+        label,
+        Input::new(state)
+            .appearance(false)
+            .font_family(MONO)
+            .aria_label(label),
+    )
+}
+
+fn completion_labeled(
+    label: &'static str,
+    state: &Entity<InputState>,
+    cx: &Context<Workbench>,
+) -> Div {
+    labeled_input(
+        label,
+        completion::input_with_completion(
+            state,
+            cx,
+            Input::new(state)
+                .appearance(false)
+                .font_family(MONO)
+                .aria_label(label),
+        ),
+    )
+}
+
+fn labeled_input(label: &'static str, input: impl IntoElement) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -151,14 +187,7 @@ pub fn labeled(label: &'static str, state: &Entity<InputState>) -> Div {
         .gap(px(6.))
         .text_color(rgb(TEXT_MUTED))
         .child(label)
-        .child(
-            field().px_2().bg(rgb(BG_RAISED)).child(
-                Input::new(state)
-                    .appearance(false)
-                    .font_family(MONO)
-                    .aria_label(label),
-            ),
-        )
+        .child(field().px_2().bg(rgb(BG_RAISED)).child(input))
 }
 
 impl Workbench {
@@ -217,11 +246,11 @@ impl Workbench {
                     ),
             )
             .when(kind == AuthType::Bearer, |row| {
-                row.child(labeled("Token", &inputs.token))
+                row.child(completion_labeled("Token", &inputs.token, cx))
             })
             .when(uses_name(kind), |row| {
-                row.child(labeled(name_label, &inputs.name))
-                    .child(labeled(value_label, &inputs.value))
+                row.child(completion_labeled(name_label, &inputs.name, cx))
+                    .child(completion_labeled(value_label, &inputs.value, cx))
             })
             .when(kind == AuthType::Bearer || uses_name(kind), |row| {
                 row.child(
