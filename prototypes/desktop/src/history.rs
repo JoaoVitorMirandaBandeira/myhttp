@@ -169,6 +169,12 @@ impl HistoryPanel {
     pub fn error(&self) -> Option<&str> {
         self.write_error.as_deref().or(self.read_error.as_deref())
     }
+
+    /// Tira os erros da tela; uma falha nova de leitura ou de gravação os traz de volta.
+    pub fn dismiss_error(&mut self) {
+        self.write_error = None;
+        self.read_error = None;
+    }
 }
 
 fn status_text(entry: &Entry) -> (String, u32) {

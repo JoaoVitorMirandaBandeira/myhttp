@@ -48,6 +48,9 @@ pub use vault::{
 const DESCRIPTIONS: &str = "desktop_descriptions";
 const DISABLED: &str = "desktop_disabled_variables";
 const SECRETS: &str = "desktop_secret_variables";
+/// Marcador de rascunhos da versão anterior, que guardava sem o segredo que o arquivo ainda
+/// não tinha. Só é mantido em rascunhos que já o têm, até a requisição ser salva; nunca
+/// chega a ela.
 const REDACTED_DRAFT: &str = "desktop_redacted_draft";
 const FOLDER_SEP: &str = " / ";
 
