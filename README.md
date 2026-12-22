@@ -106,7 +106,7 @@ cargo run --locked -p myhttp-engine -- --workspace /caminho/workspace-novo.json 
 
 Coleções mantêm a hierarquia de pastas, variáveis, cabeçalhos e os modos de autenticação (Bearer, Basic e API key) e de corpo (JSON, texto e urlencoded) suportados pelo núcleo. Corpos XML, HTML e JavaScript ganham o `Content-Type` correspondente quando a requisição não define um. A autenticação e as variáveis da coleção e das pastas continuam nelas: requisições sem `auth` herdam e `noauth` fica como Nenhuma. Ao importar um ambiente em um workspace novo, ele se torna o ambiente ativo.
 
-O comando lista, por item, o que não foi importado ou foi ajustado: scripts (nunca executados), autenticações sem suporte (definidas como Nenhuma), corpos form-data, binários e GraphQL, exemplos de resposta, itens desativados e pastas renomeadas. O relatório não mostra valores de campos. Os valores importados ficam no arquivo com permissão `0600`.
+O comando lista, por item, o que não foi importado ou foi ajustado: scripts (nunca executados), autenticações sem suporte (definidas como Nenhuma), corpos form-data, binários e GraphQL, exemplos de resposta, variáveis e corpos desativados e pastas renomeadas. Cabeçalhos, parâmetros e campos de formulário desativados são mantidos como linhas começadas por `# `, que não são enviadas. O relatório não mostra valores de campos. Os valores importados ficam no arquivo com permissão `0600`.
 
 ### Importar e exportar no Insomnia
 

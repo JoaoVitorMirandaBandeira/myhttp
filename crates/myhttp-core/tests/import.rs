@@ -92,11 +92,6 @@ fn nested_collection_migrates_request_details_and_notes() {
             note(NoteScope::Request, "Pasta / Editar", ImportIssue::Scripts),
             note(
                 NoteScope::Request,
-                "Pasta / Editar",
-                ImportIssue::Disabled(FieldKind::Params, 1)
-            ),
-            note(
-                NoteScope::Request,
                 "Pasta / Upload",
                 ImportIssue::UnsupportedBody("form-data")
             ),
@@ -113,7 +108,7 @@ fn nested_collection_migrates_request_details_and_notes() {
     assert_eq!(edit.folder, "Pasta");
     assert_eq!(edit.method, "PUT");
     assert_eq!(edit.url, "{{baseUrl}}/items/42");
-    assert_eq!(edit.params, "a=1");
+    assert_eq!(edit.params, "a=1\n# hidden=2");
     assert_eq!(edit.headers, "Accept: application/json");
     assert_eq!(edit.body_type, BodyType::Json);
     assert_eq!(edit.body, "{}");
@@ -224,11 +219,6 @@ fn imports_all_auth_modes_body_modes_and_nested_folders() {
             note(NoteScope::Folder, "V1", ImportIssue::Scripts),
             note(
                 NoteScope::Request,
-                "V1 / Admin / Herdada Basic",
-                ImportIssue::Disabled(FieldKind::FormFields, 1)
-            ),
-            note(
-                NoteScope::Request,
                 "V1 / Admin / API Key Query",
                 ImportIssue::DisabledBody
             ),
@@ -253,7 +243,7 @@ fn imports_all_auth_modes_body_modes_and_nested_folders() {
     assert_eq!(r0.auth_name, "");
     assert_eq!(r0.auth_value, "");
     assert_eq!(r0.body_type, BodyType::Form);
-    assert_eq!(r0.body, "k1=v1\nnum=7");
+    assert_eq!(r0.body, "k1=v1\n# skip=no\nnum=7");
 
     let r1 = &collection.requests[1];
     assert_eq!(r1.auth_type, AuthType::ApiHeader);
@@ -396,7 +386,8 @@ fn keeps_already_encoded_query_in_the_url() {
     });
     let collection = collection_from(&data);
     let request = &collection.requests[0];
-    assert_eq!(request.params, "");
+    // Só as linhas ativas vão para a URL: a desativada continua fora do envio.
+    assert_eq!(request.params, "# off=SEGREDO");
     assert_eq!(
         request.url,
         "https://example.com/u/7?email=ana%2Btag@example.com&q=a+b%20c%26d%23e&v={{ meu termo }}&volta=/:id#topo"
@@ -541,27 +532,12 @@ fn fixture_keeps_scopes_common_bodies_and_reports_each_item() {
             note(
                 NoteScope::Request,
                 "Pedidos / Listar",
-                ImportIssue::Disabled(FieldKind::Params, 1)
-            ),
-            note(
-                NoteScope::Request,
-                "Pedidos / Listar",
-                ImportIssue::Disabled(FieldKind::Headers, 1)
-            ),
-            note(
-                NoteScope::Request,
-                "Pedidos / Listar",
                 ImportIssue::Examples(1)
             ),
             note(
                 NoteScope::Request,
                 "Pedidos / Público",
                 ImportIssue::Scripts
-            ),
-            note(
-                NoteScope::Request,
-                "Pedidos / Formulário",
-                ImportIssue::Disabled(FieldKind::FormFields, 1)
             ),
             note(
                 NoteScope::Folder,
@@ -605,7 +581,19 @@ fn fixture_keeps_scopes_common_bodies_and_reports_each_item() {
     assert_eq!(collection.folders[1].auth_type, AuthType::None);
     assert!(!collection.variables.contains_key("antiga"));
 
-    // Nem script, nem exemplo, nem item desativado chegam ao workspace.
+    // Itens desativados de cabeçalhos, parâmetros e formulários viram linhas desativadas.
+    let request = |name: &str| collection.requests.iter().find(|r| r.name == name).unwrap();
+    assert_eq!(
+        request("Listar").params,
+        "pagina=1\n# chave=SEGREDO-parametro"
+    );
+    assert_eq!(
+        request("Listar").headers,
+        "Accept: application/json\n# X-Antigo: SEGREDO-cabecalho"
+    );
+    assert_eq!(request("Formulário").body, "a=1\n# senha=SEGREDO-campo");
+
+    // Nem script, nem exemplo, nem variável ou corpo desativado chegam ao workspace.
     let workspace = Workspace {
         collections: vec![collection.clone()],
         ..Workspace::default()
@@ -618,9 +606,6 @@ fn fixture_keeps_scopes_common_bodies_and_reports_each_item() {
         "SCRIPT-",
         "EXEMPLO-",
         "SEGREDO-variavel-desativada",
-        "SEGREDO-parametro",
-        "SEGREDO-cabecalho",
-        "SEGREDO-campo",
         "SEGREDO-oauth",
         "SEGREDO-caminho",
         "SEGREDO-binario",
@@ -638,6 +623,7 @@ fn fixture_keeps_scopes_common_bodies_and_reports_each_item() {
         header(&list, "authorization"),
         Some("Basic YW5hOlNFR1JFRE8tcGFzdGE=")
     );
+    assert_eq!(header(&list, "x-antigo"), None);
     assert_eq!(
         header(&prepare(&collection, "Público"), "authorization"),
         None
@@ -716,6 +702,7 @@ fn reports_ignored_items_and_keeps_text_headers_enabled() {
         {
             "name": "texto\u{1b}[31m",
             "variable": [{"key": "local", "value": "1"}],
+            "event": [{"listen": "test"}],
             "request": {"url": "https://example.com", "header": "X-A: 1\n//X-B: 2"}
         },
         folder
@@ -727,7 +714,7 @@ fn reports_ignored_items_and_keeps_text_headers_enabled() {
         [
             ImportIssue::InvalidItem,
             ImportIssue::InvalidItem,
-            ImportIssue::Disabled(FieldKind::Headers, 1),
+            ImportIssue::Scripts,
             ImportIssue::TooDeep,
         ]
     );
@@ -736,8 +723,80 @@ fn reports_ignored_items_and_keeps_text_headers_enabled() {
         panic!("coleção esperada");
     };
     assert_eq!(collection.requests.len(), 1);
-    assert_eq!(collection.requests[0].headers, "X-A: 1");
+    assert_eq!(collection.requests[0].headers, "X-A: 1\n# X-B: 2");
     assert_eq!(collection.requests[0].variables["local"], "1");
+}
+
+#[test]
+fn text_headers_keep_disabled_lines_and_report_what_has_no_pair() {
+    let data = json!({"item": [{"name": "Texto", "request": {
+        "url": "https://example.com",
+        "header": "X-A: 1\r\n// X-B: {{ausente}}\r\n//comentário\r\n# X-C: 3\r\n//Content-Type: a/b\r\n",
+        "body": {"mode": "raw", "raw": "<a/>", "options": {"raw": {"language": "xml"}}}
+    }}]});
+    let imported = import_postman_value(&data).unwrap();
+    assert_eq!(
+        imported.notes,
+        [note(
+            NoteScope::Request,
+            "Texto",
+            ImportIssue::IncompatibleFields(FieldKind::Headers, 2)
+        )]
+    );
+    let ImportedItem::Collection(collection) = imported.item else {
+        panic!("coleção esperada");
+    };
+    assert_eq!(
+        collection.requests[0].headers,
+        "X-A: 1\n# X-B: {{ausente}}\n# Content-Type: a/b\nContent-Type: application/xml"
+    );
+    let prepared = prepare(&collection, "Texto");
+    assert_eq!(header(&prepared, "content-type"), Some("application/xml"));
+    assert_eq!(header(&prepared, "x-b"), None);
+}
+
+#[test]
+fn disabled_rows_survive_the_encoded_query_and_unrepresentable_names_are_reported() {
+    let data = json!({"item": [{"name": "Consulta", "request": {
+        "url": {
+            "raw": "https://example.com/a",
+            "query": [
+                {"key": "antes", "value": "{{ausente}}", "disabled": true},
+                {"key": "q", "value": "a%20b"},
+                {"key": "depois", "value": "x+y=:z", "disabled": true},
+                {"key": "# ativo", "value": "1"},
+                {"key": "# guardado", "value": "", "disabled": true}
+            ]
+        },
+        "header": [
+            {"key": "X-Um", "value": "1"},
+            {"key": "X-Um", "value": "1"},
+            {"key": "X-Vazio", "value": "", "disabled": true}
+        ]
+    }}]});
+    let imported = import_postman_value(&data).unwrap();
+    assert_eq!(
+        imported.notes,
+        [note(
+            NoteScope::Request,
+            "Consulta",
+            ImportIssue::IncompatibleFields(FieldKind::Params, 1)
+        )]
+    );
+    let ImportedItem::Collection(collection) = imported.item else {
+        panic!("coleção esperada");
+    };
+    let request = &collection.requests[0];
+    assert_eq!(request.url, "https://example.com/a?q=a%20b");
+    assert_eq!(
+        request.params,
+        "# antes={{ausente}}\n# depois=x+y=:z\n# # guardado="
+    );
+    assert_eq!(request.headers, "X-Um: 1\nX-Um: 1\n# X-Vazio: ");
+    assert_eq!(
+        prepare(&collection, "Consulta").url.as_str(),
+        "https://example.com/a?q=a%20b"
+    );
 }
 
 #[test]

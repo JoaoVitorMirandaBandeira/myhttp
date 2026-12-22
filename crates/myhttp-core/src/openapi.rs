@@ -14,6 +14,7 @@ use serde_json::{Map, Number, Value};
 use thiserror::Error;
 use url::{Url, form_urlencoded};
 
+use crate::pairs::write_pair_line;
 use crate::workspace::{AuthType, BodyType, Collection, Folder, Request, Variables, new_id};
 
 /// Tamanho máximo do documento de origem.
@@ -1328,7 +1329,7 @@ impl<'a> Importer<'a> {
             let valid = if header {
                 HeaderName::from_bytes(name.as_bytes()).is_ok()
             } else {
-                !name.trim().is_empty() && !name.contains('=') && is_safe_value(name)
+                write_pair_line(name, "", '=', true).is_ok() && is_safe_value(name)
             };
             if !valid {
                 reasons.add(format!("Nome de parâmetro sem suporte: {shown}."));
@@ -1701,16 +1702,17 @@ fn present(value: Option<&Value>) -> Option<&Value> {
 const SKIPPED_FIELDS: Issue = "Há campos do formulário que não foram copiados.";
 
 fn push_form_line(output: &mut String, key: &str, value: &str, reasons: &mut Reasons) {
-    if key.trim().is_empty() || key.contains('=') || !is_safe_value(key) || !is_safe_value(value) {
+    let line = write_pair_line(key, value, '=', true)
+        .ok()
+        .filter(|_| is_safe_value(key) && is_safe_value(value));
+    let Some(line) = line else {
         reasons.add(SKIPPED_FIELDS);
         return;
-    }
+    };
     if !output.is_empty() {
         output.push('\n');
     }
-    output.push_str(key);
-    output.push('=');
-    output.push_str(value);
+    output.push_str(&line);
 }
 
 fn list_or_single(value: &Value) -> &[Value] {

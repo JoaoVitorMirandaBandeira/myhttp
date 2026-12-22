@@ -394,14 +394,14 @@ impl Tree<'_> {
         let mut headers = pair_lines(
             template.rows(request.get("headers")).as_ref(),
             "name",
-            ": ",
+            ':',
             FieldKind::Headers,
             &mut issues,
         );
         let params = pair_lines(
             template.rows(request.get("parameters")).as_ref(),
             "name",
-            "=",
+            '=',
             FieldKind::Params,
             &mut issues,
         );
@@ -471,16 +471,13 @@ impl Template {
         })
     }
 
-    /// Copia linhas `name`/`value` com os modelos convertidos, mantendo as marcas de desativada.
+    /// Copia linhas `name`/`value` com os modelos convertidos, inclusive as desativadas.
     fn rows(&mut self, rows: Option<&Value>) -> Option<Value> {
         let mut rows = rows?.clone();
         for row in rows.as_array_mut().into_iter().flatten() {
             let Some(row) = row.as_object_mut() else {
                 continue;
             };
-            if is_disabled(row) {
-                continue;
-            }
             for key in ["name", "value"] {
                 if let Some(Value::String(text)) = row.get_mut(key) {
                     *text = self.rewrite(text);
@@ -640,7 +637,7 @@ fn read_body(
             let fields = pair_lines(
                 template.rows(body.get("params")).as_ref(),
                 "name",
-                "=",
+                '=',
                 FieldKind::FormFields,
                 issues,
             );

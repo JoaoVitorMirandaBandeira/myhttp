@@ -8,6 +8,7 @@ use regex::Regex;
 use thiserror::Error;
 use url::form_urlencoded;
 
+use crate::pairs::write_pair_line;
 use crate::workspace::{AuthType, BodyType, Request, new_id};
 
 /// Mesma sintaxe de variável usada na preparação da requisição.
@@ -454,11 +455,12 @@ pub fn is_header_name(name: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(ch))
 }
 
-fn fits_in_line(name: &str, value: &str) -> bool {
-    !name.is_empty()
-        && name.trim() == name
-        && !name.contains(['=', '\r', '\n'])
-        && !value.contains(['\r', '\n'])
+/// Linha ativa `nome=valor`, só quando ela reproduz o par sem alterações.
+fn exact_line(name: &str, value: &str) -> Option<String> {
+    if name.trim() != name {
+        return None;
+    }
+    write_pair_line(name, value, '=', true).ok()
 }
 
 /// Converte o corpo em linhas `nome=valor` somente se o envio reproduzir os mesmos bytes.
@@ -471,13 +473,10 @@ fn form_lines(body: &str) -> Option<String> {
         let (raw_name, raw_value) = pair.split_once('=')?;
         let name = decode_form_component(raw_name)?;
         let value = decode_form_component(raw_value)?;
-        if !fits_in_line(&name, &value)
-            || encode_form_component(&name) != raw_name
-            || encode_form_component(&value) != raw_value
-        {
+        if encode_form_component(&name) != raw_name || encode_form_component(&value) != raw_value {
             return None;
         }
-        lines.push(format!("{name}={value}"));
+        lines.push(exact_line(&name, &value)?);
     }
     Some(lines.join("\n"))
 }
@@ -1027,7 +1026,7 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
         .map(|item| {
             let (name, value) = item.split_once('=').filter(|_| !item.starts_with('+'))?;
             let name = decode_form_component(name)?;
-            fits_in_line(&name, value).then(|| format!("{name}={value}"))
+            exact_line(&name, value)
         })
         .collect();
     if let Some(lines) = as_params {

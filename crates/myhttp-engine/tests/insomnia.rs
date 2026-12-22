@@ -68,6 +68,10 @@ fn export_command_strips_credentials_and_can_be_imported_again() {
     folder.auth_type = AuthType::Basic;
     folder.auth_name = "usuario-literal".into();
     folder.auth_value = "SEGREDO-literal".into();
+    // Desativar uma linha não a livra da limpeza.
+    let request = &mut workspace.collections[0].requests[0];
+    request.headers += "\n# Authorization: Bearer SEGREDO-cabecalho-desativado";
+    request.params += "\n# api_key=SEGREDO-consulta-desativada";
     workspace.save(&original).unwrap();
     let before = fs::read(&original).unwrap();
 
@@ -75,7 +79,11 @@ fn export_command_strips_credentials_and_can_be_imported_again() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(!stdout.contains("SEGREDO"), "{stdout}");
+    // Itens desativados de nome comum são exportados como os ativos; o resto não pode sair.
+    let others = stdout
+        .replace("SEGREDO-parametro", "")
+        .replace("SEGREDO-campo", "");
+    assert!(!others.contains("SEGREDO"), "{stdout}");
     assert!(!stderr.contains("SEGREDO"), "{stderr}");
     assert!(stderr.contains("Perda: valores sensíveis removidos: "));
     assert!(stderr.contains("Perda: Há tags {% %}"));
@@ -90,6 +98,15 @@ fn export_command_strips_credentials_and_can_be_imported_again() {
     assert_eq!(collection.folders[1].auth_type, AuthType::Basic);
     assert_eq!(collection.folders[1].auth_name, "usuario-literal");
     assert_eq!(collection.folders[1].auth_value, "");
+    let list = collection
+        .requests
+        .iter()
+        .find(|request| request.name == "Listar")
+        .unwrap();
+    assert_eq!(
+        list.params,
+        "pagina={{pagina}}\n# debug=SEGREDO-parametro\n# api_key="
+    );
     assert_eq!(again.environments.len(), 2);
 }
 
