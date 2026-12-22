@@ -1,6 +1,7 @@
 use std::{collections::HashMap, fmt};
 
 use gpui_kit::SharedString;
+use myhttp_core::json_fake_examples;
 
 use crate::environments::resolve;
 
@@ -221,7 +222,13 @@ pub fn diagnose_json(
         return None;
     }
 
-    let resolution = resolve(template, variables);
+    // Dado falso sem variável do usuário entra como o envio o geraria, com a regra de aspas do núcleo.
+    let filled = json_fake_examples(template, |name| {
+        variables
+            .get(&SharedString::new(name))
+            .map(|value| value.as_str())
+    });
+    let resolution = resolve(&filled, variables);
     if !resolution.missing.is_empty() {
         let message = if resolution.missing.len() == 1 {
             format!(
@@ -608,5 +615,49 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn fake_data_is_valid_json_with_and_without_quotes() {
+        let vars = HashMap::new();
+        for key in myhttp_core::FAKE_KEYS {
+            let reference = format!("{{{{faker.{}}}}}", key.name);
+            for template in [
+                format!(r#"{{"valor": {reference}}}"#),
+                format!(r#"{{"valor": "{reference}"}}"#),
+            ] {
+                assert!(
+                    diagnose_json("JSON", &template, &vars, "Local").is_none(),
+                    "{template}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn user_variable_named_like_fake_data_keeps_its_value() {
+        let mut vars = HashMap::new();
+        vars.insert("faker.nome".into(), "Maria Silva".into());
+        // Valor cru sem aspas continua sendo erro, como qualquer variável do usuário.
+        let raw = diagnose_json("JSON", r#"{"nome": {{faker.nome}}}"#, &vars, "Local").unwrap();
+        assert!(raw.contains("JSON inválido"), "{raw}");
+        assert!(diagnose_json("JSON", r#"{"nome": "{{faker.nome}}"}"#, &vars, "Local").is_none());
+
+        // Com aspas no próprio valor, o texto cru sem aspas no template fica válido.
+        vars.insert("faker.nome".into(), "\"Ana\"".into());
+        assert!(diagnose_json("JSON", r#"{"nome": {{faker.nome}}}"#, &vars, "Local").is_none());
+    }
+
+    #[test]
+    fn unknown_fake_key_is_still_reported_missing() {
+        let diagnostic = diagnose_json(
+            "JSON",
+            r#"{"a": {{faker.inexistente}}}"#,
+            &HashMap::new(),
+            "Local",
+        )
+        .unwrap();
+        assert!(diagnostic.contains("{{faker.inexistente}}"), "{diagnostic}");
+        assert!(!diagnostic.contains("JSON inválido"), "{diagnostic}");
     }
 }

@@ -291,3 +291,19 @@ fn inspection_does_not_report_faker_as_missing() {
     assert!(ws.inspect("r").is_ok());
     assert!(ws.prepare("r").is_ok());
 }
+
+#[test]
+fn json_examples_follow_the_quotes_of_the_text_around_them() {
+    // `{{"}}` não é variável: as aspas dele contam, e o `faker` depois dele está fora de aspas.
+    let text = r#"{"b":"{{"}}, "n": {{faker.nome}}, "t": "{{faker.nome}}"}"#;
+    let filled = myhttp_core::json_fake_examples(text, |_| None);
+    assert_eq!(
+        filled,
+        r#"{"b":"{{"}}, "n": "Maria Silva", "t": "Maria Silva"}"#
+    );
+    // Variável do usuário fica como está, e o estado segue o valor dela.
+    let user = myhttp_core::json_fake_examples(r#"{"n": {{x}}, "m": {{faker.inteiro}}}"#, |name| {
+        (name == "x").then_some("\"ok\"")
+    });
+    assert_eq!(user, r#"{"n": {{x}}, "m": 42}"#);
+}

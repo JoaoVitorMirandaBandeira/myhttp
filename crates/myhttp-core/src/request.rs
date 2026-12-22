@@ -371,21 +371,57 @@ fn resolve<'a>(
     Ok(output.text)
 }
 
-/// Gera um valor de `faker`. Fora do JSON sai o texto puro; no JSON, texto vira string com
-/// escape, número e booleano saem crus, e dentro de aspas sai só o texto escapado.
+/// Gera um valor de `faker`. Fora do JSON sai o texto puro; no JSON, a regra de `json_fake`.
 fn append_fake(output: &mut Output, key: &FakeKey) -> Result<(), PrepareError> {
     let value = key.generate();
     if output.json.is_none() {
         return output.push(&value);
     }
-    let quoted = serde_json::to_string(&value).expect("texto sempre serializa");
-    if output.in_string() {
-        return output.push(&quoted[1..quoted.len() - 1]);
+    output.push(&json_fake(key, &value, output.in_string()))
+}
+
+/// Como um valor de `faker` entra num corpo JSON: texto vira string com escape, número e
+/// booleano saem crus, e dentro de aspas sai só o texto escapado.
+fn json_fake(key: &FakeKey, value: &str, in_string: bool) -> String {
+    let quoted = serde_json::to_string(value).expect("texto sempre serializa");
+    if in_string {
+        return quoted[1..quoted.len() - 1].to_owned();
     }
     match key.kind {
-        FakeKind::Text => output.push(&quoted),
-        FakeKind::Number | FakeKind::Boolean => output.push(&value),
+        FakeKind::Text => quoted,
+        FakeKind::Number | FakeKind::Boolean => value.to_owned(),
     }
+}
+
+/// Troca cada `{{faker.<chave>}}` sem variável do usuário pelo exemplo fixo, com a regra JSON do
+/// envio. A variável do usuário, quando `lookup` a acha, fica como está; o estado de aspas segue
+/// o valor dela, porque ele entra cru. Serve à análise da janela, que não gera valores.
+pub fn json_fake_examples<'a>(text: &str, lookup: impl Fn(&str) -> Option<&'a str>) -> String {
+    let mut state = JsonState::default();
+    let mut out = String::with_capacity(text.len());
+    let mut end = 0;
+    for captures in VARIABLE.captures_iter(text) {
+        let found = captures.get(0).expect("captura completa");
+        let key = captures.get(1).expect("nome da variável").as_str().trim();
+        let before = &text[end..found.start()];
+        before.chars().for_each(|ch| state.step(ch));
+        out.push_str(before);
+        end = found.end();
+        match (lookup(key), fake_key(key)) {
+            (Some(value), _) => {
+                value.chars().for_each(|ch| state.step(ch));
+                out.push_str(found.as_str());
+            }
+            (None, Some(fake)) => out.push_str(&json_fake(fake, fake.example, state.in_string)),
+            // Não é variável nem faker: o texto fica como está, e as aspas que ele tem contam.
+            (None, None) => {
+                found.as_str().chars().for_each(|ch| state.step(ch));
+                out.push_str(found.as_str());
+            }
+        }
+    }
+    out.push_str(&text[end..]);
+    out
 }
 
 fn expand<'a>(

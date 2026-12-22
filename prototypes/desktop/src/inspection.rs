@@ -42,22 +42,34 @@ impl Workbench {
             .ok()
     }
 
+    /// Valor final das variáveis que o usuário definiu, com a precedência do núcleo. Sem os
+    /// dados falsos: a análise do corpo precisa saber o que foi definido de fato.
+    pub fn user_values(&self, id: usize, cx: &App) -> HashMap<SharedString, SharedString> {
+        self.scope_values(id, cx).unwrap_or_default()
+    }
+
     /// Valor final das variáveis da requisição, com a precedência do núcleo. Os dados falsos
     /// entram com o exemplo, para não aparecer como ausentes; o envio gera outro valor.
     pub fn effective_values(&self, id: usize, cx: &App) -> HashMap<SharedString, SharedString> {
-        self.request_scopes(id, cx)
-            .map(|scopes| {
-                let mut values: HashMap<SharedString, SharedString> = scopes
-                    .values(false, None)
-                    .into_iter()
-                    .map(|(name, value)| (name.into(), value.into()))
-                    .collect();
+        self.scope_values(id, cx)
+            .map(|mut values| {
                 for (name, example) in fake_examples() {
                     values.entry(name.into()).or_insert_with(|| example.into());
                 }
                 values
             })
             .unwrap_or_default()
+    }
+
+    /// Variáveis do usuário; `None` se os escopos da requisição não montam.
+    fn scope_values(&self, id: usize, cx: &App) -> Option<HashMap<SharedString, SharedString>> {
+        self.request_scopes(id, cx).map(|scopes| {
+            scopes
+                .values(false, None)
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect()
+        })
     }
 
     pub fn inspection(&self, id: usize, cx: &App) -> Result<Inspected, String> {

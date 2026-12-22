@@ -1092,8 +1092,14 @@ impl Scopes {
                 }
             }
         }
-        // Dados falsos não têm definição; a prévia avisa que o valor muda a cada envio.
+        // Dados falsos não têm definição; a prévia avisa que o valor muda a cada envio. Um nome que
+        // o núcleo acha definido para esta requisição é variável do usuário, mesmo sem valor válido.
+        let names: Vec<&str> = fakes.iter().map(String::as_str).collect();
+        let defined = self.origins(&names);
         for name in fakes {
+            if defined.contains_key(&name) {
+                continue;
+            }
             variables
                 .entry(name.clone())
                 .or_insert_with(|| UsedVariable {

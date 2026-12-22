@@ -36,7 +36,7 @@ pub use persistence::{Migration, MigrationError, SaveError, migrate_workspace};
 pub use reimport::{Duplicate, ReimportError};
 pub use request::{
     Inspection, PrepareError, PreparedField, PreparedRequest, PreparedUpload, Scope,
-    is_variable_name,
+    is_variable_name, json_fake_examples,
 };
 pub use secret_refs::SECRET_REF_PREFIX;
 pub use workspace::{

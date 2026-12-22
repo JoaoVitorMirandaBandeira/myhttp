@@ -1343,3 +1343,58 @@ fn faker_references_are_not_reported_missing_and_change_on_send() {
     let second = store.prepare(&edit, &screen).ok().unwrap().request;
     assert_ne!(header(&first, "x-id"), header(&second, "x-id"));
 }
+
+#[test]
+fn user_variable_named_like_fake_data_is_not_labeled_as_fake() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    // Definida pelo usuário com um valor que não resolve: é a variável dele, não um dado falso.
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(Variable {
+            name: "faker.nome".into(),
+            value: "{{nao_existe}}".into(),
+            enabled: true,
+            secret: false,
+        });
+    let mut edit = tab(&store, 0);
+    edit.form.headers = vec![Row::new("X-Nome", "{{faker.nome}}")];
+
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert!(
+        inspected
+            .variables
+            .iter()
+            .all(|variable| variable.origin != FAKE_ORIGIN),
+        "{:?}",
+        inspected.variables
+    );
+    assert!(
+        inspected
+            .errors
+            .iter()
+            .any(|error| error.contains("nao_existe")),
+        "{:?}",
+        inspected.errors
+    );
+}
+
+#[test]
+fn fake_data_stays_fake_when_only_a_sibling_folder_defines_its_name() {
+    let (_dir, mut store) = scoped();
+    let mut next = store.workspace().clone();
+    // A pasta "Contas" não é ancestral da requisição da raiz (índice 1): o núcleo não a usa.
+    next.collections[0].folders[0]
+        .variables
+        .insert("faker.nome".into(), "da-pasta".into());
+    store.write(next).unwrap();
+    let screen = screen(&store);
+    let mut edit = tab(&store, 1);
+    edit.form.headers = vec![Row::new("X-Nome", "{{faker.nome}}")];
+
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert_eq!(used(&inspected, "faker.nome").origin, FAKE_ORIGIN);
+}

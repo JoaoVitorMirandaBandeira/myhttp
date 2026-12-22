@@ -326,11 +326,13 @@ impl Workbench {
                         .child(format!("Content-Type: {mime}")),
                 )
             });
+        // A análise precisa saber o que o usuário definiu, então recebe os valores sem exemplos.
+        let user_variables = self.user_values(request, cx);
         let validation = |editor: &Entity<EditorState>, label: &str| {
             diagnose_json(
                 label,
                 &editor.read(cx).value(),
-                &variables,
+                &user_variables,
                 &environment_name,
             )
         };
