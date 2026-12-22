@@ -126,6 +126,11 @@ impl TransportClient {
             if let RedirectPolicy::Follow { max_redirects } = self.options.redirect_policy
                 && is_redirect_status(status)
                 && let Some(location) = first_header_str(response.headers(), "location")
+                // Com mTLS, o certificado de cliente não é apresentado a outra origem.
+                && !(self.options.tls.client_identity.is_some()
+                    && current_url
+                        .join(location)
+                        .is_ok_and(|next| !same_origin(&current_url, &next)))
             {
                 if redirects.len() >= max_redirects {
                     return Err(TransportError::redirect_limit(format!(

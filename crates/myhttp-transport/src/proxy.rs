@@ -331,11 +331,14 @@ async fn establish_connect_tunnel(
 
 fn parse_status_code(response: &[u8]) -> Option<u16> {
     let line = response.split(|byte| *byte == b'\r').next()?;
-    let mut parts = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
-    if !parts.next()?.starts_with("HTTP/1.") {
+    // A descrição do status pode não ser UTF-8; só a versão e o código são lidos.
+    let mut parts = line
+        .split(u8::is_ascii_whitespace)
+        .filter(|part| !part.is_empty());
+    if !parts.next()?.starts_with(b"HTTP/1.") {
         return None;
     }
-    parts.next()?.parse().ok()
+    std::str::from_utf8(parts.next()?).ok()?.parse().ok()
 }
 
 pub(crate) struct ProxyStream {
@@ -427,6 +430,12 @@ mod tests {
         assert!(bypasses("http://[::1]:9000/"));
         assert!(bypasses("http://[fe80::1]/"));
         assert!(!bypasses("https://externo.exemplo/"));
+    }
+
+    #[test]
+    fn reads_status_code_with_non_utf8_reason_phrase() {
+        let response = b"HTTP/1.1 407 Autentica\xE7\xE3o\r\n\r\n";
+        assert_eq!(parse_status_code(response), Some(407));
     }
 
     #[test]

@@ -39,6 +39,7 @@ Motivações principais:
 - **CA adicional e mTLS (`TlsOptions`)**:
   - Raízes do sistema (`use_native_roots`) combináveis com CAs adicionais em DER (`additional_root_certs`), mantendo verificação TLS sempre ativa.
   - Autenticação mTLS opcional via `ClientIdentity`: cadeia de certificados do cliente em DER (certificado folha primeiro) e chave privada em DER (PKCS#8, PKCS#1 ou SEC1). Cadeia vazia, DER inválido ou chave privada incompatível com o certificado falham imediatamente em `TransportClient::new` com `ErrorKind::Tls` e mensagem clara.
+  - Com `ClientIdentity`, `RedirectPolicy::Follow` não segue redirecionamento para outra origem (esquema, host ou porta): devolve a própria resposta 3xx, como em `RedirectPolicy::None`.
 - **Erros identificáveis e proteção de segredos**:
   - `ErrorKind::Proxy` (`proxy`) cobre proxy inacessível, falha de comunicação com o proxy, autenticação recusada (`407`, inclusive em requisições `http` via proxy, diferenciando-a de uma resposta `HttpResponse` do destino) e `CONNECT` recusado com o código de status HTTP retornado pelo proxy.
   - Falha de verificação TLS do destino através do túnel `CONNECT` e exigência ou rejeição de certificado de cliente mTLS pelo destino permanecem classificadas como `ErrorKind::Tls`. No TLS 1.3 o servidor só recusa o certificado depois de o cliente concluir o handshake; o transporte lê o alerta pendente mesmo quando a escrita falha primeiro.

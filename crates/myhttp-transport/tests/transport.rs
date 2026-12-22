@@ -1303,6 +1303,58 @@ fn mtls_is_accepted_and_missing_or_untrusted_certificates_are_tls_errors() {
 }
 
 #[test]
+fn mtls_does_not_follow_redirects_to_another_origin() {
+    let fixture = generate_mtls_fixture();
+    let acceptor = || server_acceptor(fixture.dir.path(), false, Some(&fixture.ca_der));
+    let hits = Arc::new(Mutex::new(0));
+    let counter = Arc::clone(&hits);
+    let other = TestServer::spawn(Some(acceptor()), false, move |_req| {
+        *counter.lock().unwrap() += 1;
+        async { Response::new(full_body("outra origem")) }
+    });
+    let target = format!("{}/destino", other.https_url());
+    let location = target.clone();
+    let origin = TestServer::spawn(Some(acceptor()), false, move |req| {
+        let next = if req.uri().path() == "/inicio" {
+            "/mesma".to_string()
+        } else {
+            location.clone()
+        };
+        async move {
+            Response::builder()
+                .status(StatusCode::FOUND)
+                .header("location", next)
+                .body(full_body(""))
+                .unwrap()
+        }
+    });
+    let rt = runtime();
+
+    // Com o limite já esgotado, o 3xx de outra origem ainda é devolvido.
+    for max_redirects in [5, 1] {
+        let client = TransportClient::new(TransportOptions {
+            tls: trust(&fixture.ca_der, Some(fixture.identity.clone())),
+            redirect_policy: RedirectPolicy::Follow { max_redirects },
+            ..TransportOptions::default()
+        })
+        .unwrap();
+        let url = format!("{}/inicio", origin.https_url());
+
+        let response = get(&rt, &client, &url).unwrap();
+
+        assert_eq!(response.status, 302);
+        assert!(
+            response
+                .headers
+                .contains(&("location".to_string(), target.clone()))
+        );
+        assert_eq!(response.redirects.len(), 1);
+        assert_eq!(response.final_url.path(), "/mesma");
+        assert_eq!(*hits.lock().unwrap(), 0);
+    }
+}
+
+#[test]
 fn debug_and_errors_redact_private_keys_and_proxy_credentials() {
     let secret_key_marker = b"SYNTHETIC-PRIVATE-KEY-MATERIAL-DO-NOT-PRINT".to_vec();
     // Com e sem esquema: `usuario:senha@host` seria lido pelo parser como esquema `usuario`.
