@@ -107,6 +107,8 @@ pub struct PreparedSend {
     pub request: PreparedRequest,
     pub auth: EffectiveAuth,
     pub credentials: Vec<String>,
+    /// Valor das variáveis sensíveis, onde quer que apareçam. Só para mascarar o que se mostra.
+    pub secrets: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -293,6 +295,8 @@ impl Scopes {
 
     fn prepare(&self, request: Request) -> Result<PreparedSend, SendError> {
         let (auth, auth_name, auth_value) = self.auth(&request);
+        let mut effective = request.clone();
+        effective.auth_value.clone_from(&auth_value);
         let workspace = self.with(request);
         let mut prepared = workspace
             .prepare_with_secrets(PREVIEW_ID, |text| {
@@ -380,7 +384,20 @@ impl Scopes {
             request: prepared,
             auth,
             credentials,
+            secrets: self.secret_values(&effective),
         })
+    }
+
+    fn secret_values(&self, request: &Request) -> Vec<String> {
+        let mut probe = blank(request);
+        probe.url = "http://localhost/".to_owned();
+        probe.body_type = BodyType::Text;
+        let mut probe = self.with(probe);
+        self.sensitive(Some(request))
+            .into_iter()
+            .filter_map(|name| resolve_text(&mut probe, format!("{{{{{name}}}}}")))
+            .filter(|value| !value.is_empty())
+            .collect()
     }
 
     fn variable_maps(&mut self) -> impl Iterator<Item = &mut Variables> {

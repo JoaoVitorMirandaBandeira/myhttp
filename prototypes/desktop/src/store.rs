@@ -21,7 +21,7 @@ mod structure;
 pub use drafts::{DraftState, Edit, new_id};
 pub use import::{Import, Summary, read_import};
 pub use preview::{
-    EffectiveAuth, Inspected, PreparedSend, Screen, sensitive_header, sensitive_name,
+    EffectiveAuth, Inspected, MASK, PreparedSend, Screen, sensitive_header, sensitive_name,
 };
 pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
