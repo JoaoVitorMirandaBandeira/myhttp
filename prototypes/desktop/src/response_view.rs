@@ -21,8 +21,8 @@ use crate::{
     demo::Exchange,
     response::{ResponseState, ResponseView},
     response_model::{
-        MAX_HEX_BYTES, MAX_MATCHES, MAX_TREE_ROWS, Prepared, ROWS_PER_BLOCK, TextRow,
-        repeated_headers, row_of, tree_rows,
+        FilteredBody, MAX_HEX_BYTES, MAX_MATCHES, MAX_TREE_ROWS, Picked, Prepared, ROWS_PER_BLOCK,
+        TextRow, Tree, pick, repeated_headers, row_of, tree_rows,
     },
     response_select::{BodyContext, BodySelection, line_highlights, selectable, text_line},
     theme::*,
@@ -39,17 +39,42 @@ pub(crate) fn next_serial() -> u64 {
     NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Uma árvore JSON, com o que está recolhido. A resposta inteira e o trecho escolhido pelo filtro
+/// têm cada um a sua.
+pub struct TreeView {
+    json: Arc<Value>,
+    /// Caminho da raiz: `$` na resposta inteira, ou o do trecho. Os caminhos copiados saem dele.
+    base: String,
+    collapsed: BTreeSet<String>,
+    tree: Tree,
+    /// Substituir a tarefa descarta o recálculo anterior.
+    task: Option<Task<()>>,
+}
+
+impl TreeView {
+    fn new(json: Arc<Value>, base: String, tree: Tree) -> Self {
+        Self {
+            json,
+            base,
+            collapsed: BTreeSet::new(),
+            tree,
+            task: None,
+        }
+    }
+}
+
 /// O estado de inspeção de uma resposta recebida. Some junto com ela.
 pub struct Inspection {
     data: Prepared,
-    json: Option<Arc<Value>>,
+    /// A árvore da resposta inteira: só existe para JSON válido de até 512 KiB.
+    tree: Option<TreeView>,
     wrap: bool,
     block: usize,
-    collapsed: BTreeSet<String>,
     /// Cabeçalhos enviados que estão com o valor real à mostra nesta aba.
     revealed_headers: BTreeSet<usize>,
-    tree_task: Option<Task<()>>,
     search: Option<Search>,
+    /// Filtro por caminho: só existe para JSON válido e some junto com a resposta.
+    filter: Option<PathFilter>,
     scroll: ScrollHandle,
     save_notice: Option<Result<String, String>>,
     /// Identifica esta resposta nos ids dos textos selecionáveis.
@@ -68,6 +93,20 @@ struct Search {
     _subscription: Subscription,
 }
 
+/// O campo do filtro por caminho e o trecho que ele escolheu.
+struct PathFilter {
+    input: Entity<InputState>,
+    /// Trecho do último caminho que alcançou um valor. Sem trecho, a resposta aparece inteira.
+    shown: Option<Arc<FilteredBody>>,
+    /// A árvore do trecho, junto com `shown`: a Árvore mostra o trecho quando há um.
+    tree: Option<TreeView>,
+    /// Aviso do último caminho que não alcançou nenhum valor.
+    problem: Option<String>,
+    /// Substituir a tarefa descarta o resultado da escolha anterior.
+    task: Option<Task<()>>,
+    _subscription: Subscription,
+}
+
 impl Inspection {
     /// A resposta de GraphQL trouxe `errors` com status 200. Calculado quando a resposta chega.
     pub fn graphql_errors(&self) -> bool {
@@ -75,15 +114,21 @@ impl Inspection {
     }
 
     pub fn new(mut data: Prepared) -> Self {
+        let tree = data.json.take().map(|json| {
+            TreeView::new(
+                Arc::new(json),
+                "$".to_owned(),
+                std::mem::take(&mut data.tree),
+            )
+        });
         Self {
-            json: data.json.take().map(Arc::new),
+            tree,
             data,
             wrap: true,
             block: 0,
-            collapsed: BTreeSet::new(),
             revealed_headers: BTreeSet::new(),
-            tree_task: None,
             search: None,
+            filter: None,
             scroll: ScrollHandle::new(),
             save_notice: None,
             serial: next_serial(),
@@ -101,12 +146,59 @@ impl Inspection {
         }
     }
 
-    fn rows(&self, view: ResponseView) -> &[TextRow] {
-        if view == ResponseView::Original {
-            &self.data.original_rows
+    /// O trecho escolhido pelo filtro, se há um.
+    fn filtered(&self) -> Option<&Arc<FilteredBody>> {
+        self.filter.as_ref()?.shown.as_ref()
+    }
+
+    /// A árvore que a aba mostra: a do trecho, se há um, ou a da resposta inteira.
+    fn active_tree(&self) -> Option<&TreeView> {
+        self.filter
+            .as_ref()
+            .and_then(|filter| filter.tree.as_ref())
+            .or(self.tree.as_ref())
+    }
+
+    /// Se a árvore na tela é a do trecho.
+    fn tree_is_filtered(&self) -> bool {
+        self.filter
+            .as_ref()
+            .is_some_and(|filter| filter.tree.is_some())
+    }
+
+    fn tree_mut(&mut self, filtered: bool) -> Option<&mut TreeView> {
+        if filtered {
+            self.filter.as_mut()?.tree.as_mut()
         } else {
-            &self.data.formatted_rows
+            self.tree.as_mut()
         }
+    }
+
+    /// As linhas do que a aba mostra: o trecho escolhido, ou o corpo inteiro.
+    fn rows(&self, view: ResponseView) -> &[TextRow] {
+        match (view == ResponseView::Original, self.filtered()) {
+            (true, Some(body)) => &body.original_rows,
+            (false, Some(body)) => &body.formatted_rows,
+            (true, None) => &self.data.original_rows,
+            (false, None) => &self.data.formatted_rows,
+        }
+    }
+
+    fn colors(&self, view: ResponseView) -> &[Vec<(Range<usize>, u32)>] {
+        match (view == ResponseView::Original, self.filtered()) {
+            (true, Some(body)) => &body.original_colors,
+            (false, Some(body)) => &body.formatted_colors,
+            (true, None) => &self.data.original_colors,
+            (false, None) => &self.data.formatted_colors,
+        }
+    }
+
+    /// Depois de trocar o texto mostrado, a resposta começa do início e os textos ganham ids novos:
+    /// as linhas antigas guardam a cópia do texto anterior.
+    fn reset_body(&mut self) {
+        self.serial = next_serial();
+        self.block = 0;
+        self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
     /// Leva a rolagem até a ocorrência atual.
@@ -143,11 +235,18 @@ impl Inspection {
     }
 }
 
-pub(crate) fn shown_text(exchange: &Exchange, view: ResponseView) -> &str {
-    if view == ResponseView::Original {
-        &exchange.original
-    } else {
-        &exchange.formatted
+/// O texto que a aba mostra: o trecho escolhido pelo filtro, ou o corpo inteiro. A Árvore copia o
+/// Formatado, e também é o do trecho quando há um.
+pub(crate) fn shown_text<'a>(
+    exchange: &'a Exchange,
+    filtered: Option<&'a FilteredBody>,
+    view: ResponseView,
+) -> &'a str {
+    match (view == ResponseView::Original, filtered) {
+        (true, Some(body)) => &body.original,
+        (false, Some(body)) => &body.formatted,
+        (true, None) => &exchange.original,
+        (false, None) => &exchange.formatted,
     }
 }
 
@@ -201,6 +300,7 @@ impl Workbench {
         let Some((exchange, view, inspection)) = self.inspected(id) else {
             return;
         };
+        let filtered = inspection.filtered().cloned();
         let Some(search) = &mut inspection.search else {
             return;
         };
@@ -213,18 +313,26 @@ impl Workbench {
         search.task = Some(cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
-                .spawn(async move { search_text(shown_text(&exchange, view), &query, MAX_MATCHES) })
+                .spawn(async move {
+                    search_text(
+                        shown_text(&exchange, filtered.as_deref(), view),
+                        &query,
+                        MAX_MATCHES,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some((exchange, view, inspection)) = this.inspected(id)
-                    && let Some(search) = &mut inspection.search
-                {
-                    search.matches = found.ranges;
-                    search.clipped = found.clipped;
-                    search.task = None;
+                if let Some((exchange, view, inspection)) = this.inspected(id) {
                     let exchange = exchange.clone();
-                    inspection.reveal(shown_text(&exchange, view), view);
-                    cx.notify();
+                    let filtered = inspection.filtered().cloned();
+                    if let Some(search) = &mut inspection.search {
+                        search.matches = found.ranges;
+                        search.clipped = found.clipped;
+                        search.task = None;
+                        let text = shown_text(&exchange, filtered.as_deref(), view);
+                        inspection.reveal(text, view);
+                        cx.notify();
+                    }
                 }
             });
         }));
@@ -244,7 +352,118 @@ impl Workbench {
         }
         search.current = (search.current + if forward { 1 } else { count - 1 }) % count;
         let exchange = exchange.clone();
-        inspection.reveal(shown_text(&exchange, view), view);
+        let filtered = inspection.filtered().cloned();
+        inspection.reveal(shown_text(&exchange, filtered.as_deref(), view), view);
+        cx.notify();
+    }
+
+    fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.current_request() else {
+            return;
+        };
+        // Com o filtro aberto, só volta o foco a ele.
+        if let Some((_, _, inspection)) = self.inspected(id)
+            && let Some(filter) = &inspection.filter
+        {
+            filter.input.read(cx).focus_handle(cx).focus(window, cx);
+            return;
+        }
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Caminho, como $.itens[0].id"));
+        let subscription = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                this.run_filter(id, cx);
+            }
+        });
+        let Some((_, _, inspection)) = self.inspected(id) else {
+            return;
+        };
+        inspection.filter = Some(PathFilter {
+            input: input.clone(),
+            shown: None,
+            tree: None,
+            problem: None,
+            task: None,
+            _subscription: subscription,
+        });
+        window.on_next_frame(move |window, cx| {
+            input.read(cx).focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Aplica o que o campo diz: um caminho escolhe o trecho, e campo vazio mostra a resposta inteira.
+    /// A escolha é feita em segundo plano, para um JSON grande não travar a janela.
+    fn run_filter(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some((exchange, _, inspection)) = self.inspected(id) else {
+            return;
+        };
+        let exchange = exchange.clone();
+        let Some(filter) = &mut inspection.filter else {
+            return;
+        };
+        let query = filter.input.read(cx).value().to_string();
+        if query.trim().is_empty() {
+            self.set_filter_result(id, None, None, cx);
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { pick(&exchange.original, &query) })
+                .await;
+            let _ = this.update(cx, |this, cx| match found {
+                Ok(picked) => this.set_filter_result(id, Some(picked), None, cx),
+                Err(message) => this.set_filter_result(id, None, Some(message), cx),
+            });
+        });
+        if let Some((_, _, inspection)) = self.inspected(id)
+            && let Some(filter) = &mut inspection.filter
+        {
+            filter.task = Some(task);
+        }
+        cx.notify();
+    }
+
+    /// Mostra o trecho escolhido (ou a resposta inteira, se None) e, com ele, o aviso de `problem`.
+    /// A árvore é refeita do trecho: a de antes, com o que estava recolhido, sai junto.
+    fn set_filter_result(
+        &mut self,
+        id: usize,
+        picked: Option<Picked>,
+        problem: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, _, inspection)) = self.inspected(id)
+            && let Some(filter) = &mut inspection.filter
+        {
+            match picked {
+                Some(picked) => {
+                    let base = picked.body.path.clone();
+                    filter.shown = Some(Arc::new(picked.body));
+                    filter.tree = Some(TreeView::new(picked.json, base, picked.tree));
+                }
+                None => {
+                    filter.shown = None;
+                    filter.tree = None;
+                }
+            }
+            filter.problem = problem;
+            filter.task = None;
+            inspection.reset_body();
+        }
+        // Os intervalos da busca apontavam para o texto anterior.
+        self.run_search(id, cx);
+        cx.notify();
+    }
+
+    /// Fecha o campo e volta à resposta inteira.
+    fn close_filter(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some((_, _, inspection)) = self.inspected(id) {
+            inspection.filter = None;
+            inspection.reset_body();
+        }
+        self.run_search(id, cx);
         cx.notify();
     }
 
@@ -265,25 +484,36 @@ impl Workbench {
         let Some((_, _, inspection)) = self.inspected(id) else {
             return;
         };
-        let Some(json) = inspection.json.clone() else {
+        // A árvore que está na tela: a do trecho, se há um. O recálculo volta para ela, não para a outra.
+        let filtered = inspection.tree_is_filtered();
+        let Some(tree) = inspection.tree_mut(filtered) else {
             return;
         };
-        if !inspection.collapsed.remove(&pointer) {
-            inspection.collapsed.insert(pointer);
+        if !tree.collapsed.remove(&pointer) {
+            tree.collapsed.insert(pointer);
         }
-        let collapsed = inspection.collapsed.clone();
-        inspection.tree_task = Some(cx.spawn(async move |this, cx| {
-            let tree = cx
+        let json = tree.json.clone();
+        let base = tree.base.clone();
+        let collapsed = tree.collapsed.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let rows = cx
                 .background_executor()
-                .spawn(async move { tree_rows(&json, &collapsed) })
+                .spawn(async move { tree_rows(&json, &collapsed, &base) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some((_, _, inspection)) = this.inspected(id) {
-                    inspection.data.tree = tree;
+                if let Some((_, _, inspection)) = this.inspected(id)
+                    && let Some(tree) = inspection.tree_mut(filtered)
+                {
+                    tree.tree = rows;
                     cx.notify();
                 }
             });
-        }));
+        });
+        if let Some((_, _, inspection)) = self.inspected(id)
+            && let Some(tree) = inspection.tree_mut(filtered)
+        {
+            tree.task = Some(task);
+        }
         cx.notify();
     }
 
@@ -346,6 +576,7 @@ impl Workbench {
     ) -> Div {
         let id = self.current_request().expect("aba de requisição");
         let view = self.drafts[id].response_view;
+        let filtered = inspection.filtered().cloned();
         let body_empty = exchange.body_len() == 0;
         let textual = !body_empty && !exchange.is_binary;
         let tree = textual && view == ResponseView::Tree;
@@ -356,101 +587,112 @@ impl Workbench {
             (ResponseView::Original, "Original"),
             (ResponseView::Tree, "Árvore"),
         ];
-        let controls =
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .flex_none()
-                .gap_2()
-                .py_2()
-                .px_5()
-                .when(textual, |controls| {
-                    controls.child(
-                        ToggleGroup::new("body-view")
-                            .flex()
-                            .bg(rgb(BG_INPUT))
-                            .rounded(px(6.))
-                            .p(px(2.))
-                            .children(modes.into_iter().enumerate().map(|(i, (mode, label))| {
-                                action(("body-view-mode", i))
-                                    .rounded(px(4.))
-                                    .px(px(10.))
-                                    .py_1()
-                                    .text_size(px(12.))
-                                    .when(view == mode, |btn| {
-                                        btn.bg(rgb(BG_SEGMENT_ON)).text_color(rgb(TEXT))
-                                    })
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_response_view(mode, cx)
-                                    }))
+        let controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .flex_none()
+            .gap_2()
+            .py_2()
+            .px_5()
+            .when(textual, |controls| {
+                controls.child(
+                    ToggleGroup::new("body-view")
+                        .flex()
+                        .bg(rgb(BG_INPUT))
+                        .rounded(px(6.))
+                        .p(px(2.))
+                        .children(modes.into_iter().enumerate().map(|(i, (mode, label))| {
+                            action(("body-view-mode", i))
+                                .rounded(px(4.))
+                                .px(px(10.))
+                                .py_1()
+                                .text_size(px(12.))
+                                .when(view == mode, |btn| {
+                                    btn.bg(rgb(BG_SEGMENT_ON)).text_color(rgb(TEXT))
+                                })
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_response_view(mode, cx)
+                                }))
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .px_2()
+                    .text_size(px(11.))
+                    .font_family(MONO)
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(if body_empty {
+                        "—"
+                    } else if exchange.is_binary {
+                        "Binário"
+                    } else if exchange.is_json {
+                        "JSON"
+                    } else {
+                        "Texto"
+                    }),
+            )
+            .child(div().flex_1())
+            .when(text_view, |controls| {
+                controls
+                    .child(
+                        text_button("wrap-body", "Quebrar linhas")
+                            .accessibility_label(if inspection.wrap {
+                                "Desligar quebra de linha"
+                            } else {
+                                "Ligar quebra de linha"
+                            })
+                            .when(inspection.wrap, |button| {
+                                button.bg(rgb(BG_SEGMENT_ON)).text_color(rgb(TEXT))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some((exchange, view, inspection)) = this.inspected(id) {
+                                    inspection.wrap = !inspection.wrap;
+                                    inspection.scroll.set_offset(point(px(0.), px(0.)));
+                                    let exchange = exchange.clone();
+                                    let filtered = inspection.filtered().cloned();
+                                    let text = shown_text(&exchange, filtered.as_deref(), view);
+                                    inspection.reveal(text, view);
+                                    cx.notify();
+                                }
                             })),
                     )
-                })
-                .child(
-                    div()
-                        .px_2()
-                        .text_size(px(11.))
-                        .font_family(MONO)
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(if body_empty {
-                            "—"
-                        } else if exchange.is_binary {
-                            "Binário"
-                        } else if exchange.is_json {
-                            "JSON"
-                        } else {
-                            "Texto"
-                        }),
-                )
-                .child(div().flex_1())
-                .when(text_view, |controls| {
-                    controls
-                        .child(
-                            text_button("wrap-body", "Quebrar linhas")
-                                .accessibility_label(if inspection.wrap {
-                                    "Desligar quebra de linha"
-                                } else {
-                                    "Ligar quebra de linha"
-                                })
-                                .when(inspection.wrap, |button| {
-                                    button.bg(rgb(BG_SEGMENT_ON)).text_color(rgb(TEXT))
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some((exchange, view, inspection)) = this.inspected(id) {
-                                        inspection.wrap = !inspection.wrap;
-                                        inspection.scroll.set_offset(point(px(0.), px(0.)));
-                                        let exchange = exchange.clone();
-                                        inspection.reveal(shown_text(&exchange, view), view);
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(text_button("search-body", "Buscar").on_click(
+                    .child(
+                        text_button("search-body", "Buscar").on_click(
                             cx.listener(|this, _, window, cx| this.open_search(window, cx)),
-                        ))
-                })
-                .child(
-                    action("copy-body")
-                        .size(px(28.))
-                        .accessibility_label("Copiar corpo")
-                        .child(Icon::new(IconName::Copy).size(px(14.)))
-                        .disabled(exchange.is_binary)
-                        .on_click({
-                            let exchange = exchange.clone();
-                            move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    shown_text(&exchange, view).to_owned(),
-                                ))
-                            }
-                        }),
+                        ),
+                    )
+            })
+            // O filtro só existe para JSON válido de até 512 KiB, na Árvore e no texto.
+            .when(textual && inspection.tree.is_some(), |controls| {
+                controls.child(
+                    text_button("filter-body", "Filtrar")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_filter(window, cx))),
                 )
-                .child(
-                    text_button("save-body", "Salvar corpo…")
-                        .accessibility_label("Salvar corpo")
-                        .on_click(cx.listener(|this, _, _, cx| this.save_response(cx))),
-                );
+            })
+            .child(
+                action("copy-body")
+                    .size(px(28.))
+                    .accessibility_label("Copiar corpo")
+                    .child(Icon::new(IconName::Copy).size(px(14.)))
+                    .disabled(exchange.is_binary)
+                    .on_click({
+                        let exchange = exchange.clone();
+                        let filtered = filtered.clone();
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                shown_text(&exchange, filtered.as_deref(), view).to_owned(),
+                            ))
+                        }
+                    }),
+            )
+            .child(
+                text_button("save-body", "Salvar corpo…")
+                    .accessibility_label("Salvar corpo")
+                    .on_click(cx.listener(|this, _, _, cx| this.save_response(cx))),
+            );
 
         let rows = inspection.rows(view);
         let blocks = rows.len().div_ceil(ROWS_PER_BLOCK).max(1);
@@ -477,94 +719,105 @@ impl Workbench {
         } else {
             content.overflow_scroll()
         };
-        let content =
-            if body_empty {
-                content.child(note("Resposta sem corpo."))
-            } else if exchange.is_binary {
-                content.children(inspection.data.hex.rows.iter().map(hex_line))
-            } else if tree {
-                if inspection.json.is_none() {
-                    content.child(note(
-                        "Árvore indisponível: só para corpo JSON válido de até 512 KiB.",
-                    ))
-                } else {
-                    content.children(inspection.data.tree.rows.iter().enumerate().map(
-                        |(i, row)| {
-                            let pointer = row.pointer.clone();
-                            let closed = inspection.collapsed.contains(&row.pointer);
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_2()
-                                .pl(px(row.depth as f32 * 14.))
-                                .whitespace_nowrap()
-                                .child(if row.child_count > 0 {
-                                    action(("json-node", i))
+        let content = if body_empty {
+            content.child(note("Resposta sem corpo."))
+        } else if exchange.is_binary {
+            content.children(inspection.data.hex.rows.iter().map(hex_line))
+        } else if tree {
+            match inspection.active_tree() {
+                None => content.child(note(
+                    "Árvore indisponível: só para corpo JSON válido de até 512 KiB.",
+                )),
+                Some(active) => {
+                    content.children(active.tree.rows.iter().enumerate().map(|(i, row)| {
+                        let pointer = row.pointer.clone();
+                        let closed = active.collapsed.contains(&row.pointer);
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .pl(px(row.depth as f32 * 14.))
+                            .whitespace_nowrap()
+                            .child(if row.child_count > 0 {
+                                action(("json-node", i))
+                                    .size(px(18.))
+                                    .flex_none()
+                                    .accessibility_label(format!(
+                                        "{} {}",
+                                        if closed { "Expandir" } else { "Recolher" },
+                                        row.label
+                                    ))
+                                    .child(if closed { "▸" } else { "▾" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_node(id, pointer.clone(), cx)
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                div().w(px(18.)).flex_none().into_any_element()
+                            })
+                            .child(div().text_color(rgb(ACCENT_TEXT)).child(row.label.clone()))
+                            .child(
+                                div()
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .child(row.summary.clone()),
+                            )
+                            .when(row.child_count > 0, |line| {
+                                line.child(
+                                    div()
+                                        .text_color(rgb(TEXT_SUBTLE))
+                                        .child(format!("({})", row.child_count)),
+                                )
+                            })
+                            // Só entra quando a chave tem como ser escrita no filtro.
+                            .when_some(row.path.clone(), |line, path| {
+                                line.child(
+                                    action(("json-path", i))
                                         .size(px(18.))
                                         .flex_none()
                                         .accessibility_label(format!(
-                                            "{} {}",
-                                            if closed { "Expandir" } else { "Recolher" },
+                                            "Copiar caminho de {}",
                                             row.label
                                         ))
-                                        .child(if closed { "▸" } else { "▾" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_node(id, pointer.clone(), cx)
-                                        }))
-                                        .into_any_element()
-                                } else {
-                                    div().w(px(18.)).flex_none().into_any_element()
-                                })
-                                .child(div().text_color(rgb(ACCENT_TEXT)).child(row.label.clone()))
-                                .child(
-                                    div()
-                                        .text_color(rgb(TEXT_SECONDARY))
-                                        .child(row.summary.clone()),
+                                        .child(Icon::new(IconName::Copy).size(px(12.)))
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                path.clone(),
+                                            ))
+                                        }),
                                 )
-                                .when(row.child_count > 0, |line| {
-                                    line.child(
-                                        div()
-                                            .text_color(rgb(TEXT_SUBTLE))
-                                            .child(format!("({})", row.child_count)),
-                                    )
-                                })
-                        },
-                    ))
+                            })
+                    }))
                 }
-            } else {
-                let json = exchange.is_json && view == ResponseView::Pretty;
-                let (matches, current) =
-                    inspection.search.as_ref().map_or((&[][..], 0), |search| {
-                        (search.matches.as_slice(), search.current)
-                    });
-                let colors = if view == ResponseView::Original {
-                    &inspection.data.original_colors
-                } else {
-                    &inspection.data.formatted_colors
-                };
-                let context = Rc::new(BodyContext::new(
-                    exchange.clone(),
-                    view,
-                    inspection.serial,
-                    inspection.selection.clone(),
-                    self.focus.clone(),
-                ));
-                content.children(
-                    rows.iter()
-                        .enumerate()
-                        .skip(block * ROWS_PER_BLOCK)
-                        .take(ROWS_PER_BLOCK)
-                        .map(|(index, row)| {
-                            let row_colors = colors
-                                .get(index)
-                                .map_or(&[][..], |colors| colors.as_slice());
-                            let highlights =
-                                line_highlights(&row.range, row_colors, matches, current);
-                            text_line(index, row, json, highlights, wrap, &context)
-                        }),
-                )
-            };
+            }
+        } else {
+            let json = exchange.is_json && view == ResponseView::Pretty;
+            let (matches, current) = inspection.search.as_ref().map_or((&[][..], 0), |search| {
+                (search.matches.as_slice(), search.current)
+            });
+            let colors = inspection.colors(view);
+            let context = Rc::new(BodyContext::new(
+                exchange.clone(),
+                filtered.clone(),
+                view,
+                inspection.serial,
+                inspection.selection.clone(),
+                self.focus.clone(),
+            ));
+            content.children(
+                rows.iter()
+                    .enumerate()
+                    .skip(block * ROWS_PER_BLOCK)
+                    .take(ROWS_PER_BLOCK)
+                    .map(|(index, row)| {
+                        let row_colors = colors
+                            .get(index)
+                            .map_or(&[][..], |colors| colors.as_slice());
+                        let highlights = line_highlights(&row.range, row_colors, matches, current);
+                        text_line(index, row, json, highlights, wrap, &context)
+                    }),
+            )
+        };
 
         let mut panel = div()
             .flex()
@@ -576,16 +829,32 @@ impl Workbench {
         if text_view && let Some(search) = &inspection.search {
             panel = panel.child(search_bar(id, search, cx));
         }
+        if textual && let Some(filter) = &inspection.filter {
+            panel = panel.child(filter_bar(id, filter, cx));
+        }
         // Em JSON, só o Formatado é cortado: o Original e a árvore partem do texto inteiro.
-        if exchange.clipped
-            && !exchange.is_binary
-            && (!exchange.is_json || view == ResponseView::Pretty)
-        {
-            panel = panel.child(warning(if exchange.is_json {
+        // Com trecho escolhido, o corte que vale é o do trecho.
+        let clipped = filtered
+            .as_ref()
+            .map_or(exchange.clipped, |body| body.clipped);
+        if clipped && !exchange.is_binary && (!exchange.is_json || view == ResponseView::Pretty) {
+            panel = panel.child(warning(if filtered.is_some() {
+                "Formatado parcial: o trecho tem mais de 2.000 linhas. Use Original para vê-lo inteiro."
+            } else if exchange.is_json {
                 "Formatado parcial: a busca cobre só este trecho. Use Original para o texto inteiro."
             } else {
                 "Prévia parcial: a busca cobre só a prévia. Salve o corpo para ver todos os bytes."
             }));
+        }
+        // Corpo grande demais para a Árvore e o filtro: a prévia não tem como ser analisada.
+        if textual
+            && inspection.tree.is_none()
+            && exchange.clipped
+            && exchange.original.trim_start().starts_with(['{', '['])
+        {
+            panel = panel.child(warning(
+                "Filtro por caminho indisponível: só para corpo JSON válido de até 512 KiB.",
+            ));
         }
         if exchange.is_binary && inspection.data.hex.clipped {
             panel = panel.child(warning(format!(
@@ -593,7 +862,11 @@ impl Workbench {
                 exchange.body_len()
             )));
         }
-        if tree && inspection.data.tree.clipped {
+        if tree
+            && inspection
+                .active_tree()
+                .is_some_and(|active| active.tree.clipped)
+        {
             panel = panel.child(warning(format!(
                 "Árvore cortada em até {MAX_TREE_ROWS} linhas. Recolha nós para ver os demais."
             )));
@@ -922,6 +1195,61 @@ fn search_bar(id: usize, search: &Search, cx: &Context<Workbench>) -> Div {
                         cx.notify();
                     }
                 })),
+        )
+}
+
+/// Campo do caminho e o que ele diz: o trecho mostrado, o aviso ou a escolha em andamento.
+fn filter_bar(id: usize, filter: &PathFilter, cx: &Context<Workbench>) -> Div {
+    let (message, color) = if filter.task.is_some() {
+        ("Filtrando…".to_owned(), TEXT_MUTED)
+    } else if let Some(problem) = &filter.problem {
+        (problem.clone(), DANGER)
+    } else if let Some(body) = &filter.shown {
+        (format!("Mostrando só {}.", body.path), TEXT_MUTED)
+    } else {
+        (
+            "Digite um caminho, como $.itens[0].id.".to_owned(),
+            TEXT_MUTED,
+        )
+    };
+    div()
+        .flex()
+        .items_center()
+        .flex_none()
+        .gap_2()
+        .px_5()
+        .pb_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .rounded(px(6.))
+                .bg(rgb(BG_INPUT))
+                .border_1()
+                .border_color(rgb(BORDER_INPUT))
+                .child(
+                    Input::new(&filter.input)
+                        .appearance(false)
+                        .aria_label("Caminho no corpo"),
+                ),
+        )
+        .child(
+            div()
+                .id("filter-status")
+                .role(Role::Status)
+                .aria_label(message.clone())
+                // Um caminho longo fica cortado na tela; o aviso completo continua no nome acessível.
+                .max_w(relative(0.5))
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(rgb(color))
+                .child(message),
+        )
+        .child(
+            text_button("close-filter", "×")
+                .accessibility_label("Fechar filtro")
+                .on_click(cx.listener(move |this, _, _, cx| this.close_filter(id, cx))),
         )
 }
 

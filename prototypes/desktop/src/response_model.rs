@@ -1,13 +1,19 @@
 //! O que o painel de resposta mostra, calculado fora da thread da interface.
 
-use std::{collections::BTreeSet, ops::Range, sync::LazyLock};
+use std::{
+    collections::BTreeSet,
+    ops::Range,
+    sync::{Arc, LazyLock},
+};
 
+use myhttp_core::json_path;
 use myhttp_transport::inspect::{HexPreview, JsonLabel, hex_preview, json_tree};
 use regex::Regex;
 use serde_json::Value;
 
 use crate::{
     demo::Exchange,
+    json_format::format_json,
     redaction::{Redactor, SentRequest},
     theme::{ACCENT_TEXT, DANGER, SUCCESS, WARNING},
 };
@@ -19,6 +25,8 @@ pub const MAX_ROW_BYTES: usize = 1_000;
 pub const MAX_MATCHES: usize = 1_000;
 pub const MAX_TREE_ROWS: usize = 1_000;
 pub const MAX_HEX_BYTES: usize = 32_000;
+/// Linhas do Formatado de um trecho escolhido pelo filtro: o mesmo corte da resposta inteira.
+pub const MAX_FORMATTED_LINES: usize = 2_000;
 const MAX_LABEL_CHARS: usize = 80;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -177,6 +185,8 @@ pub struct TreeRow {
     pub summary: String,
     pub child_count: usize,
     pub pointer: String,
+    /// Caminho que o filtro aceita, como `$.itens[0].id`. Ausente se a chave não cabe nele.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -185,14 +195,24 @@ pub struct Tree {
     pub clipped: bool,
 }
 
-pub fn tree_rows(value: &Value, collapsed: &BTreeSet<String>) -> Tree {
+/// Árvore de `value`. `base` é o caminho da raiz: `$` para a resposta inteira, ou o do trecho, para
+/// que o caminho copiado de cada item continue absoluto.
+pub fn tree_rows(value: &Value, collapsed: &BTreeSet<String>, base: &str) -> Tree {
     let tree = json_tree(value, collapsed, MAX_TREE_ROWS);
-    Tree {
-        clipped: tree.clipped,
-        rows: tree
-            .rows
-            .into_iter()
-            .map(|row| TreeRow {
+    // Em pré-ordem, a linha de cada profundidade é o último pai visto nela.
+    let mut parents: Vec<Option<String>> = Vec::new();
+    let rows = tree
+        .rows
+        .into_iter()
+        .map(|row| {
+            parents.truncate(row.depth);
+            let parent = match row.depth {
+                0 => Some(base.to_owned()),
+                depth => parents.get(depth - 1).cloned().flatten(),
+            };
+            let path = parent.and_then(|parent| child_path(&parent, row.label));
+            parents.push(path.clone());
+            TreeRow {
                 depth: row.depth,
                 label: match row.label {
                     JsonLabel::Root => "raiz".to_owned(),
@@ -205,9 +225,110 @@ pub fn tree_rows(value: &Value, collapsed: &BTreeSet<String>) -> Tree {
                 summary: row.summary,
                 child_count: row.child_count,
                 pointer: row.pointer,
-            })
-            .collect(),
+                path,
+            }
+        })
+        .collect();
+    Tree {
+        clipped: tree.clipped,
+        rows,
     }
+}
+
+/// Caminho de um filho, no formato que `json_path::parse` aceita. Chave vazia, ou com `.`, `[`
+/// ou `]`, não tem como ser escrita nele.
+fn child_path(parent: &str, label: JsonLabel<'_>) -> Option<String> {
+    match label {
+        JsonLabel::Root => Some(parent.to_owned()),
+        JsonLabel::Index(index) => Some(format!("{parent}[{index}]")),
+        JsonLabel::Key(key) if key.is_empty() || key.contains(['.', '[', ']']) => None,
+        JsonLabel::Key(key) => Some(format!("{parent}.{key}")),
+    }
+}
+
+/// O caminho que o campo aceita, com `$` ou sem ele: `itens[0].id` e `.itens[0].id` viram
+/// `$.itens[0].id`. Só o começo é aparado: uma chave pode terminar em espaço.
+pub fn normalize_path(query: &str) -> String {
+    let query = query.trim_start();
+    if query.starts_with('$') {
+        query.to_owned()
+    } else if query.starts_with(['.', '[']) {
+        format!("${query}")
+    } else {
+        format!("$.{query}")
+    }
+}
+
+/// O trecho do corpo que um caminho alcança, com o texto cru e o Formatado, linhas e cores de cada um.
+pub struct FilteredBody {
+    /// O caminho já com `$`, para mostrar e copiar.
+    pub path: String,
+    pub original: String,
+    pub formatted: String,
+    pub original_rows: Vec<TextRow>,
+    pub formatted_rows: Vec<TextRow>,
+    pub original_colors: Vec<Vec<(Range<usize>, u32)>>,
+    pub formatted_colors: Vec<Vec<(Range<usize>, u32)>>,
+    /// O Formatado do trecho passou de `MAX_FORMATTED_LINES` linhas e foi cortado.
+    pub clipped: bool,
+}
+
+impl FilteredBody {
+    /// `raw` é o trecho exato do corpo: o Formatado sai dele, então números não mudam de escrita.
+    fn new(path: String, raw: &str) -> Self {
+        let mut formatted = format_json(raw).unwrap_or_else(|_| raw.to_owned());
+        let clipped = match formatted
+            .match_indices('\n')
+            .nth(MAX_FORMATTED_LINES - 1)
+            .map(|(offset, _)| offset)
+        {
+            Some(offset) => {
+                formatted.truncate(offset);
+                true
+            }
+            None => false,
+        };
+        let original_rows = text_rows(raw);
+        let formatted_rows = text_rows(&formatted);
+        let original_colors = row_colors(raw, &original_rows);
+        let formatted_colors = row_colors(&formatted, &formatted_rows);
+        Self {
+            path,
+            original: raw.to_owned(),
+            formatted,
+            original_rows,
+            formatted_rows,
+            original_colors,
+            formatted_colors,
+            clipped,
+        }
+    }
+}
+
+/// O trecho escolhido com o que a Árvore precisa dele: o valor e as linhas, com a raiz no caminho do trecho.
+pub struct Picked {
+    pub body: FilteredBody,
+    pub json: Arc<Value>,
+    pub tree: Tree,
+}
+
+/// Escolhe, em `original` (JSON válido), o trecho que `query` alcança. Erro: caminho inválido ou
+/// sem valor, com a mensagem que a janela mostra.
+pub fn pick(original: &str, query: &str) -> Result<Picked, String> {
+    let path = normalize_path(query);
+    let segments = json_path::parse(&path).ok_or_else(|| {
+        "Caminho inválido. Use, por exemplo, $.itens[0].id ou itens[0].id.".to_owned()
+    })?;
+    let raw = json_path::find_raw(original, &segments)
+        .ok_or_else(|| format!("Nenhum valor em {path}."))?;
+    let value: Value = serde_json::from_str(raw)
+        .map_err(|_| "Não foi possível ler o trecho como JSON.".to_owned())?;
+    let tree = tree_rows(&value, &BTreeSet::new(), &path);
+    Ok(Picked {
+        body: FilteredBody::new(path, raw),
+        json: Arc::new(value),
+        tree,
+    })
 }
 
 /// Tudo o que se calcula uma vez, quando a resposta chega.
@@ -237,7 +358,7 @@ impl Prepared {
         let graphql_errors = graphql && has_graphql_errors(exchange.status, json.as_ref());
         let tree = json
             .as_ref()
-            .map(|value| tree_rows(value, &BTreeSet::new()))
+            .map(|value| tree_rows(value, &BTreeSet::new(), "$"))
             .unwrap_or_default();
         // O corpo inteiro entra: é o que faz `clipped` dizer a verdade.
         let hex = if exchange.is_binary {
@@ -387,13 +508,13 @@ mod tests {
     fn tree_rows_own_their_text_and_shorten_long_keys() {
         let key = "k".repeat(MAX_LABEL_CHARS + 1);
         let value = serde_json::json!({ (key): [1] });
-        let tree = tree_rows(&value, &BTreeSet::new());
+        let tree = tree_rows(&value, &BTreeSet::new(), "$");
         assert_eq!(tree.rows.len(), 3);
         assert_eq!(tree.rows[0].label, "raiz");
         assert_eq!(tree.rows[1].label.chars().count(), MAX_LABEL_CHARS + 1);
         assert_eq!(tree.rows[2].label, "[0]");
         let collapsed = BTreeSet::from([tree.rows[1].pointer.clone()]);
-        assert_eq!(tree_rows(&value, &collapsed).rows.len(), 2);
+        assert_eq!(tree_rows(&value, &collapsed, "$").rows.len(), 2);
     }
 
     #[test]
@@ -454,5 +575,118 @@ mod tests {
             repeated_headers(&headers),
             [("set-cookie".to_owned(), vec!["a", "b"])]
         );
+    }
+
+    #[test]
+    fn tree_paths_lead_to_the_same_value_and_skip_keys_without_a_spelling() {
+        let text = r#"{"itens":[{"id":1,"0":2,"a.b":{"c":3},"":4,"t~/":6,"a ":7}],"k":"v"}"#;
+        let value: Value = serde_json::from_str(text).unwrap();
+        let tree = tree_rows(&value, &BTreeSet::new(), "$");
+        let paths: Vec<Option<&str>> = tree.rows.iter().map(|row| row.path.as_deref()).collect();
+        assert_eq!(
+            paths,
+            [
+                Some("$"),
+                Some("$.itens"),
+                Some("$.itens[0]"),
+                Some("$.itens[0].id"),
+                Some("$.itens[0].0"),
+                None,
+                None,
+                None,
+                Some("$.itens[0].t~/"),
+                Some("$.itens[0].a "),
+                Some("$.k"),
+            ]
+        );
+        // Colar o caminho no campo acha o mesmo valor, inclusive com a chave que termina em espaço.
+        for row in &tree.rows {
+            if let Some(path) = &row.path {
+                let picked = pick(text, path).unwrap();
+                let found: Value = serde_json::from_str(&picked.body.original).unwrap();
+                assert_eq!(&found, value.pointer(&row.pointer).unwrap(), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn arvore_do_trecho_tem_caminhos_absolutos() {
+        let text = r#"{"itens":[{"id":7,"nome":"x"}]}"#;
+        let picked = pick(text, "$.itens[0]").unwrap();
+        let paths: Vec<Option<&str>> = picked
+            .tree
+            .rows
+            .iter()
+            .map(|row| row.path.as_deref())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                Some("$.itens[0]"),
+                Some("$.itens[0].id"),
+                Some("$.itens[0].nome"),
+            ]
+        );
+        assert_eq!(pick(text, "$.itens[0].id").unwrap().body.original, "7");
+    }
+
+    #[test]
+    fn pick_keeps_numbers_as_written() {
+        let text = r#"{"itens":[{"id":123456789012345678901234567890,"taxa":1E5}],"outro":true}"#;
+        let body = pick(text, "itens[0]").unwrap().body;
+        assert_eq!(body.path, "$.itens[0]");
+        assert_eq!(
+            body.original,
+            r#"{"id":123456789012345678901234567890,"taxa":1E5}"#
+        );
+        assert!(body.formatted.contains("123456789012345678901234567890"));
+        assert!(body.formatted.contains("1E5"));
+        assert!(!body.clipped);
+
+        let body = pick(text, "$.itens[0].id").unwrap().body;
+        assert_eq!(body.formatted, "123456789012345678901234567890");
+        assert_eq!(body.formatted_rows.len(), 1);
+    }
+
+    #[test]
+    fn pick_explains_invalid_and_missing_paths() {
+        let text = r#"{"itens":[1]}"#;
+        assert!(matches!(
+            pick(text, "itens["),
+            Err(message) if message.starts_with("Caminho inválido")
+        ));
+        assert!(matches!(
+            pick(text, "itens[9]"),
+            Err(message) if message == "Nenhum valor em $.itens[9]."
+        ));
+        let whole = pick(text, "$").unwrap().body;
+        assert_eq!(whole.formatted, "{\n    \"itens\": [\n        1\n    ]\n}");
+    }
+
+    #[test]
+    fn trecho_pequeno_de_resposta_grande_nao_ganha_aviso_de_corte() {
+        let big: Vec<u32> = (0..3_000).collect();
+        let text = format!(
+            r#"{{"grande":{},"pequeno":{{"a":1}}}}"#,
+            serde_json::to_string(&big).unwrap()
+        );
+        let small = pick(&text, "pequeno").unwrap().body;
+        assert!(!small.clipped);
+        assert_eq!(small.formatted.lines().count(), 3);
+
+        let whole = pick(&text, "$").unwrap().body;
+        assert!(whole.clipped);
+        assert_eq!(whole.formatted.lines().count(), MAX_FORMATTED_LINES);
+    }
+
+    #[test]
+    fn caminho_sem_dolar_ganha_o_dolar() {
+        assert_eq!(normalize_path("itens[0].id"), "$.itens[0].id");
+        assert_eq!(normalize_path("[0].id"), "$[0].id");
+        assert_eq!(normalize_path(".itens[0].id"), "$.itens[0].id");
+        assert_eq!(normalize_path("  $.a"), "$.a");
+        // Só o começo é aparado: a chave `a ` continua com o espaço.
+        assert_eq!(normalize_path("$.a "), "$.a ");
+        assert_eq!(normalize_path("$"), "$");
     }
 }

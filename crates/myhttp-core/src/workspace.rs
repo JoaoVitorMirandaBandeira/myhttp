@@ -89,10 +89,10 @@ pub struct Request {
     pub folder: String,
     #[serde(default, skip_serializing_if = "Variables::is_empty")]
     pub variables: Variables,
-    /// Script antes do envio. Ainda não é executado: a execução fica com o motor de scripts.
+    /// Script antes do envio. O núcleo só guarda o texto; quem executa é o motor de scripts.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub script_before: String,
-    /// Script depois da resposta. Ainda não é executado.
+    /// Script depois da resposta. O núcleo só guarda o texto; quem executa é o motor de scripts.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub script_after: String,
     #[serde(default, flatten)]

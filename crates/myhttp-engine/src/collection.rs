@@ -51,9 +51,6 @@ fn try_execute(root: &ArgMatches, options: &ArgMatches) -> Result<u8, String> {
     if let Some(wanted) = options.get_one::<String>("environment") {
         plan.environment = find_environment(&workspace, wanted)?;
     }
-    crate::warn_scripts(&workspace, |id| {
-        plan.steps.iter().any(|step| step.request_id == id)
-    });
     // Valida o plano antes de abrir os relatórios e de resolver qualquer credencial.
     let reviewed = review(&plan, &workspace).map_err(|error| error.to_string())?;
     if options.get_flag("review") {
@@ -270,13 +267,22 @@ fn summarize(report: &Report) -> String {
                 line.push_str(&format!(" · HTTP {code} · {latency} ms"));
             }
             lines.push(line);
-            let checks = step.assertions.iter().chain(&step.extractions);
-            let messages = step.error.iter().chain(
-                checks
-                    .filter(|check| !check.passed)
-                    .map(|check| &check.message),
+            lines.extend(
+                step.failure_messages()
+                    .iter()
+                    .map(|message| format!("     {}", one_line(message))),
             );
-            lines.extend(messages.map(|message| format!("     {}", one_line(message))));
+            let scripts = [&step.script_before, &step.script_after];
+            let (passed, total) = scripts
+                .into_iter()
+                .flatten()
+                .flat_map(|script| &script.tests)
+                .fold((0, 0), |(passed, total), test| {
+                    (passed + usize::from(test.passed), total + 1)
+                });
+            if total > 0 {
+                lines.push(format!("     testes: {passed} de {total} atendido(s)."));
+            }
         }
     }
     lines.push(format!(

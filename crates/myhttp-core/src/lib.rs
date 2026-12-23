@@ -4,6 +4,7 @@ mod files;
 mod import;
 mod insomnia;
 mod insomnia_export;
+pub mod json_path;
 mod mime;
 mod openapi;
 mod organize;
