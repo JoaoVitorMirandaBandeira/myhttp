@@ -25,11 +25,21 @@ pub fn to_junit(report: &Report) -> String {
                 escape(&step.request_id),
                 seconds(step.latency_ms.unwrap_or(0))
             ));
-            match outcome(step) {
-                Some(outcome) => {
-                    xml.push_str(&format!(">\n      {outcome}\n    </testcase>\n"));
-                }
-                None => xml.push_str("/>\n"),
+            let mut body = String::new();
+            if let Some(outcome) = outcome(step) {
+                body.push_str(&format!("\n      {outcome}"));
+            }
+            let tests = script_tests(step);
+            if !tests.is_empty() {
+                body.push_str(&format!(
+                    "\n      <system-out>{}</system-out>",
+                    escape(&tests.join("\n"))
+                ));
+            }
+            if body.is_empty() {
+                xml.push_str("/>\n");
+            } else {
+                xml.push_str(&format!(">{body}\n    </testcase>\n"));
             }
         }
         xml.push_str("  </testsuite>\n");
@@ -38,25 +48,35 @@ pub fn to_junit(report: &Report) -> String {
     xml
 }
 
-/// Falha de preparo ou de envio é `error`; asserção ou extração não atendida é `failure`.
+/// Falha de preparo, de envio ou de script de antes é `error`; asserção, extração, teste ou script
+/// de depois é `failure`.
 fn outcome(step: &StepReport) -> Option<String> {
     match step.status {
         StepStatus::Sent => None,
         StepStatus::NotExecuted => Some("<skipped/>".into()),
-        StepStatus::Failed => Some(match &step.error {
-            Some(error) => format!("<error message=\"{}\"/>", escape(error)),
-            None => {
-                let messages: Vec<&str> = step
-                    .assertions
-                    .iter()
-                    .chain(&step.extractions)
-                    .filter(|check| !check.passed)
-                    .map(|check| check.message.as_str())
-                    .collect();
-                format!("<failure message=\"{}\"/>", escape(&messages.join("\n")))
-            }
-        }),
+        StepStatus::Failed => {
+            let message = escape(&step.failure_messages().join("\n"));
+            Some(if step.is_error() {
+                format!("<error message=\"{message}\"/>")
+            } else {
+                format!("<failure message=\"{message}\"/>")
+            })
+        }
     }
+}
+
+/// Testes dos scripts da etapa, com o resultado. Vão para `system-out`, para que os que passaram
+/// também apareçam no relatório.
+fn script_tests(step: &StepReport) -> Vec<String> {
+    [&step.script_before, &step.script_after]
+        .into_iter()
+        .flatten()
+        .flat_map(|script| &script.tests)
+        .map(|test| {
+            let result = if test.passed { "passou" } else { "não passou" };
+            format!("{}: {result}", test.name)
+        })
+        .collect()
 }
 
 fn totals<'a>(steps: impl Iterator<Item = &'a StepReport>) -> String {
@@ -67,7 +87,7 @@ fn totals<'a>(steps: impl Iterator<Item = &'a StepReport>) -> String {
         match step.status {
             StepStatus::Sent => {}
             StepStatus::NotExecuted => skipped += 1,
-            StepStatus::Failed if step.error.is_some() => errors += 1,
+            StepStatus::Failed if step.is_error() => errors += 1,
             StepStatus::Failed => failures += 1,
         }
     }
@@ -104,7 +124,7 @@ fn escape(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use myhttp_runner::{CheckReport, IterationReport};
+    use myhttp_runner::{CheckReport, IterationReport, ScriptReport, TestReport};
 
     use super::*;
 
@@ -118,7 +138,60 @@ mod tests {
             error: error.map(str::to_owned),
             assertions: Vec::new(),
             extractions: Vec::new(),
+            script_before: None,
+            script_after: None,
         }
+    }
+
+    fn script(error: Option<&str>, tests: &[(&str, bool)]) -> ScriptReport {
+        ScriptReport {
+            error: error.map(str::to_owned),
+            tests: tests
+                .iter()
+                .map(|(name, passed)| TestReport {
+                    name: (*name).into(),
+                    passed: *passed,
+                })
+                .collect(),
+            tests_truncated: false,
+            logs: Vec::new(),
+            logs_truncated: false,
+        }
+    }
+
+    #[test]
+    fn script_errors_and_tests_have_their_own_classes() {
+        let mut before = step("antes", StepStatus::Failed, None);
+        before.script_before = Some(script(Some("Linha 1: erro"), &[]));
+        let mut after = step("depois", StepStatus::Failed, None);
+        after.script_after = Some(script(None, &[("passa", true), ("falha & cia", false)]));
+        let mut passed = step("ok", StepStatus::Sent, None);
+        passed.script_after = Some(script(None, &[("passa", true)]));
+        let report = Report {
+            cancelled: false,
+            iterations: vec![IterationReport {
+                number: 1,
+                steps: vec![before, after, passed],
+            }],
+        };
+        let xml = to_junit(&report);
+        assert!(
+            xml.contains("tests=\"3\" failures=\"1\" errors=\"1\""),
+            "{xml}"
+        );
+        assert!(xml.contains("<error message=\"Linha 1: erro\"/>"), "{xml}");
+        assert!(
+            xml.contains("<failure message=\"teste não atendido: falha &amp; cia\"/>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<system-out>passa: passou&#10;falha &amp; cia: não passou</system-out>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<system-out>passa: passou</system-out>"),
+            "{xml}"
+        );
     }
 
     #[test]

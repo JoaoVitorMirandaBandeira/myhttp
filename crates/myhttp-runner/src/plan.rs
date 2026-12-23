@@ -113,10 +113,17 @@ pub enum Source {
     },
 }
 
+/// Mesmo separador de pastas do núcleo e da janela.
+const FOLDER_SEP: &str = " / ";
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PlanError {
     #[error("O plano não tem nenhuma requisição.")]
     Empty,
+    #[error("Coleção não encontrada.")]
+    CollectionNotFound,
+    #[error("Pasta não encontrada na coleção.")]
+    FolderNotFound,
     #[error("Etapa {step}: requisição não encontrada.")]
     RequestNotFound { step: usize },
     #[error("Etapa {step}: o ID identifica mais de uma requisição.")]
@@ -131,6 +138,107 @@ pub enum PlanError {
     StatusRange { step: usize },
     #[error("Etapa {step}: nome de variável inválido na extração.")]
     Variable { step: usize },
+}
+
+impl Plan {
+    /// Plano com as requisições de uma coleção, ou de uma pasta dela e das subpastas, na ordem da
+    /// árvore da janela: em cada pasta, as subpastas primeiro e depois as requisições. Pasta vazia
+    /// é a coleção inteira. Não põe ambiente nem dados; quem chama acrescenta.
+    pub fn from_folder(
+        workspace: &Workspace,
+        collection_id: &str,
+        folder: &str,
+    ) -> Result<Self, PlanError> {
+        let collection = workspace
+            .collections
+            .iter()
+            .find(|collection| collection.id == collection_id)
+            .ok_or(PlanError::CollectionNotFound)?;
+        // Como a janela monta a árvore: a coleção isolada, com as pastas declaradas primeiro e
+        // depois as implícitas, e em seguida as requisições em cada pasta.
+        let alone = Workspace {
+            collections: vec![collection.clone()],
+            ..Workspace::default()
+        };
+        let folders = alone
+            .list_folders(&collection.id)
+            .map_err(|_| PlanError::CollectionNotFound)?;
+        let mut root = Node::new(String::new());
+        for listed in &folders {
+            root.folder(&listed.path);
+        }
+        for request in &collection.requests {
+            root.folder(&request.folder).requests.push(request);
+        }
+        let node = root.find(folder).ok_or(PlanError::FolderNotFound)?;
+        let steps: Vec<Step> = node
+            .requests()
+            .into_iter()
+            .map(|request| Step {
+                request_id: request.id.clone(),
+                ..Step::default()
+            })
+            .collect();
+        if steps.is_empty() {
+            return Err(PlanError::Empty);
+        }
+        Ok(Self {
+            steps,
+            ..Self::default()
+        })
+    }
+}
+
+/// Pasta da árvore, com o caminho completo e as requisições que estão nela.
+struct Node<'a> {
+    path: String,
+    folders: Vec<Node<'a>>,
+    requests: Vec<&'a Request>,
+}
+
+impl<'a> Node<'a> {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            folders: Vec::new(),
+            requests: Vec::new(),
+        }
+    }
+
+    /// Devolve a pasta do caminho, criando as que faltarem.
+    fn folder(&mut self, path: &str) -> &mut Self {
+        let mut node = self;
+        for name in path.split(FOLDER_SEP).filter(|name| !name.is_empty()) {
+            let child = if node.path.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{}{FOLDER_SEP}{name}", node.path)
+            };
+            let index = match node.folders.iter().position(|folder| folder.path == child) {
+                Some(index) => index,
+                None => {
+                    node.folders.push(Node::new(child));
+                    node.folders.len() - 1
+                }
+            };
+            node = &mut node.folders[index];
+        }
+        node
+    }
+
+    fn find(&self, path: &str) -> Option<&Self> {
+        if self.path == path {
+            return Some(self);
+        }
+        self.folders.iter().find_map(|folder| folder.find(path))
+    }
+
+    /// Requisições da pasta e das subpastas: as das subpastas primeiro, como na janela.
+    fn requests(&self) -> Vec<&'a Request> {
+        let mut found: Vec<&'a Request> = self.folders.iter().flat_map(Node::requests).collect();
+        found.extend(self.requests.iter().copied());
+        found
+    }
 }
 
 /// Etapa validada, com um workspace reduzido ao que o preparo dela precisa.

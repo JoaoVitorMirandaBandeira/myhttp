@@ -580,20 +580,33 @@ fn list_shows_ids_and_send_accepts_an_environment() {
 }
 
 #[test]
-fn send_and_run_warn_without_running_or_printing_scripts() {
+fn send_warns_and_run_executes_scripts() {
     let project = Project::new();
     let mut workspace: Value = serde_json::from_str(&project.read("workspace.json")).unwrap();
     workspace["collections"][0]["requests"][0]["script_after"] = json!("throw Error('privado')");
     project.write("workspace.json", &workspace.to_string());
+
+    // O `send` continua sem executar scripts e avisa; a mensagem do script não aparece.
+    let sent = project.command(&["send", "ok"]).output().unwrap();
+    assert_code(&sent, 0);
+    assert!(text(&sent.stderr).contains("não executa os scripts"));
+    assert!(!text(&sent.stderr).contains("privado"));
+    assert!(!text(&sent.stdout).contains("privado"));
+
+    // O `run` executa o script de depois: a falha aparece na etapa, e a requisição já foi enviada.
+    // A mensagem que o próprio script lança aparece no stdout; o stderr não traz nada disso.
     project.plan(json!({"environment": "a", "steps": [step("ok", 200)]}));
-    for output in [
-        project.command(&["send", "ok"]).output().unwrap(),
-        project.run(&[]),
-    ] {
-        assert_code(&output, 0);
-        assert!(text(&output.stderr).contains("não executa os scripts"));
-        assert!(!text(&output.stderr).contains("privado"));
-    }
+    let run = project.run(&[]);
+    assert_code(&run, 1);
+    assert!(!text(&run.stderr).contains("scripts"));
+    assert!(!text(&run.stderr).contains("privado"));
+    assert!(
+        text(&run.stdout).contains("privado"),
+        "{}",
+        text(&run.stdout)
+    );
+    assert!(text(&run.stdout).contains("FALHOU"));
+
     project.plan(json!({"environment": "a", "steps": [step("erro", 500)]}));
     assert!(!text(&project.run(&[]).stderr).contains("scripts"));
 }
