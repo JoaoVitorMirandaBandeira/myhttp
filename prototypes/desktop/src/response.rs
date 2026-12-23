@@ -20,6 +20,7 @@ use crate::{
     response_model,
     response_select::selectable,
     response_view::Inspection,
+    script_results::{failure_text, message_with_scripts, scripts_label, scripts_view},
     store::{
         Dispatch, Edit, EnvChange, Outgoing, Phase, Prepared, Screen, ScriptFailure, ScriptJob,
         ScriptPlan, ScriptReport, ScriptResult, ScriptRun, Snapshot, apply_script_request,
@@ -34,6 +35,7 @@ pub enum ResponseTab {
     Body,
     Headers,
     Details,
+    Scripts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,6 +134,7 @@ impl Workbench {
             },
         };
         self.drafts[id].scripts = ScriptRun::default();
+        self.drafts[id].scripts_serial = crate::response_view::next_serial();
         let task = cx.spawn_in(window, async move |view, cx| {
             let outcome = async {
                 // Com script de antes, o envio só é montado depois dele, na thread da janela.
@@ -397,6 +400,26 @@ impl Workbench {
                         cx.notify();
                     })),
                 )
+                // Com scripts que rodaram, a aba aparece antes do espaço; o rótulo diz o resultado.
+                .when_some(scripts_label(&draft.scripts), |bar, (suffix, failed)| {
+                    bar.child(
+                        tab_button(
+                            "response-scripts",
+                            "Scripts",
+                            draft.response_tab == ResponseTab::Scripts,
+                        )
+                        .accessibility_label(format!("Scripts{suffix}"))
+                        .child(
+                            div()
+                                .text_color(rgb(if failed { DANGER } else { TEXT_SUBTLE }))
+                                .child(suffix),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.draft_mut().response_tab = ResponseTab::Scripts;
+                            cx.notify();
+                        })),
+                    )
+                })
                 .child(div().flex_1())
                 .child(
                     div()
@@ -435,16 +458,6 @@ impl Workbench {
                         .child(size_label(exchange.body_len() as u64)),
                 );
             panel = panel.child(heading);
-            if let Some(text) = script_summary(&draft.scripts) {
-                panel = panel.child(
-                    div()
-                        .px_5()
-                        .py_1()
-                        .text_size(px(12.))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(text),
-                );
-            }
             return panel.child(match draft.response_tab {
                 ResponseTab::Body => self
                     .response_body(exchange, inspection, cx)
@@ -452,6 +465,9 @@ impl Workbench {
                 ResponseTab::Details => self
                     .response_details(exchange, inspection, cx)
                     .into_any_element(),
+                ResponseTab::Scripts => {
+                    scripts_view(&draft.scripts, draft.scripts_serial, true).into_any_element()
+                }
                 ResponseTab::Headers => {
                     div()
                         .id("received-headers")
@@ -515,13 +531,30 @@ impl Workbench {
                 .text_color(rgb(TEXT_MUTED))
                 .child(Spinner::new().with_size(px(16.)).color(rgb(ACCENT).into()))
                 .child("Enviando requisição…"),
-            ResponseState::Cancelled => response_message(
-                Some(("Envio cancelado", TEXT)),
-                "O envio foi cancelado antes da resposta.",
-            ),
-            ResponseState::Error(error) => {
-                response_message(Some((error.title, DANGER)), error.detail.clone())
-            }
+            // Com o script de antes já rodado, o que ele registrou sai junto da mensagem.
+            ResponseState::Cancelled => match &draft.scripts.before {
+                Some(report) => message_with_scripts(
+                    "Envio cancelado",
+                    TEXT,
+                    "O envio foi cancelado antes da resposta.".to_owned(),
+                    report,
+                    draft.scripts_serial,
+                ),
+                None => response_message(
+                    Some(("Envio cancelado", TEXT)),
+                    "O envio foi cancelado antes da resposta.",
+                ),
+            },
+            ResponseState::Error(error) => match &draft.scripts.before {
+                Some(report) => message_with_scripts(
+                    error.title,
+                    DANGER,
+                    error.detail.clone(),
+                    report,
+                    draft.scripts_serial,
+                ),
+                None => response_message(Some((error.title, DANGER)), error.detail.clone()),
+            },
             ResponseState::Complete(..) => unreachable!(),
         })
     }
@@ -723,42 +756,6 @@ fn script_response(exchange: &Exchange) -> ScriptResponse {
         text: String::from_utf8_lossy(&exchange.bytes).into_owned(),
         tempo: u64::try_from(exchange.duration_ms).unwrap_or(u64::MAX),
     }
-}
-
-/// A mensagem do script, com a linha quando o motor a sabe.
-fn failure_text(failure: &ScriptFailure) -> String {
-    match failure.line {
-        Some(line) => format!("Linha {line}: {}", failure.message),
-        None => failure.message.clone(),
-    }
-}
-
-/// Uma linha com o resultado dos scripts que rodaram. A aba de resultados mostra o resto.
-fn script_summary(run: &ScriptRun) -> Option<String> {
-    let lines: Vec<String> = [("antes", &run.before), ("depois", &run.after)]
-        .into_iter()
-        .filter_map(|(label, report)| report.as_ref().map(|report| report_line(label, report)))
-        .collect();
-    (!lines.is_empty()).then(|| lines.join(" · "))
-}
-
-fn report_line(label: &str, report: &ScriptReport) -> String {
-    let mut parts = Vec::new();
-    if !report.tests.is_empty() {
-        parts.push(format!(
-            "{} de {} testes passaram",
-            report.passed(),
-            report.tests.len()
-        ));
-    }
-    if let Some(failure) = &report.failure {
-        parts.push(format!("erro: {}", failure_text(failure)));
-    }
-    parts.extend(report.notes.iter().cloned());
-    if parts.is_empty() {
-        parts.push("sem resultados".to_owned());
-    }
-    format!("Script de {label}: {}.", parts.join("; "))
 }
 
 /// Calcula o novo deslocamento vertical para deixar o cabeçalho da resposta à vista.

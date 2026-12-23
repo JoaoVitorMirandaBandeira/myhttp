@@ -91,6 +91,38 @@ fn a_new_request_keeps_the_scripts_from_the_window() {
 }
 
 #[test]
+fn multiline_scripts_keep_indentation_accents_and_braces_through_draft_and_save() {
+    // O texto vem do editor da aba: várias linhas, indentação de 4 espaços, acentos e `{{x}}`,
+    // que no script não é referência de variável.
+    let before = "// Olá, ação\nif (env.ativo) {\n    req.headers[\"X-Id\"] = \"{{id}}\";\n}";
+    let after = "teste(\"ok\", res.status === 200);\n    console.log(res.text);\n";
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    let mut store = open(&dir.file());
+
+    let mut form = form_at(&store, 0, 1);
+    form.script_before = before.into();
+    form.script_after = after.into();
+    store.store_drafts(&[edit(Some((0, 1)), form)]).unwrap();
+    let reopened = open(&dir.file());
+    let (recovered, _) = reopened.recover_drafts();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].request.script_before, before);
+    assert_eq!(recovered[0].request.script_after, after);
+
+    let mut form = form_at(&store, 0, 1);
+    form.script_before = before.into();
+    form.script_after = after.into();
+    store
+        .save_request(Some((0, 1)), &form, Active::Keep)
+        .unwrap();
+    let reopened = open(&dir.file());
+    let saved = &reopened.workspace().collections[0].requests[1];
+    assert_eq!(saved.script_before, before);
+    assert_eq!(saved.script_after, after);
+}
+
+#[test]
 fn a_draft_with_only_a_script_change_is_stored() {
     let dir = TempDir::new();
     write(&dir.file(), &document());

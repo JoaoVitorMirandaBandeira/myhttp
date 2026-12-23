@@ -112,7 +112,7 @@ pub struct ScriptTest {
     pub passed: bool,
 }
 
-/// O que um script deixou. A janela mostra só parte disso por enquanto.
+/// O que um script deixou. A aba Scripts da resposta mostra tudo o que está aqui.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptReport {
     pub failure: Option<ScriptFailure>,

@@ -34,6 +34,11 @@ const CHAR_WIDTH: f32 = 0.6;
 /// Uma resposta nova recebe um número novo: os ids dos textos selecionáveis não se repetem.
 static NEXT_SERIAL: AtomicU64 = AtomicU64::new(0);
 
+/// Um número que ainda não foi dado a nenhuma resposta ou envio.
+pub(crate) fn next_serial() -> u64 {
+    NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)
+}
+
 /// O estado de inspeção de uma resposta recebida. Some junto com ela.
 pub struct Inspection {
     data: Prepared,
@@ -76,7 +81,7 @@ impl Inspection {
             search: None,
             scroll: ScrollHandle::new(),
             save_notice: None,
-            serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
+            serial: next_serial(),
             selection: Rc::default(),
         }
     }
