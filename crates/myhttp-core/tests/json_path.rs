@@ -47,6 +47,34 @@ fn find_raw_agrees_with_find() {
 }
 
 #[test]
+fn parse_rejects_malformed_paths() {
+    for path in [
+        "",
+        "a",
+        "itens",
+        "$a",
+        "$.",
+        "$..a",
+        "$[]",
+        "$[-1]",
+        "$[ 0]",
+        "$[+1]",
+        "$[0",
+        "$.a[",
+        "$.a]",
+        "$.a[0]]",
+        "$[99999999999999999999999999]",
+    ] {
+        assert!(
+            parse(path).is_none(),
+            "caminho {path:?} deveria ser inválido"
+        );
+    }
+    assert!(parse("$").is_some_and(|segments| segments.is_empty()));
+    assert!(parse("$[0].a").is_some());
+}
+
+#[test]
 fn find_raw_rejects_missing_paths_and_wrong_kinds() {
     let text = r#"{"itens":[1,2]}"#;
     assert_eq!(find_raw(text, &parse("$.itens[2]").unwrap()), None);

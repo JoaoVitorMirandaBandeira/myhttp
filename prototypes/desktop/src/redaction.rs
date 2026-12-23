@@ -10,6 +10,7 @@ use url::Url;
 
 use crate::{
     auth_response::{known_scheme, masker},
+    json_format::{JsonRules, format_json, rewrite_json},
     store::{MASK, sensitive_name},
 };
 
@@ -173,14 +174,16 @@ impl Redactor {
     }
 
     fn body(&self, text: &str, form: bool) -> String {
+        const OMITTED: &str = "Corpo JSON omitido: não foi possível mascará-lo com segurança.";
         if serde_json::from_str::<Value>(text).is_ok() {
             // O filtro vem antes da leitura, que mudaria a forma de um segredo com escapes ou
             // com um trecho de JSON.
-            return serde_json::from_str::<Value>(&(self.matcher)(text))
-                .and_then(|value| pretty_json(&self.json(&value)))
-                .unwrap_or_else(|_| {
-                    "Corpo JSON omitido: não foi possível mascará-lo com segurança.".to_owned()
-                });
+            let masked = (self.matcher)(text);
+            // `Value` ainda decide o que é JSON: recusa números fora de `f64`, que a cópia aceitaria.
+            return serde_json::from_str::<Value>(&masked)
+                .ok()
+                .and_then(|_| self.json_text(&masked))
+                .unwrap_or_else(|| OMITTED.to_owned());
         }
         if form {
             self.pairs(text)
@@ -189,49 +192,43 @@ impl Redactor {
         }
     }
 
-    fn json(&self, value: &Value) -> Value {
-        match value {
-            Value::Null => Value::Null,
-            Value::Bool(_) | Value::Number(_) => {
-                let text = value.to_string();
-                if self.text(&text) == text {
-                    value.clone()
-                } else {
-                    Value::String(MASK.to_owned())
-                }
-            }
-            Value::String(text) => Value::String(self.text(text)),
-            Value::Array(items) => Value::Array(items.iter().map(|item| self.json(item)).collect()),
-            Value::Object(entries) => Value::Object(
-                entries
-                    .iter()
-                    .map(|(key, item)| {
-                        let empty = item.is_null() || item.as_str() == Some("");
-                        let item = if sensitive_name(key) && !empty {
-                            Value::String(MASK.to_owned())
-                        } else {
-                            self.json(item)
-                        };
-                        (self.text(key), item)
-                    })
-                    .collect(),
-            ),
-        }
+    /// O JSON já filtrado, reindentado. Números, chaves repetidas e a ordem saem como foram
+    /// escritos, o que a leitura como `Value` não preserva.
+    fn json_text(&self, masked: &str) -> Option<String> {
+        format_json(&rewrite_json(masked, self)?).ok()
+    }
+
+    /// Um número sai como foi escrito só se a máscara não o altera, nem na escrita nem na forma que
+    /// `serde_json` lhe dá: um segredo `100000.0` também acha `1E5`.
+    fn number_is_shown(&self, literal: &str) -> bool {
+        let normal = serde_json::from_str::<Value>(literal).map(|value| value.to_string());
+        self.text(literal) == literal && normal.is_ok_and(|normal| self.text(&normal) == normal)
     }
 }
 
-fn pretty_json(value: &Value) -> Result<String, serde_json::Error> {
-    let pretty = serde_json::to_string_pretty(value)?;
-    let mut out = String::with_capacity(pretty.len() * 2);
-    for (index, line) in pretty.split('\n').enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        let indent = line.bytes().take_while(|byte| *byte == b' ').count();
-        out.extend(std::iter::repeat_n(' ', indent * 2));
-        out.push_str(&line[indent..]);
+/// A máscara da Requisição enviada. As regras de `rewrite_json`: o que esconder, e o resto como está.
+impl JsonRules for Redactor {
+    fn key(&self, key: &str) -> String {
+        self.text(key)
     }
-    Ok(out)
+
+    fn string(&self, text: &str) -> String {
+        self.text(text)
+    }
+
+    fn literal(&self, literal: &str) -> Option<&'static str> {
+        let shown = match literal {
+            "null" => true,
+            "true" | "false" => self.text(literal) == literal,
+            _ => self.number_is_shown(literal),
+        };
+        (!shown).then_some(MASK)
+    }
+
+    fn hidden_value(&self, key: &str, raw: &str) -> Option<&'static str> {
+        // `null` e `""` não têm o que esconder e continuam como estão.
+        (sensitive_name(key) && raw != "null" && raw != "\"\"").then_some(MASK)
+    }
 }
 
 pub struct SentRequest {
@@ -520,6 +517,27 @@ mod tests {
     }
 
     #[test]
+    fn graphql_query_secrets_are_masked_even_when_escaped() {
+        // Aspas e quebra de linha são escapadas dentro do envelope JSON da consulta.
+        let secret = "senha\"com aspas\ne quebra";
+        let body = serde_json::json!({
+            "query": format!("{{ login(senha: \"{secret}\") {{ id }} }}"),
+            "variables": {},
+        })
+        .to_string();
+        let sent = SentRequest::new(
+            &request("http://localhost/graphql", &[], Some(&body)),
+            &Redactor::new(&owned(&[secret]), &[]),
+        );
+        let shown = sent.body.unwrap();
+        assert!(
+            !shown.contains("aspas") && !shown.contains("quebra"),
+            "{shown}"
+        );
+        assert!(shown.contains(MASK), "{shown}");
+    }
+
+    #[test]
     fn the_body_is_masked_before_it_is_cut() {
         let secret = "segredo-na-borda";
         let text = format!("{}{secret}fim", "a".repeat(MAX_SENT_BODY_BYTES - 6));
@@ -538,5 +556,45 @@ mod tests {
         );
         assert_eq!(sent.body, None);
         assert_eq!(sent.url, "http://localhost/");
+    }
+
+    fn sent_body(text: &str, redactor: &Redactor) -> String {
+        SentRequest::new(&request("http://localhost/", &[], Some(text)), redactor)
+            .body
+            .unwrap()
+    }
+
+    #[test]
+    fn sent_json_keeps_numbers_keys_and_order_as_written() {
+        let body = sent_body(
+            r#"{"z":123456789012345678901234567890,"a":1E5,"z":[-0.50]}"#,
+            &Redactor::new(&[], &[]),
+        );
+        assert_eq!(
+            body,
+            "{\n    \"z\": 123456789012345678901234567890,\n    \"a\": 1E5,\n    \"z\": [\n        -0.50\n    ]\n}"
+        );
+    }
+
+    #[test]
+    fn sensitive_keys_hide_every_repeat_and_nested_values() {
+        let body = sent_body(
+            r#"{"password":"a","password":"b","token":{"x":[1,2]},"vazio":"","nulo":null}"#,
+            &Redactor::new(&[], &[]),
+        );
+        assert_eq!(
+            body,
+            "{\n    \"password\": \"••••\",\n    \"password\": \"••••\",\n    \"token\": \"••••\",\n    \"vazio\": \"\",\n    \"nulo\": null\n}"
+        );
+    }
+
+    #[test]
+    fn secret_found_only_in_the_normalized_form_of_a_number_hides_it() {
+        // `1E5` não contém o segredo, mas `serde_json` o lê como `100000.0`.
+        let body = sent_body(
+            r#"{"taxa":1E5,"outra":2}"#,
+            &Redactor::new(&owned(&["100000.0"]), &[]),
+        );
+        assert_eq!(body, "{\n    \"taxa\": \"••••\",\n    \"outra\": 2\n}");
     }
 }

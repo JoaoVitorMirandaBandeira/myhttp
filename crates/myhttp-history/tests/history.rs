@@ -591,6 +591,45 @@ fn credencial_em_texto_claro_expandida_na_url_nao_e_gravada() {
 }
 
 #[test]
+fn a_graphql_query_and_variables_stay_out_of_the_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = History::new(dir.path().join("h.json"));
+    let original = request(json!({
+        "method": "POST",
+        "url": "https://example.invalid/graphql",
+        "graphql": {
+            "query": "{ viewer { email } }",
+            "variables": "{\"nota\": \"sintetico-variavel\"}"
+        }
+    }));
+    let collection = collection("c", json!({"requests": [original]}));
+    history
+        .record(
+            Execution {
+                collection: &collection,
+                request: &original,
+                environment: None,
+                url: "https://example.invalid/graphql",
+                sent_at: at(1),
+                outcome: response(200),
+                duration: Duration::ZERO,
+            },
+            &Redactor::default(),
+            at(1),
+        )
+        .unwrap();
+
+    let entry = entries(&history).remove(0);
+    // Sem o corpo, o histórico marca que havia um, e o rascunho não o traz de volta.
+    assert!(entry.body_omitted);
+    let draft = entry.draft();
+    assert!(draft.graphql.is_none());
+    assert!(draft.body.is_empty());
+    let stored = fs::read_to_string(dir.path().join("h.json")).unwrap();
+    assert!(!stored.contains("viewer") && !stored.contains("sintetico-variavel"));
+}
+
+#[test]
 fn repetir_devolve_rascunho_com_variaveis_sem_sobrescrever_a_original() {
     let dir = tempfile::tempdir().unwrap();
     let history = History::new(dir.path().join("h.json"));

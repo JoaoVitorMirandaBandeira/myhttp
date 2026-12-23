@@ -133,6 +133,13 @@ pub(crate) fn strip_request(request: &mut Request) -> Removed {
     } else {
         removed.add(FieldKind::Body, strip_references(&mut request.body));
     }
+    // A consulta e as variáveis GraphQL seguem a regra do corpo comum.
+    if let Some(graphql) = &mut request.graphql {
+        removed.add(
+            FieldKind::Body,
+            strip_references(&mut graphql.query) + strip_references(&mut graphql.variables),
+        );
+    }
     if let Some(Upload::Multipart { fields }) = &mut request.upload {
         let mut count = 0;
         fields.retain_mut(|field| {
@@ -238,5 +245,46 @@ pub(crate) fn neutralize_items(items: &mut [ImportedItem], notes: &mut Vec<Impor
             ImportedItem::Collection(collection) => neutralize_collection(collection, notes),
             ImportedItem::Environment(environment) => neutralize_environment(environment, notes),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphql_references_are_stripped_like_the_body() {
+        let mut request: Request = serde_json::from_value(serde_json::json!({
+            "id": "r",
+            "name": "Consulta",
+            "method": "POST",
+            "url": "https://example.invalid/graphql",
+            "headers": "",
+            "params": "",
+            "body_type": "Nenhum",
+            "body": "",
+            "auth_type": "Nenhuma",
+            "auth_name": "",
+            "auth_value": "",
+            "folder": "",
+            "graphql": {
+                "query": "{ a(t: \"myhttp-secret://env/TOKEN\") }",
+                "variables": "{\"k\": \"myhttp-secret://env/K\"}"
+            }
+        }))
+        .unwrap();
+        let removed = strip_request(&mut request);
+        let graphql = request.graphql.unwrap();
+        assert!(
+            !graphql.query.contains(SECRET_REF_PREFIX),
+            "{}",
+            graphql.query
+        );
+        assert!(
+            !graphql.variables.contains(SECRET_REF_PREFIX),
+            "{}",
+            graphql.variables
+        );
+        assert_eq!(removed.fields().count(), 1);
     }
 }

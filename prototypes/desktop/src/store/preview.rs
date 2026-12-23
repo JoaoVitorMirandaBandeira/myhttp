@@ -12,9 +12,9 @@ use std::{
 
 use http::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
 use myhttp_core::{
-    AuthType, BodyType, Collection, Environment, FAKE_KEYS, FAKE_PREFIX, PrepareError,
+    AuthType, BodyType, Collection, Environment, FAKE_KEYS, FAKE_PREFIX, GraphQl, PrepareError,
     PreparedRequest, Request, Scope, Upload, UploadField, Workspace, fake_key, is_variable_name,
-    read_pair_lines,
+    read_pair_lines, resolve_json_preview,
 };
 use myhttp_secrets::is_sensitive_variable_name;
 use regex::{Captures, Regex};
@@ -25,7 +25,7 @@ use super::{
     Edit, EnvForm, NodeRef, ScopeForm, Store, apply_scope, collect_variables, drafts, env_form,
     new_request, query_pairs, scope_target,
     scopes::Variables,
-    upload::{UploadPreview, build_upload_preview},
+    upload::{UploadPreview, build_upload_preview, resolve_template},
     variable_name_error,
     vault::{FROM_VAULT, Outgoing, from_vault},
 };
@@ -128,6 +128,69 @@ pub struct Inspected {
     pub errors: Vec<String>,
     pub auth: EffectiveAuth,
     pub upload: Option<UploadPreview>,
+    pub graphql: Option<GraphQlPreview>,
+}
+
+/// Consulta e variáveis GraphQL como o envio as manda, com os valores mascarados.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphQlPreview {
+    pub query: String,
+    /// JSON indentado quando as variáveis são um objeto; senão, o texto como ficou.
+    pub variables: String,
+}
+
+/// Monta a prévia com os valores mascarados. As variáveis seguem a regra JSON do envio, com as
+/// definições cruas mascaradas (`definitions`), para `{{faker.…}}` e referências fora de aspas
+/// saírem como no corpo JSON comum. Se a resolução falhar (ciclo ou limite), cai no texto
+/// resolvido com `masked`. Chaves de nome sensível saem mascaradas, como em Detalhes.
+/// Um segredo ou uma variável não resolvida fora de aspas deixa o texto sem ser JSON: aí ele sai
+/// como ficou, sem mascarar as chaves.
+fn graphql_preview(
+    graphql: &GraphQl,
+    masked: &HashMap<String, String>,
+    definitions: &HashMap<String, String>,
+) -> GraphQlPreview {
+    let lookup = |name: &str| masked.get(name).map(String::as_str);
+    let query = resolve_template(&graphql.query, lookup).0;
+    let variables = if graphql.variables.trim().is_empty() {
+        "{}".to_owned()
+    } else {
+        match resolve_json_preview(&graphql.variables, |name| {
+            definitions
+                .get_key_value(name)
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+        }) {
+            // Ausentes ficam como `{{nome}}` no texto; a inspeção já as aponta como erro.
+            Ok((resolved, _missing)) => resolved,
+            Err(_) => resolve_template(&graphql.variables, lookup).0,
+        }
+    };
+    let variables = match serde_json::from_str::<serde_json::Value>(&variables) {
+        Ok(mut value @ serde_json::Value::Object(_)) => {
+            mask_sensitive_keys(&mut value);
+            serde_json::to_string_pretty(&value).unwrap_or(variables)
+        }
+        _ => variables,
+    };
+    GraphQlPreview { query, variables }
+}
+
+/// Troca por `••••` o valor das chaves de nome sensível, em qualquer nível do objeto.
+fn mask_sensitive_keys(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (key, item) in fields.iter_mut() {
+                let empty = item.is_null() || item.as_str() == Some("");
+                if sensitive_name(key) && !empty {
+                    *item = serde_json::Value::String(MASK.to_owned());
+                } else {
+                    mask_sensitive_keys(item);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(mask_sensitive_keys),
+        _ => {}
+    }
 }
 
 /// Os escopos de uma requisição, como estão na tela.
@@ -440,6 +503,7 @@ fn blank(request: &Request) -> Request {
         body_type: BodyType::None,
         body: String::new(),
         upload: None,
+        graphql: None,
         auth_type: AuthType::None,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -815,6 +879,18 @@ impl Scopes {
         self.raw_winners(true)
     }
 
+    /// Como `raw_definitions`, mas com o valor de cada nome sensível trocado por `MASK`, para a
+    /// prévia resolver JSON sem mostrar segredo. Quem vem do cofre continua `FROM_VAULT`.
+    fn masked_definitions(&self, sensitive: &HashSet<String>) -> HashMap<String, String> {
+        let mut raw = self.raw_winners(true);
+        for (name, value) in &mut raw {
+            if sensitive.contains(name) && value != FROM_VAULT {
+                *value = MASK.to_owned();
+            }
+        }
+        raw
+    }
+
     /// Definições vencedoras cruas, em ordem de nome, como o script as lê: a referência do
     /// cofre fica como está, para o script gravá-la de volta só se quiser.
     pub fn script_env(&self) -> Vec<(String, String)> {
@@ -1000,6 +1076,21 @@ impl Scopes {
                 probe.body_type = kind;
                 probe.body = reference;
             }),
+        }
+        // A consulta e as variáveis são sondadas separadamente, como os demais textos do corpo.
+        if let Some(graphql) = &request.graphql {
+            field(&graphql.query, &|probe, reference| {
+                probe.graphql = Some(GraphQl {
+                    query: reference,
+                    ..GraphQl::default()
+                });
+            });
+            field(&graphql.variables, &|probe, reference| {
+                probe.graphql = Some(GraphQl {
+                    variables: reference,
+                    ..GraphQl::default()
+                });
+            });
         }
         if let Some(upload) = &request.upload {
             match upload {
@@ -1187,11 +1278,17 @@ impl Scopes {
                     overrides: Vec::new(),
                 });
         }
+        let graphql = request.graphql.as_ref().map(|graphql| {
+            let masked = with_fake_examples(self.values(true, Some(&effective)));
+            let definitions = self.masked_definitions(&sensitive);
+            graphql_preview(graphql, &masked, &definitions)
+        });
         Inspected {
             variables: variables.into_values().collect(),
             errors,
             auth,
             upload,
+            graphql,
         }
     }
 }

@@ -227,7 +227,7 @@ fn warnings_cover_only_bodies_that_stay_out_of_the_command() {
     let mut form = form_at(&store, 0, 0);
     form.method = "POST".into();
     form.url = "https://exemplo.test".into();
-    for kind in [BodyKind::FormData, BodyKind::Binary, BodyKind::GraphQl] {
+    for kind in [BodyKind::FormData, BodyKind::Binary] {
         form.body_kind = kind;
         form.file_path = SECRET.into();
         let copied = copy(&store, form.clone());
@@ -247,6 +247,21 @@ fn warnings_cover_only_bodies_that_stay_out_of_the_command() {
         );
         assert!(!has(&copied.warnings, "copiado"), "{:?}", copied.warnings);
     }
+}
+
+#[test]
+fn graphql_is_copied_with_its_body_and_without_warnings() {
+    let (_dir, store) = plain();
+    let mut form = form_at(&store, 0, 0);
+    form.method = "POST".into();
+    form.url = "https://exemplo.test".into();
+    form.body_kind = BodyKind::GraphQl;
+    form.graphql_query = "{ viewer { id } }".into();
+    form.graphql_variables = "{\"nota\": \"a'b\"}".into();
+    let copied = copy(&store, form);
+    assert!(copied.command.contains("--data-raw"), "{}", copied.command);
+    assert!(copied.command.contains("viewer"), "{}", copied.command);
+    assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
 }
 
 #[test]

@@ -205,6 +205,7 @@ fn credential_variables(mut probe: Workspace, request_id: &str) -> Vec<String> {
     request.headers.clear();
     request.params.clear();
     request.body_type = BodyType::None;
+    request.graphql = None;
 
     let mut emptied = BTreeSet::new();
     loop {

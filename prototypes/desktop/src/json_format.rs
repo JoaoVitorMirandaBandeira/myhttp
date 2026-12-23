@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt};
+use std::{borrow::Cow, collections::HashMap, fmt};
 
 use gpui_kit::SharedString;
 use myhttp_core::resolve_json_preview;
@@ -226,6 +226,213 @@ fn reindent(input: &str) -> String {
         }
     }
     out
+}
+
+/// O que `rewrite_json` faz com cada parte de um JSON já aceito por `serde_json`. Os padrões deixam
+/// tudo como está. A máscara da Requisição enviada e o Formatado da resposta trocam só o que precisam.
+pub trait JsonRules {
+    /// Chave, já decodificada, como sai.
+    fn key(&self, key: &str) -> String {
+        key.to_owned()
+    }
+
+    /// Texto de um valor de string, já decodificado, como sai.
+    fn string(&self, text: &str) -> String {
+        text.to_owned()
+    }
+
+    /// Substituto de um número, `true` ou `false` escrito como `literal`. `None` deixa como está.
+    /// `null` nunca chega aqui.
+    fn literal(&self, _literal: &str) -> Option<&'static str> {
+        None
+    }
+
+    /// Substituto do valor sob a chave `key`, cujo trecho cru é `raw`. `None` deixa como está.
+    fn hidden_value(&self, _key: &str, _raw: &str) -> Option<&'static str> {
+        None
+    }
+}
+
+/// As regras do Formatado: os padrões, sem nenhuma troca.
+struct Readable;
+
+impl JsonRules for Readable {}
+
+/// Copia um JSON já aceito por `serde_json`, token a token, pelas regras. Só confere o que a cópia
+/// precisa: o texto que chega é válido, e a validação do `serde_json` também limita a profundidade.
+struct Rewrite<'a, 'r> {
+    rules: &'r dyn JsonRules,
+    src: &'a str,
+    at: usize,
+    out: String,
+}
+
+impl<'a> Rewrite<'a, '_> {
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.at).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    /// Consome `byte`, depois dos espaços, se for o próximo.
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip_ws();
+        let found = self.peek() == Some(byte);
+        if found {
+            self.at += 1;
+        }
+        found
+    }
+
+    /// Lê a string na posição atual e devolve o texto decodificado. Sem barra invertida, o texto é a
+    /// própria fatia do original.
+    fn string(&mut self) -> Option<Cow<'a, str>> {
+        self.skip_ws();
+        let src = self.src;
+        let start = self.at;
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.at += 1;
+        loop {
+            match self.peek()? {
+                b'\\' => self.at += 2,
+                b'"' => break,
+                _ => self.at += 1,
+            }
+        }
+        self.at += 1;
+        let token = &src[start..self.at];
+        if token.contains('\\') {
+            serde_json::from_str::<String>(token).ok().map(Cow::Owned)
+        } else {
+            Some(Cow::Borrowed(&token[1..token.len() - 1]))
+        }
+    }
+
+    /// Lê um número, `true`, `false` ou `null` na posição atual.
+    fn word(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        let src = self.src;
+        let start = self.at;
+        while matches!(self.peek(), Some(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'.'))
+        {
+            self.at += 1;
+        }
+        (self.at > start).then(|| &src[start..self.at])
+    }
+
+    fn push_json_string(&mut self, text: &str) -> Option<()> {
+        self.out.push_str(&serde_json::to_string(text).ok()?);
+        Some(())
+    }
+
+    fn value(&mut self) -> Option<()> {
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.object(),
+            b'[' => self.array(),
+            b'"' => {
+                let text = self.string()?;
+                let shown = self.rules.string(&text);
+                self.push_json_string(&shown)
+            }
+            _ => self.scalar(),
+        }
+    }
+
+    fn scalar(&mut self) -> Option<()> {
+        let literal = self.word()?;
+        match self.rules.literal(literal) {
+            Some(shown) => self.push_json_string(shown),
+            None => {
+                self.out.push_str(literal);
+                Some(())
+            }
+        }
+    }
+
+    fn object(&mut self) -> Option<()> {
+        self.at += 1;
+        self.out.push('{');
+        if self.eat(b'}') {
+            self.out.push('}');
+            return Some(());
+        }
+        loop {
+            let key = self.string()?;
+            let shown_key = self.rules.key(&key);
+            self.push_json_string(&shown_key)?;
+            if !self.eat(b':') {
+                return None;
+            }
+            self.out.push(':');
+            self.skip_ws();
+            let src = self.src;
+            let start = self.at;
+            let mark = self.out.len();
+            self.value()?;
+            if let Some(hidden) = self.rules.hidden_value(&key, &src[start..self.at]) {
+                self.out.truncate(mark);
+                self.push_json_string(hidden)?;
+            }
+            if self.eat(b',') {
+                self.out.push(',');
+                continue;
+            }
+            if !self.eat(b'}') {
+                return None;
+            }
+            self.out.push('}');
+            return Some(());
+        }
+    }
+
+    fn array(&mut self) -> Option<()> {
+        self.at += 1;
+        self.out.push('[');
+        if self.eat(b']') {
+            self.out.push(']');
+            return Some(());
+        }
+        loop {
+            self.value()?;
+            if self.eat(b',') {
+                self.out.push(',');
+                continue;
+            }
+            if !self.eat(b']') {
+                return None;
+            }
+            self.out.push(']');
+            return Some(());
+        }
+    }
+}
+
+/// Copia `input`, um JSON já aceito por `serde_json`, pelas `rules`. Devolve o texto sem espaços
+/// extras, para `reindent` ou `format_json` darem a forma final.
+pub fn rewrite_json(input: &str, rules: &dyn JsonRules) -> Option<String> {
+    let mut walk = Rewrite {
+        rules,
+        src: input,
+        at: 0,
+        out: String::with_capacity(input.len()),
+    };
+    walk.value()?;
+    walk.skip_ws();
+    (walk.at == input.len()).then_some(walk.out)
+}
+
+/// O Formatado de um JSON já aceito por `serde_json`. Textos saem decodificados e escritos de novo pelo
+/// serializador: `ç` vem como `ç`, e `\"`, `\n` e `\u0000` continuam escapados. Números, chaves
+/// repetidas e ordem ficam como escritos.
+pub fn readable_json(input: &str) -> Option<String> {
+    rewrite_json(input, &Readable).map(|compact| reindent(&compact))
 }
 
 /// Valida um campo JSON após resolver as `{{variáveis}}` do ambiente ativo.
@@ -462,6 +669,19 @@ mod tests {
             formatted,
             "{\n    \"texto\": \"linha 1\\n\\\"{{nome}}\\\" \\/ \\\\\\t\\u00e9\\u00E9 \\uD83D\\uDE00\"\n}"
         );
+    }
+
+    #[test]
+    fn readable_decodes_text_and_keeps_numbers_keys_and_order() {
+        let input = r#"{"acento\u00e7":"\u00e7 \ud83d\ude00 \/","aspas":"\"","linha":"a\nb","nul":"\u0000","z":123456789012345678901234567890,"a":1E5,"z":[true]}"#;
+        assert_eq!(
+            readable_json(input).unwrap(),
+            "{\n    \"acentoç\": \"ç 😀 /\",\n    \"aspas\": \"\\\"\",\n    \"linha\": \"a\\nb\",\n    \"nul\": \"\\u0000\",\n    \"z\": 123456789012345678901234567890,\n    \"a\": 1E5,\n    \"z\": [\n        true\n    ]\n}"
+        );
+        // Texto que é só uma string, e um JSON que não é objeto.
+        assert_eq!(readable_json(r#""\u00e7""#).unwrap(), "\"ç\"");
+        assert_eq!(readable_json("[\"\\u00e7\"]").unwrap(), "[\n    \"ç\"\n]");
+        assert_eq!(readable_json("{}").unwrap(), "{}");
     }
 
     #[test]

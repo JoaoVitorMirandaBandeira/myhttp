@@ -483,6 +483,7 @@ impl Walk {
             body_type,
             body,
             upload: None,
+            graphql: None,
             auth_type,
             auth_name,
             auth_value,

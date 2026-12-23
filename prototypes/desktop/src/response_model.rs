@@ -7,13 +7,13 @@ use std::{
 };
 
 use myhttp_core::json_path;
-use myhttp_transport::inspect::{HexPreview, JsonLabel, hex_preview, json_tree};
+use myhttp_transport::inspect::{HexPreview, JsonKind, JsonLabel, hex_preview, json_tree};
 use regex::Regex;
 use serde_json::Value;
 
 use crate::{
     demo::Exchange,
-    json_format::format_json,
+    json_format::readable_json,
     redaction::{Redactor, SentRequest},
     theme::{ACCENT_TEXT, DANGER, SUCCESS, WARNING},
 };
@@ -25,7 +25,7 @@ pub const MAX_ROW_BYTES: usize = 1_000;
 pub const MAX_MATCHES: usize = 1_000;
 pub const MAX_TREE_ROWS: usize = 1_000;
 pub const MAX_HEX_BYTES: usize = 32_000;
-/// Linhas do Formatado de um trecho escolhido pelo filtro: o mesmo corte da resposta inteira.
+/// Linhas do Formatado, da resposta inteira ou de um trecho escolhido pelo filtro.
 pub const MAX_FORMATTED_LINES: usize = 2_000;
 const MAX_LABEL_CHARS: usize = 80;
 
@@ -195,10 +195,64 @@ pub struct Tree {
     pub clipped: bool,
 }
 
-/// Árvore de `value`. `base` é o caminho da raiz: `$` para a resposta inteira, ou o do trecho, para
+/// Um JSON lido de duas formas. `value` dá a estrutura da Árvore. `written` tem cada número como
+/// texto, com a escrita da resposta: `Value` perderia `1E5` e os inteiros longos.
+pub struct JsonDoc {
+    pub value: Value,
+    written: Value,
+}
+
+impl JsonDoc {
+    /// `None` se `text` não é um JSON que `Value` aceita.
+    pub fn parse(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let written: Value = serde_json::from_str(&quote_numbers(text)).ok()?;
+        Some(Self { value, written })
+    }
+}
+
+/// O JSON válido com cada número fora de strings entre aspas: `1E5` vira `"1E5"`. As strings não
+/// mudam: são puladas inteiras, e as aspas de dentro são reconhecidas pelas barras antes delas.
+fn quote_numbers(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 64);
+    // Começo do trecho ainda não copiado.
+    let mut copied = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = at;
+                while at < bytes.len()
+                    && matches!(bytes[at], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    at += 1;
+                }
+                // Os limites são bytes ASCII, então cortam o texto em fronteira de caractere.
+                out.push_str(&text[copied..start]);
+                out.push('"');
+                out.push_str(&text[start..at]);
+                out.push('"');
+                copied = at;
+            }
+            _ => at += 1,
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Árvore de `doc`. `base` é o caminho da raiz: `$` para a resposta inteira, ou o do trecho, para
 /// que o caminho copiado de cada item continue absoluto.
-pub fn tree_rows(value: &Value, collapsed: &BTreeSet<String>, base: &str) -> Tree {
-    let tree = json_tree(value, collapsed, MAX_TREE_ROWS);
+pub fn tree_rows(doc: &JsonDoc, collapsed: &BTreeSet<String>, base: &str) -> Tree {
+    let tree = json_tree(&doc.value, collapsed, MAX_TREE_ROWS);
     // Em pré-ordem, a linha de cada profundidade é o último pai visto nela.
     let mut parents: Vec<Option<String>> = Vec::new();
     let rows = tree
@@ -212,6 +266,11 @@ pub fn tree_rows(value: &Value, collapsed: &BTreeSet<String>, base: &str) -> Tre
             };
             let path = parent.and_then(|parent| child_path(&parent, row.label));
             parents.push(path.clone());
+            // O número sai como foi escrito, e não como `f64`.
+            let summary = match (row.kind, doc.written.pointer(&row.pointer)) {
+                (JsonKind::Number, Some(Value::String(written))) => written.clone(),
+                _ => row.summary,
+            };
             TreeRow {
                 depth: row.depth,
                 label: match row.label {
@@ -222,7 +281,7 @@ pub fn tree_rows(value: &Value, collapsed: &BTreeSet<String>, base: &str) -> Tre
                         None => key.to_owned(),
                     },
                 },
-                summary: row.summary,
+                summary,
                 child_count: row.child_count,
                 pointer: row.pointer,
                 path,
@@ -273,21 +332,29 @@ pub struct FilteredBody {
     pub clipped: bool,
 }
 
+/// O Formatado de `raw`, um JSON que `serde_json` aceita: 4 espaços de indentação, textos legíveis
+/// (`ç` e não `\u00e7`), e números, chaves repetidas e ordem como estão no texto. No máximo
+/// `MAX_FORMATTED_LINES` linhas; o booleano diz se houve corte. É o mesmo caminho para a resposta
+/// inteira e para o trecho do filtro.
+pub fn formatted_view(raw: &str) -> (String, bool) {
+    let mut formatted = readable_json(raw).unwrap_or_else(|| raw.to_owned());
+    match formatted
+        .match_indices('\n')
+        .nth(MAX_FORMATTED_LINES - 1)
+        .map(|(offset, _)| offset)
+    {
+        Some(offset) => {
+            formatted.truncate(offset);
+            (formatted, true)
+        }
+        None => (formatted, false),
+    }
+}
+
 impl FilteredBody {
     /// `raw` é o trecho exato do corpo: o Formatado sai dele, então números não mudam de escrita.
     fn new(path: String, raw: &str) -> Self {
-        let mut formatted = format_json(raw).unwrap_or_else(|_| raw.to_owned());
-        let clipped = match formatted
-            .match_indices('\n')
-            .nth(MAX_FORMATTED_LINES - 1)
-            .map(|(offset, _)| offset)
-        {
-            Some(offset) => {
-                formatted.truncate(offset);
-                true
-            }
-            None => false,
-        };
+        let (formatted, clipped) = formatted_view(raw);
         let original_rows = text_rows(raw);
         let formatted_rows = text_rows(&formatted);
         let original_colors = row_colors(raw, &original_rows);
@@ -303,12 +370,17 @@ impl FilteredBody {
             clipped,
         }
     }
+
+    /// Se é o mesmo trecho: o mesmo caminho e o mesmo texto cru.
+    pub fn same_as(&self, other: &FilteredBody) -> bool {
+        self.path == other.path && self.original == other.original
+    }
 }
 
 /// O trecho escolhido com o que a Árvore precisa dele: o valor e as linhas, com a raiz no caminho do trecho.
 pub struct Picked {
     pub body: FilteredBody,
-    pub json: Arc<Value>,
+    pub json: Arc<JsonDoc>,
     pub tree: Tree,
 }
 
@@ -321,12 +393,12 @@ pub fn pick(original: &str, query: &str) -> Result<Picked, String> {
     })?;
     let raw = json_path::find_raw(original, &segments)
         .ok_or_else(|| format!("Nenhum valor em {path}."))?;
-    let value: Value = serde_json::from_str(raw)
-        .map_err(|_| "Não foi possível ler o trecho como JSON.".to_owned())?;
-    let tree = tree_rows(&value, &BTreeSet::new(), &path);
+    let doc =
+        JsonDoc::parse(raw).ok_or_else(|| "Não foi possível ler o trecho como JSON.".to_owned())?;
+    let tree = tree_rows(&doc, &BTreeSet::new(), &path);
     Ok(Picked {
         body: FilteredBody::new(path, raw),
-        json: Arc::new(value),
+        json: Arc::new(doc),
         tree,
     })
 }
@@ -339,22 +411,26 @@ pub struct Prepared {
     pub original_colors: Vec<Vec<(Range<usize>, u32)>>,
     pub formatted_colors: Vec<Vec<(Range<usize>, u32)>>,
     /// Só quando o corpo inteiro é um JSON que cabe na prévia.
-    pub json: Option<Value>,
+    pub json: Option<JsonDoc>,
     pub tree: Tree,
     pub hex: HexPreview,
     pub sent: SentRequest,
     pub final_url: Option<String>,
     pub redirects: Vec<String>,
+    /// Resposta de GraphQL com status 200 e `errors` na raiz: o erro está no corpo.
+    pub graphql_errors: bool,
 }
 
 impl Prepared {
-    pub fn new(exchange: &Exchange, sent: SentRequest, redactor: &Redactor) -> Self {
+    /// `graphql` diz se a requisição enviada era GraphQL, e não o que a janela mostra agora.
+    pub fn new(exchange: &Exchange, sent: SentRequest, redactor: &Redactor, graphql: bool) -> Self {
         let json = (exchange.is_json && !exchange.is_binary)
-            .then(|| serde_json::from_str::<Value>(&exchange.original).ok())
+            .then(|| JsonDoc::parse(&exchange.original))
             .flatten();
+        let graphql_errors = graphql && has_graphql_errors(exchange.status, json.as_ref());
         let tree = json
             .as_ref()
-            .map(|value| tree_rows(value, &BTreeSet::new(), "$"))
+            .map(|doc| tree_rows(doc, &BTreeSet::new(), "$"))
             .unwrap_or_default();
         // O corpo inteiro entra: é o que faz `clipped` dizer a verdade.
         let hex = if exchange.is_binary {
@@ -395,8 +471,18 @@ impl Prepared {
                     format!("{} → {target}", hop.status)
                 })
                 .collect(),
+            graphql_errors,
         }
     }
+}
+
+/// O GraphQL responde com HTTP 200 quando a consulta falha: o erro vem em `errors` na raiz.
+fn has_graphql_errors(status: u16, json: Option<&JsonDoc>) -> bool {
+    status == 200
+        && json
+            .and_then(|doc| doc.value.get("errors"))
+            .and_then(Value::as_array)
+            .is_some_and(|errors| !errors.is_empty())
 }
 
 /// Nomes de cabeçalho recebidos mais de uma vez, com os valores na ordem.
@@ -422,6 +508,19 @@ mod tests {
         rows.iter()
             .map(|row| (&text[row.range.clone()], row.number))
             .collect()
+    }
+
+    #[test]
+    fn graphql_errors_need_status_200_and_a_non_empty_errors_list() {
+        let doc = |value: Value| JsonDoc::parse(&value.to_string()).unwrap();
+        let with_errors = doc(serde_json::json!({"data": null, "errors": [{"message": "x"}]}));
+        let empty = doc(serde_json::json!({"data": {"a": 1}, "errors": []}));
+        let nested = doc(serde_json::json!({"data": {"errors": [1]}}));
+        assert!(has_graphql_errors(200, Some(&with_errors)));
+        assert!(!has_graphql_errors(400, Some(&with_errors)));
+        assert!(!has_graphql_errors(200, Some(&empty)));
+        assert!(!has_graphql_errors(200, Some(&nested)));
+        assert!(!has_graphql_errors(200, None));
     }
 
     #[test]
@@ -482,13 +581,14 @@ mod tests {
     fn tree_rows_own_their_text_and_shorten_long_keys() {
         let key = "k".repeat(MAX_LABEL_CHARS + 1);
         let value = serde_json::json!({ (key): [1] });
-        let tree = tree_rows(&value, &BTreeSet::new(), "$");
+        let doc = JsonDoc::parse(&value.to_string()).unwrap();
+        let tree = tree_rows(&doc, &BTreeSet::new(), "$");
         assert_eq!(tree.rows.len(), 3);
         assert_eq!(tree.rows[0].label, "raiz");
         assert_eq!(tree.rows[1].label.chars().count(), MAX_LABEL_CHARS + 1);
         assert_eq!(tree.rows[2].label, "[0]");
         let collapsed = BTreeSet::from([tree.rows[1].pointer.clone()]);
-        assert_eq!(tree_rows(&value, &collapsed, "$").rows.len(), 2);
+        assert_eq!(tree_rows(&doc, &collapsed, "$").rows.len(), 2);
     }
 
     #[test]
@@ -554,8 +654,8 @@ mod tests {
     #[test]
     fn tree_paths_lead_to_the_same_value_and_skip_keys_without_a_spelling() {
         let text = r#"{"itens":[{"id":1,"0":2,"a.b":{"c":3},"":4,"t~/":6,"a ":7}],"k":"v"}"#;
-        let value: Value = serde_json::from_str(text).unwrap();
-        let tree = tree_rows(&value, &BTreeSet::new(), "$");
+        let doc = JsonDoc::parse(text).unwrap();
+        let tree = tree_rows(&doc, &BTreeSet::new(), "$");
         let paths: Vec<Option<&str>> = tree.rows.iter().map(|row| row.path.as_deref()).collect();
         assert_eq!(
             paths,
@@ -578,7 +678,7 @@ mod tests {
             if let Some(path) = &row.path {
                 let picked = pick(text, path).unwrap();
                 let found: Value = serde_json::from_str(&picked.body.original).unwrap();
-                assert_eq!(&found, value.pointer(&row.pointer).unwrap(), "{path}");
+                assert_eq!(&found, doc.value.pointer(&row.pointer).unwrap(), "{path}");
             }
         }
     }
@@ -662,5 +762,113 @@ mod tests {
         // Só o começo é aparado: a chave `a ` continua com o espaço.
         assert_eq!(normalize_path("$.a "), "$.a ");
         assert_eq!(normalize_path("$"), "$");
+    }
+
+    #[test]
+    fn formatado_mantem_numeros_chaves_repetidas_e_ordem() {
+        let text = r#"{"b":123456789012345678901234567890,"a":1E5,"b":[-0.50]}"#;
+        assert_eq!(
+            formatted_view(text),
+            (
+                "{\n    \"b\": 123456789012345678901234567890,\n    \"a\": 1E5,\n    \"b\": [\n        -0.50\n    ]\n}"
+                    .to_owned(),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn arvore_mostra_numeros_como_escritos() {
+        let text = r#"{"grande":123456789012345678901234567890,"taxa":1E5,"neg":-0.0,"s":"1E5"}"#;
+        let doc = JsonDoc::parse(text).unwrap();
+        let tree = tree_rows(&doc, &BTreeSet::new(), "$");
+        let summary = |label: &str| {
+            tree.rows
+                .iter()
+                .find(|row| row.label == label)
+                .unwrap()
+                .summary
+                .clone()
+        };
+        assert_eq!(summary("grande"), "123456789012345678901234567890");
+        assert_eq!(summary("taxa"), "1E5");
+        assert_eq!(summary("neg"), "-0.0");
+        assert_eq!(summary("s"), "\"1E5\"");
+
+        // O trecho escolhido pelo filtro usa a mesma leitura.
+        let text = r#"{"itens":[{"id":123456789012345678901234567890,"taxa":1E5}]}"#;
+        let picked = pick(text, "itens[0]").unwrap();
+        let summary = |label: &str| {
+            picked
+                .tree
+                .rows
+                .iter()
+                .find(|row| row.label == label)
+                .unwrap()
+                .summary
+                .clone()
+        };
+        assert_eq!(summary("id"), "123456789012345678901234567890");
+        assert_eq!(summary("taxa"), "1E5");
+    }
+
+    #[test]
+    fn quote_numbers_quotes_only_numbers_outside_strings() {
+        let text = r#"{"a\"1\"":"x 2","n":-0.5e+3,"m":[1E5,true,null]}"#;
+        assert_eq!(
+            quote_numbers(text),
+            r#"{"a\"1\"":"x 2","n":"-0.5e+3","m":["1E5",true,null]}"#
+        );
+    }
+
+    #[test]
+    fn chave_com_colchete_ou_ponto_nao_ganha_caminho_copiavel() {
+        let text = r#"{"a[0]":1,"b]":2,"c.d":3,"ok":4}"#;
+        let doc = JsonDoc::parse(text).unwrap();
+        let tree = tree_rows(&doc, &BTreeSet::new(), "$");
+        let path = |label: &str| {
+            tree.rows
+                .iter()
+                .find(|row| row.label == label)
+                .unwrap()
+                .path
+                .clone()
+        };
+        assert_eq!(path("a[0]"), None);
+        assert_eq!(path("b]"), None);
+        assert_eq!(path("c.d"), None);
+        assert_eq!(path("ok"), Some("$.ok".to_owned()));
+    }
+
+    #[test]
+    fn texto_legivel_no_formatado_da_arvore_e_da_busca() {
+        let text = r#"{"itens":[{"nome":"Ana \u00e7\u00e3o"}],"ok":"\u00e7"}"#;
+        let picked = pick(text, "itens[0]").unwrap();
+        // O Original continua como escrito; o Formatado e a Árvore mostram o texto.
+        assert!(picked.body.original.contains(r"\u00e7"));
+        assert_eq!(picked.body.formatted, "{\n    \"nome\": \"Ana ção\"\n}");
+        let summary = picked
+            .tree
+            .rows
+            .iter()
+            .find(|row| row.label == "nome")
+            .unwrap()
+            .summary
+            .clone();
+        assert_eq!(summary, "\"Ana ção\"");
+        assert_eq!(search_text(&picked.body.formatted, "ç", 10).ranges.len(), 1);
+
+        // Um trecho que é só uma string.
+        let string = pick(text, "ok").unwrap();
+        assert_eq!(string.body.formatted, "\"ç\"");
+        assert_eq!(string.tree.rows[0].summary, "\"ç\"");
+    }
+
+    #[test]
+    fn mesmo_trecho_so_e_o_mesmo_caminho_e_texto() {
+        let text = r#"{"a":{"b":1},"c":2}"#;
+        let first = pick(text, "a").unwrap().body;
+        assert!(first.same_as(&pick(text, "$.a").unwrap().body));
+        assert!(!first.same_as(&pick(text, "c").unwrap().body));
     }
 }
