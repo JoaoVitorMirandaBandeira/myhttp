@@ -18,6 +18,8 @@ struct Output {
     changes: BTreeMap<String, Option<String>>,
     /// Valores gravados e depois sobrescritos, restaurados ou apagados. Não são mudanças.
     discarded: BTreeSet<(String, String)>,
+    /// Nomes cuja gravação final é igual ao valor inicial. Sempre disjuntos de `changes`.
+    restored: BTreeSet<String>,
     /// Bytes das mudanças pendentes e dos descartados, somados. Um valor descartado continua
     /// contando até o fim do script, para que o limite de memória valha também para ele.
     bytes: usize,
@@ -61,6 +63,7 @@ pub fn run(
     let Output {
         changes,
         discarded,
+        restored,
         mut outcome,
         ..
     } = output.take();
@@ -71,6 +74,7 @@ pub fn run(
     let mut discarded: Vec<(String, String)> = discarded.into_iter().collect();
     if outcome.error.is_none() || res.is_some() {
         outcome.env = changes.into_iter().collect();
+        outcome.restored = restored.into_iter().collect();
     } else {
         // Um "antes" que falhou não grava nada, mas o valor escrito pode ter ido aos registros.
         discarded.extend(
@@ -277,6 +281,13 @@ fn install<'js>(
             out.bytes = bytes;
             if let Some(pair) = discard.filter(|_| discard_new) {
                 out.discarded.insert(pair);
+            }
+            // Só o estado final conta: uma gravação igual ao valor inicial marca o nome; qualquer
+            // outra gravação, ou um `delete` de nome que não existia, o desmarca.
+            if restored && value.is_some() {
+                out.restored.insert(key.clone());
+            } else {
+                out.restored.remove(&key);
             }
             if restored {
                 out.changes.remove(&key);

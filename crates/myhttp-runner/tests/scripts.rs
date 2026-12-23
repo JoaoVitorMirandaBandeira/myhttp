@@ -780,3 +780,138 @@ fn a_long_test_name_does_not_count_as_a_lost_test() {
     assert!(!script.tests_truncated);
     assert!(script.tests[0].passed);
 }
+
+#[test]
+fn a_short_value_under_a_sensitive_looking_name_is_not_masked_in_the_report() {
+    // "author" parece segredo pelo nome, mas "Ana" é só um palpite: não pode trocar o relatório.
+    let ws = workspace(
+        json!({"base": "https://api.test", "author": "Ana"}),
+        vec![request(
+            "a",
+            "{{base}}/a",
+            json!({
+                "script_before": "console.log('autora ' + env.author); teste('Ana lida', env.author === 'Ana');"
+            }),
+        )],
+    );
+    let sender = Recorder::new(200);
+    let report = execute(&plan(vec![step("a")]), &ws, &sender);
+    let script = report.iterations[0].steps[0]
+        .script_before
+        .as_ref()
+        .unwrap();
+    assert_eq!(script.logs, ["autora Ana"]);
+    assert_eq!(script.tests[0].name, "Ana lida");
+    assert_eq!(sender.urls().len(), 1);
+}
+
+#[test]
+fn a_short_value_the_environment_marks_as_secret_stays_masked() {
+    let ws = workspace_with_secret_flags(
+        json!({"base": "https://api.test", "modo": "ab"}),
+        json!(["modo"]),
+        vec![request(
+            "a",
+            "{{base}}/a",
+            json!({"script_before": "console.log('valor ' + env.modo);"}),
+        )],
+    );
+    let sender = Recorder::new(200);
+    let report = execute(&plan(vec![step("a")]), &ws, &sender);
+    let script = report.iterations[0].steps[0]
+        .script_before
+        .as_ref()
+        .unwrap();
+    assert_eq!(script.logs, ["valor [REDACTED]"]);
+}
+
+#[test]
+fn a_sensitive_variable_that_started_as_a_vault_reference_masks_short_values_written_to_it() {
+    // A variável está só na requisição, fora do ambiente: o nome sensível e a referência inicial
+    // ainda valem como segredo.
+    let ws = workspace(
+        json!({"base": "https://api.test"}),
+        vec![request(
+            "a",
+            "{{base}}/a",
+            json!({
+                "variables": {"token": "myhttp-secret://env/MYHTTP_TESTE_TOKEN"},
+                "script_before": "env.token = 'ab'; console.log('gravado ' + env.token);"
+            }),
+        )],
+    );
+    let sender = Recorder::new(200);
+    let report = execute(&plan(vec![step("a")]), &ws, &sender);
+    let script = report.iterations[0].steps[0]
+        .script_before
+        .as_ref()
+        .unwrap();
+    assert_eq!(script.logs, ["gravado [REDACTED]"]);
+}
+
+#[test]
+fn a_write_equal_to_an_extracted_value_reaches_the_next_iteration() {
+    let ws = workspace(
+        json!({"base": "https://api.test"}),
+        vec![
+            request(
+                "r",
+                "{{base}}/r",
+                json!({"script_before": "req.url = req.url + '?t=' + (env.token ?? 'nada');"}),
+            ),
+            request("e", "{{base}}/e", json!({})),
+            request(
+                "s",
+                "{{base}}/s",
+                json!({"script_after": "env.token = 'abc';"}),
+            ),
+        ],
+    );
+    let mut extract = step("e");
+    extract.extractions.push(myhttp_runner::Extraction {
+        variable: "token".into(),
+        source: myhttp_runner::Source::Json {
+            path: "$.token".into(),
+        },
+        sensitive: false,
+    });
+    let data = DataSet::from_csv(b"linha\n1\n2\n").unwrap();
+    let plan = Plan {
+        data: Some(data),
+        ..plan(vec![step("r"), extract, step("s")])
+    };
+    let sender = Recorder::with_body(200, r#"{"token": "abc"}"#);
+    execute(&plan, &ws, &sender);
+    assert_eq!(
+        sender.urls(),
+        [
+            "https://api.test/r?t=nada",
+            "https://api.test/e",
+            "https://api.test/s",
+            "https://api.test/r?t=abc",
+            "https://api.test/e",
+            "https://api.test/s",
+        ]
+    );
+}
+
+#[test]
+fn a_method_with_a_variable_stops_before_the_env_is_written() {
+    let ws = workspace(
+        json!({"base": "https://api.test", "modo": "inicial"}),
+        vec![
+            request(
+                "a",
+                "{{base}}/a",
+                json!({"script_before": "req.method = '{{m}}'; env.modo = 'novo';"}),
+            ),
+            request("b", "{{base}}/b?m={{modo}}", json!({})),
+        ],
+    );
+    let sender = Recorder::new(200);
+    let report = execute(&continuing(vec![step("a"), step("b")]), &ws, &sender);
+    assert_eq!(sender.urls(), ["https://api.test/b?m=inicial"]);
+    assert_eq!(statuses(&report), [[StepStatus::Failed, StepStatus::Sent]]);
+    let error = report.iterations[0].steps[0].error.clone().unwrap();
+    assert!(error.contains("método inválido"), "{error}");
+}

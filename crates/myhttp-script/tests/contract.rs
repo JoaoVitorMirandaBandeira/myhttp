@@ -274,6 +274,72 @@ fn intermediarios_antes_e_depois_de_falha() {
 }
 
 #[test]
+fn gravar_o_valor_que_ja_estava_visivel_fica_registrado_como_restaurado() {
+    let env = [("x".into(), "orig".into())];
+    let out = success(run_before(
+        "env.x = 'orig';",
+        &env,
+        &request(),
+        Limits::default(),
+    ));
+    assert!(out.env.is_empty());
+    assert_eq!(out.restored, ["x"]);
+    assert!(out.discarded.is_empty());
+
+    // Só o estado final conta: voltar ao inicial depois de mudar conta; mudar de novo, não.
+    let out = success(run_before(
+        "env.x = 'a'; env.x = 'orig';",
+        &env,
+        &request(),
+        Limits::default(),
+    ));
+    assert!(out.env.is_empty());
+    assert_eq!(out.restored, ["x"]);
+    let out = success(run_before(
+        "env.x = 'orig'; env.x = 'a';",
+        &env,
+        &request(),
+        Limits::default(),
+    ));
+    assert_eq!(out.env, [("x".into(), Some("a".into()))]);
+    assert!(out.restored.is_empty());
+    let out = success(run_before(
+        "delete env.x; env.x = 'orig';",
+        &env,
+        &request(),
+        Limits::default(),
+    ));
+    assert_eq!(out.restored, ["x"]);
+    assert!(out.env.is_empty());
+
+    // Apagar o que não existia e não pode voltar a existir não é registro.
+    let out = success(run_before(
+        "delete env.y;",
+        &env,
+        &request(),
+        Limits::default(),
+    ));
+    assert!(out.restored.is_empty() && out.env.is_empty());
+
+    // Antes que falha: nada vale. Depois que falha: vale, como as demais gravações.
+    let out = run_before(
+        "env.x = 'orig'; throw new Error('falhou');",
+        &env,
+        &request(),
+        Limits::default(),
+    );
+    assert!(out.restored.is_empty());
+    let out = run_after(
+        "env.x = 'orig'; throw new Error('falhou');",
+        &env,
+        &request(),
+        &response(),
+        Limits::default(),
+    );
+    assert_eq!(out.restored, ["x"]);
+}
+
+#[test]
 fn limite_de_intermediarios_falha_sem_trocar_o_valor_anterior() {
     let limits = Limits {
         max_discarded: 2,

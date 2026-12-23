@@ -99,6 +99,10 @@ pub struct Outcome {
     /// antes de falhar, e os que foram sobrescritos, restaurados ou apagados depois de gravados,
     /// em qualquer fase.
     pub discarded: Vec<(String, String)>,
+    /// Nomes cuja gravação final é igual ao valor que o `env` recebido já tinha, em ordem
+    /// alfabética. Não são mudanças para `env`, mas quem chama pode precisar delas: um valor que
+    /// veio de uma extração, por exemplo, não está no ambiente de verdade.
+    pub restored: Vec<String>,
     pub request: Option<ScriptRequest>,
     pub logs: Vec<String>,
     pub logs_truncated: bool,
