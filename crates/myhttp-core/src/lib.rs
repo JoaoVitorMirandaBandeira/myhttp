@@ -4,6 +4,7 @@ mod files;
 mod import;
 mod insomnia;
 mod insomnia_export;
+mod mime;
 mod openapi;
 mod organize;
 mod pairs;
@@ -26,6 +27,7 @@ pub use import::{
 };
 pub use insomnia::{InsomniaError, InsomniaImport, import_insomnia};
 pub use insomnia_export::{ExportLoss, InsomniaExport, export_insomnia};
+pub use mime::{DEFAULT_MIME, is_valid_mime};
 pub use openapi::{
     MAX_OPENAPI_BYTES, OpenApiError, OpenApiImport, OperationReport, OperationStatus,
     import_openapi,

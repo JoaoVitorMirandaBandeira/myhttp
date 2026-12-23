@@ -1,8 +1,8 @@
 use std::process::Command;
 
 use myhttp_core::{
-    AuthType, BodyType, Collection, PreparedRequest, Request, Workspace, import_curl,
-    split_curl_words,
+    AuthType, BodyType, Collection, PreparedField, PreparedRequest, PreparedUpload, Request,
+    Workspace, import_curl, split_curl_words,
 };
 use myhttp_secrets::{CurlCopy, CurlCopyError, copy_as_curl};
 
@@ -28,7 +28,7 @@ fn request() -> Request {
     }
 }
 
-fn prepare(mut request: Request) -> PreparedRequest {
+fn workspace(mut request: Request) -> Workspace {
     request.id = "r".into();
     request.variables.extend(
         [
@@ -38,7 +38,7 @@ fn prepare(mut request: Request) -> PreparedRequest {
         ]
         .map(|(name, value)| (name.to_owned(), value.to_owned())),
     );
-    let workspace = Workspace {
+    Workspace {
         collections: vec![Collection {
             id: "c".into(),
             name: "c".into(),
@@ -51,12 +51,15 @@ fn prepare(mut request: Request) -> PreparedRequest {
             extra: Default::default(),
         }],
         ..Default::default()
-    };
-    workspace.prepare("r").expect("preparação")
+    }
+}
+
+fn prepare(request: Request) -> PreparedRequest {
+    workspace(request).prepare("r").expect("preparação")
 }
 
 fn copy(request: &PreparedRequest) -> CurlCopy {
-    copy_as_curl(request).expect("cópia")
+    copy_as_curl(request, None).expect("cópia")
 }
 
 /// Envio resultante, com os cabeçalhos ordenados porque a autenticação muda de posição.
@@ -197,15 +200,7 @@ fn credenciais_e_variaveis_saem_resolvidas_no_comando() {
     assert!(!copied.command.contains("[REDACTED]"));
 }
 
-#[test]
-fn o_comando_no_shell_preserva_aspas_quebras_e_acentos() {
-    let mut original = request();
-    original.method = "POST".into();
-    original.url = "https://api.example/itens?q=ação".into();
-    original.headers = "X-Aspas: O'Neil\nX-Acento: coração".into();
-    original.body_type = BodyType::Json;
-    original.body = "{\n  \"nome\": \"d'água\",\n  \"nota\": \"ação\"\n}".into();
-    let copied = copy(&prepare(original));
+fn shell_words(copied: &CurlCopy) -> Vec<String> {
     let script = format!(
         "curl() {{ for arg do printf '%s\\000' \"$arg\"; done; }}\n{}",
         copied.command
@@ -221,12 +216,24 @@ fn o_comando_no_shell_preserva_aspas_quebras_e_acentos() {
         copied.command,
         String::from_utf8_lossy(&output.stderr)
     );
-    let words: Vec<String> = output
+    output
         .stdout
         .split(|byte| *byte == 0)
         .filter(|part| !part.is_empty())
         .map(|part| String::from_utf8(part.to_vec()).expect("UTF-8"))
-        .collect();
+        .collect()
+}
+
+#[test]
+fn o_comando_no_shell_preserva_aspas_quebras_e_acentos() {
+    let mut original = request();
+    original.method = "POST".into();
+    original.url = "https://api.example/itens?q=ação".into();
+    original.headers = "X-Aspas: O'Neil\nX-Acento: coração".into();
+    original.body_type = BodyType::Json;
+    original.body = "{\n  \"nome\": \"d'água\",\n  \"nota\": \"ação\"\n}".into();
+    let copied = copy(&prepare(original));
+    let words = shell_words(&copied);
     assert_eq!(words.first().map(String::as_str), Some("--url"));
     assert!(words.contains(&"https://api.example/itens?q=a%C3%A7%C3%A3o".to_owned()));
     assert!(words.contains(&"x-aspas: O'Neil".to_owned()));
@@ -327,7 +334,10 @@ fn corpo_com_nul_e_recusado() {
     original.method = "POST".into();
     original.body_type = BodyType::Text;
     original.body = "a\0b".into();
-    assert_eq!(copy_as_curl(&prepare(original)), Err(CurlCopyError::Nul));
+    assert_eq!(
+        copy_as_curl(&prepare(original), None),
+        Err(CurlCopyError::Nul)
+    );
 }
 
 #[test]
@@ -357,4 +367,135 @@ fn desliga_curingas_quando_a_url_precisa() {
     let mut original = request();
     original.url = "https://api.example/itens".into();
     assert!(!copy(&prepare(original)).command.contains("--globoff"));
+}
+
+#[test]
+fn multipart_preserva_ordem_e_valores_no_shell_e_na_importacao() {
+    let mut original = request();
+    original.method = "POST".into();
+    original.headers =
+        "CONTENT-TYPE: manual\nContent-Length: 7\nTransfer-Encoding: chunked\nX-A: 1".into();
+    let name = "ação'\"\\;,\n";
+    let value = "@não-ler;type=x/y, ' \" \\ $(echo teste) $HOME\nfim";
+    let fields = PreparedUpload::Multipart(vec![
+        PreparedField::Text {
+            name: name.into(),
+            value: value.into(),
+        },
+        PreparedField::File {
+            name: name.into(),
+            path: "pasta/a'\"\\;,\nção.txt".into(),
+            file_name: Some("anexo'\"\\;,\nç".into()),
+            content_type: Some("text/plain; charset=utf-8".into()),
+        },
+        PreparedField::Text {
+            name: name.into(),
+            value: "<arquivo".into(),
+        },
+        PreparedField::Text {
+            name: "vazio".into(),
+            value: String::new(),
+        },
+    ]);
+    let copied = copy_as_curl(&prepare(original), Some(&fields)).unwrap();
+    assert_eq!(
+        shell_words(&copied),
+        [
+            "--url",
+            "https://api.example/itens",
+            "-H",
+            "x-a: 1",
+            "--form-string",
+            &format!("{name}={value}"),
+            "-F",
+            &format!(
+                "{name}=@\"pasta/a'\\\"\\\\;,\nção.txt\";filename=\"anexo'\\\"\\\\;,\nç\";type=text/plain; charset=utf-8"
+            ),
+            "--form-string",
+            &format!("{name}=<arquivo"),
+            "--form-string",
+            "vazio=",
+        ]
+    );
+    let imported = import_curl(&copied.command).unwrap();
+    assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+    assert_eq!(imported.request.method, "POST");
+    assert_eq!(
+        workspace(imported.request).prepare_upload("r").unwrap().1,
+        Some(fields)
+    );
+}
+
+#[test]
+fn multipart_sem_tipo_usa_o_padrao_da_janela_e_preserva_o_metodo() {
+    let upload = PreparedUpload::Multipart(vec![PreparedField::File {
+        name: "foto".into(),
+        path: "foto.png".into(),
+        file_name: None,
+        content_type: None,
+    }]);
+    for method in ["GET", "PUT"] {
+        let mut original = request();
+        original.method = method.into();
+        let copied = copy_as_curl(&prepare(original), Some(&upload)).unwrap();
+        assert_eq!(
+            shell_words(&copied),
+            [
+                "--url",
+                "https://api.example/itens",
+                "-X",
+                method,
+                "-F",
+                r#"foto=@"foto.png";type=application/octet-stream"#,
+            ]
+        );
+        assert_eq!(import_curl(&copied.command).unwrap().request.method, method);
+    }
+    let mut head = request();
+    head.method = "HEAD".into();
+    assert_eq!(
+        copy_as_curl(&prepare(head), Some(&upload)),
+        Err(CurlCopyError::HeadBody)
+    );
+}
+
+#[test]
+fn campos_nao_representaveis_falham_sem_expor_valores() {
+    let prepared = prepare(request());
+    let check = |field, expected| {
+        let upload = PreparedUpload::Multipart(vec![field]);
+        let error = copy_as_curl(&prepared, Some(&upload)).unwrap_err();
+        assert_eq!(error, expected);
+        assert!(!error.to_string().contains(SECRET));
+    };
+    for (name, value, error) in [
+        ("nome=outro", SECRET, CurlCopyError::FieldName),
+        (SECRET, "a\0b", CurlCopyError::Nul),
+        (SECRET, "\u{1b}'$(echo teste)", CurlCopyError::Control),
+    ] {
+        check(
+            PreparedField::Text {
+                name: name.into(),
+                value: value.into(),
+            },
+            error,
+        );
+    }
+    for (path, mime, error) in [
+        ("-", "text/plain", CurlCopyError::Path),
+        (SECRET, "text/plain\0", CurlCopyError::Nul),
+        (SECRET, "text/plain; Headers=@arquivo", CurlCopyError::Mime),
+        (SECRET, "text/plain;filename=outro", CurlCopyError::Mime),
+        (SECRET, "text/plain; x=\"a,b\"", CurlCopyError::Mime),
+    ] {
+        check(
+            PreparedField::File {
+                name: SECRET.into(),
+                path: path.into(),
+                file_name: None,
+                content_type: Some(mime.into()),
+            },
+            error,
+        );
+    }
 }

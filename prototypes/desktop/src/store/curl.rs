@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use myhttp_core::PreparedUpload;
 use myhttp_secrets::{SecretError, SecretRef, SecretValue, copy_as_curl};
 
 use super::{Edit, Screen, Store, vault::Outgoing};
@@ -44,11 +45,7 @@ impl Store {
     pub fn curl_outgoing(&self, edit: &Edit, screen: &Screen) -> Result<CurlOutgoing, String> {
         let mut edit = edit.clone();
         let mut warnings = Vec::new();
-        // Estes corpos só existem na janela: o comando sai sem eles.
-        if matches!(
-            edit.form.body_kind,
-            BodyKind::FormData | BodyKind::Binary | BodyKind::GraphQl
-        ) {
+        if matches!(edit.form.body_kind, BodyKind::Binary | BodyKind::GraphQl) {
             warnings.push(format!(
                 "O corpo {} ainda não é suportado e ficou fora do comando.",
                 edit.form.body_kind.label()
@@ -73,10 +70,16 @@ impl CurlOutgoing {
         vault: impl FnMut(&SecretRef) -> Result<SecretValue, SecretError>,
     ) -> Result<Copied, String> {
         let prepared = self.outgoing.prepare(vault).map_err(error_text)?;
-        let copied = copy_as_curl(&prepared.request).map_err(|error| error.to_string())?;
+        let mut warnings = self.warnings;
+        if matches!(&prepared.upload, Some(PreparedUpload::Multipart(fields)) if fields.is_empty())
+        {
+            warnings.push("O corpo Multipart sem campos ficou fora do comando.".into());
+        }
+        let copied = copy_as_curl(&prepared.request, prepared.upload.as_ref())
+            .map_err(|error| error.to_string())?;
         Ok(Copied {
             command: copied.command,
-            warnings: self.warnings,
+            warnings,
         })
     }
 }

@@ -3,7 +3,9 @@
 
 use std::fmt::{self, Write as _};
 
-use myhttp_core::{PreparedRequest, is_header_name};
+use myhttp_core::{
+    DEFAULT_MIME, PreparedField, PreparedRequest, PreparedUpload, is_header_name, is_valid_mime,
+};
 use thiserror::Error;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -32,34 +34,64 @@ pub enum CurlCopyError {
     Nul,
     #[error("O corpo da requisição não está em texto UTF-8.")]
     Body,
+    #[error("Não é possível copiar o corpo Arquivo como cURL.")]
+    File,
+    #[error("O nome de um campo Multipart não pode ficar vazio nem conter `=` no cURL.")]
+    FieldName,
+    #[error("O caminho do arquivo Multipart deve estar em UTF-8 e não pode ser vazio nem `-`.")]
+    Path,
+    #[error("O nome de arquivo informado no Multipart não pode ficar vazio.")]
+    FileName,
+    #[error(
+        "O tipo de um arquivo Multipart é inválido ou contém uma vírgula ou um modificador do cURL."
+    )]
+    Mime,
+    #[error("Um campo Multipart contém um caractere de controle incompatível com o shell.")]
+    Control,
 }
 
 /// Gera o comando a partir da requisição preparada, com variáveis e segredos resolvidos.
-pub fn copy_as_curl(request: &PreparedRequest) -> Result<CurlCopy, CurlCopyError> {
+pub fn copy_as_curl(
+    request: &PreparedRequest,
+    upload: Option<&PreparedUpload>,
+) -> Result<CurlCopy, CurlCopyError> {
     let method = request.method.as_str().to_ascii_uppercase();
     if method.contains('{') || !is_header_name(&method) {
         return Err(CurlCopyError::Method);
     }
-    if method == "HEAD" && request.body.is_some() {
+    if method == "HEAD" && (request.body.is_some() || upload.is_some()) {
         return Err(CurlCopyError::HeadBody);
     }
+    let fields = match upload {
+        Some(PreparedUpload::Multipart(fields)) => fields.as_slice(),
+        Some(PreparedUpload::File(_)) => return Err(CurlCopyError::File),
+        None => &[],
+    };
     let url = request.url.to_string();
     check_url(&url)?;
 
     let mut arguments: Vec<(&str, String)> = vec![("--url", url.clone())];
+    let default_method = if request.body.is_some() || !fields.is_empty() {
+        "POST"
+    } else {
+        "GET"
+    };
     if method == "HEAD" {
         arguments.push(("-I", String::new()));
-    } else if method
-        != if request.body.is_some() {
-            "POST"
-        } else {
-            "GET"
-        }
-    {
+    } else if method != default_method {
         arguments.push(("-X", method));
     }
 
     for (name, value) in &request.headers {
+        // Assim como o transporte, o cURL calcula o tamanho e o delimitador do Multipart.
+        if upload.is_some()
+            && matches!(
+                name.as_str(),
+                "content-type" | "content-length" | "transfer-encoding"
+            )
+        {
+            continue;
+        }
         let value = std::str::from_utf8(value.as_bytes()).map_err(|_| CurlCopyError::Header)?;
         if value.contains(['\0', '\r', '\n']) {
             return Err(CurlCopyError::Header);
@@ -80,6 +112,38 @@ pub fn copy_as_curl(request: &PreparedRequest) -> Result<CurlCopy, CurlCopyError
         let body = std::str::from_utf8(body).map_err(|_| CurlCopyError::Body)?;
         arguments.push(("--data-raw", body.to_owned()));
     }
+    for field in fields {
+        let (PreparedField::Text { name, .. } | PreparedField::File { name, .. }) = field;
+        if name.trim().is_empty() || name.contains('=') {
+            return Err(CurlCopyError::FieldName);
+        }
+        match field {
+            PreparedField::Text { name, value } => {
+                arguments.push(("--form-string", format!("{name}={value}")));
+            }
+            PreparedField::File {
+                name,
+                path,
+                file_name,
+                content_type,
+            } => {
+                let path = path
+                    .to_str()
+                    .filter(|p| !matches!(*p, "" | "-"))
+                    .ok_or(CurlCopyError::Path)?;
+                let mut part = format!("{name}=@{}", form_quote(path));
+                if let Some(file_name) = file_name {
+                    if file_name.is_empty() {
+                        return Err(CurlCopyError::FileName);
+                    }
+                    let _ = write!(part, ";filename={}", form_quote(file_name));
+                }
+                let mime = form_mime(content_type.as_deref().unwrap_or(DEFAULT_MIME))?;
+                let _ = write!(part, ";type={mime}");
+                arguments.push(("-F", part));
+            }
+        }
+    }
 
     let mut command = String::from("curl");
     if url.contains(['[', ']', '{', '}']) {
@@ -94,10 +158,40 @@ pub fn copy_as_curl(request: &PreparedRequest) -> Result<CurlCopy, CurlCopyError
         if value.contains('\0') {
             return Err(CurlCopyError::Nul);
         }
+        // Alguns shells interpretam as aspas de $'...' como aspas simples comuns.
+        if matches!(flag, "-F" | "--form-string") && needs_ansi_c(&value) {
+            return Err(CurlCopyError::Control);
+        }
         let _ = write!(command, " \\\n  {flag} {}", quote(&value));
     }
 
     Ok(CurlCopy { command })
+}
+
+/// Em `-F`, uma vírgula abre outro arquivo e alguns parâmetros viram instruções.
+fn form_mime(mime: &str) -> Result<&str, CurlCopyError> {
+    if mime.contains('\0') {
+        return Err(CurlCopyError::Nul);
+    }
+    if !is_valid_mime(mime) || mime.contains(',') {
+        return Err(CurlCopyError::Mime);
+    }
+    for param in mime.split(';').skip(1) {
+        if let Some((key, _)) = param.trim_start().split_once('=')
+            && matches!(
+                key.to_ascii_lowercase().as_str(),
+                "type" | "filename" | "headers" | "encoder"
+            )
+        {
+            return Err(CurlCopyError::Mime);
+        }
+    }
+    Ok(mime)
+}
+
+/// Aspas da sintaxe de `-F`, antes das aspas do shell.
+fn form_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', r"\\").replace('"', r#"\""#))
 }
 
 /// Recusa o que faria o cURL ler um arquivo ou usar outro protocolo.
@@ -111,13 +205,16 @@ fn check_url(url: &str) -> Result<(), CurlCopyError> {
     Ok(())
 }
 
+fn needs_ansi_c(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+}
+
 /// Aspas simples não permitem nenhuma expansão. Caracteres de controle usam `$'...'`,
 /// porque o terminal poderia interpretá-los durante a colagem.
 fn quote(value: &str) -> String {
-    if !value
-        .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
-    {
+    if !needs_ansi_c(value) {
         return format!("'{}'", value.replace('\'', r"'\''"));
     }
     let mut output = String::from("$'");
