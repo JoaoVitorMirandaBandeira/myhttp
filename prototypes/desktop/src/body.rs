@@ -122,8 +122,8 @@ impl BodyDraft {
             window,
             cx,
         );
-        let gql_query = code_editor("", "", "graphql", false, window, cx);
-        let gql_variables = code_editor("{}", "", "json", false, window, cx);
+        let gql_query = code_editor(&loaded.graphql_query, "", "graphql", false, window, cx);
+        let gql_variables = code_editor(&loaded.graphql_variables, "", "json", false, window, cx);
         let raw_select = choice(&FORMATS.map(|format| format.0), raw_format, window, cx);
         let mut subscriptions = vec![
             cx.subscribe_in(
@@ -229,6 +229,10 @@ impl BodyDraft {
     pub fn has_hidden_content(&self, cx: &App) -> bool {
         let has_rows =
             |editor: &PairEditor| editor.snapshot(cx).is_none_or(|rows| !rows.is_empty());
+        // Com o tipo GraphQL, a consulta e as variáveis vão para o `Form`; em outro tipo, não.
+        let has_graphql = self.kind != BodyKind::GraphQl
+            && (!self.gql_query.read(cx).value().is_empty()
+                || !matches!(self.gql_variables.read(cx).value().trim(), "" | "{}"));
         !self.binary.is_empty()
             || self
                 .multipart
@@ -236,8 +240,15 @@ impl BodyDraft {
                 .iter()
                 .any(|row| !(row.name.is_empty() && row.value.is_empty() && row.path.is_empty()))
             || has_rows(&self.urlencoded)
-            || !self.gql_query.read(cx).value().is_empty()
-            || !matches!(self.gql_variables.read(cx).value().trim(), "" | "{}")
+            || has_graphql
+    }
+
+    /// Consulta e variáveis GraphQL como estão nos editores, para o `Form`.
+    pub fn graphql_text(&self, cx: &App) -> (String, String) {
+        (
+            self.gql_query.read(cx).value().to_string(),
+            self.gql_variables.read(cx).value().to_string(),
+        )
     }
 
     fn automatic_content_type(&self) -> Option<&'static str> {

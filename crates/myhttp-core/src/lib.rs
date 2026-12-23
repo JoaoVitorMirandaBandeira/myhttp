@@ -42,6 +42,6 @@ pub use request::{
 };
 pub use secret_refs::SECRET_REF_PREFIX;
 pub use workspace::{
-    AuthType, BodyType, Collection, Environment, Folder, Request, Upload, UploadField, Workspace,
-    WorkspaceError,
+    AuthType, BodyType, Collection, Environment, Folder, GraphQl, Request, Upload, UploadField,
+    Workspace, WorkspaceError,
 };

@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, ffi::OsString, io, path::PathBuf};
 
 use myhttp_core::{
-    AuthType, BodyType, Collection, Environment, Request, Workspace, WorkspaceError,
+    AuthType, BodyType, Collection, Environment, GraphQl, Request, Workspace, WorkspaceError,
     is_variable_name, read_pair_lines, write_pair_line,
 };
 use serde_json::{Value, json};
@@ -32,8 +32,8 @@ pub use history::{
 pub use import::{Import, Summary, read_import};
 pub use oauth::{FlowKind, Profile};
 pub use preview::{
-    EffectiveAuth, Inspected, MASK, Scopes, Screen, UsedVariable, fake_examples, sensitive_header,
-    sensitive_name,
+    EffectiveAuth, GraphQlPreview, Inspected, MASK, Scopes, Screen, UsedVariable, fake_examples,
+    sensitive_header, sensitive_name,
 };
 pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
@@ -183,6 +183,10 @@ pub struct Form {
     /// Índice do formato raw na janela: 0 é JSON e 1 é Texto.
     pub raw_format: usize,
     pub raw: String,
+    /// Consulta GraphQL como está na tela. Só é gravada quando o tipo é GraphQL.
+    pub graphql_query: String,
+    /// Variáveis GraphQL como está na tela, em JSON. Vazias valem `{}`.
+    pub graphql_variables: String,
     pub urlencoded: Vec<Row>,
     pub file_path: String,
     pub multipart: Vec<MultipartRow>,
@@ -478,6 +482,7 @@ pub fn new_request() -> Request {
         body_type: BodyType::None,
         body: String::new(),
         upload: None,
+        graphql: None,
         auth_type: AuthType::None,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -514,7 +519,12 @@ pub fn form_from_request(request: &Request) -> Form {
     let mut urlencoded = Vec::new();
     let mut file_path = String::new();
     let mut multipart = Vec::new();
+    let (graphql_query, graphql_variables) = match &request.graphql {
+        Some(graphql) => (graphql.query.clone(), shown_variables(&graphql.variables)),
+        None => (String::new(), "{}".to_owned()),
+    };
     let (body_kind, raw_format, raw) = match request.body_type {
+        BodyType::None if request.graphql.is_some() => (BodyKind::GraphQl, 0, String::new()),
         BodyType::None => {
             let (kind, path, rows) = upload::read_upload(request);
             file_path = path;
@@ -545,6 +555,8 @@ pub fn form_from_request(request: &Request) -> Form {
         body_kind,
         raw_format,
         raw,
+        graphql_query,
+        graphql_variables,
         urlencoded,
         file_path,
         multipart,
@@ -554,6 +566,15 @@ pub fn form_from_request(request: &Request) -> Form {
         auth_value: auth.value,
         script_before: request.script_before.clone(),
         script_after: request.script_after.clone(),
+    }
+}
+
+/// Variáveis GraphQL como a janela as mostra: vazias viram `{}`, o mesmo texto do envio.
+fn shown_variables(text: &str) -> String {
+    if text.trim().is_empty() {
+        "{}".to_owned()
+    } else {
+        text.to_owned()
     }
 }
 
@@ -743,6 +764,10 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
     let kind_changed = form.body_kind != loaded.body_kind || form.raw_format != loaded.raw_format;
     // O editor pode trocar o fim de linha; isso sozinho não reescreve o corpo.
     let raw_changed = form.raw.replace("\r\n", "\n") != loaded.raw.replace("\r\n", "\n");
+    // Só o tipo GraphQL leva a consulta; nos outros, ela sai, como o `upload`.
+    if form.body_kind != BodyKind::GraphQl {
+        request.graphql = None;
+    }
     match form.body_kind {
         BodyKind::None => {
             request.body_type = BodyType::None;
@@ -788,10 +813,28 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
             }
         }
         BodyKind::GraphQl => {
-            return Err(format!(
-                "Corpo {} ainda não pode ser salvo. A requisição não foi gravada.",
-                form.body_kind.label()
-            ));
+            request.body_type = BodyType::None;
+            request.body.clear();
+            request.upload = None;
+            // Como o corpo cru, o fim de linha que o editor troca não conta como mudança.
+            let changed =
+                |new: &str, old: &str| new.replace("\r\n", "\n") != old.replace("\r\n", "\n");
+            if loaded.body_kind != BodyKind::GraphQl
+                || changed(&form.graphql_query, &loaded.graphql_query)
+                || changed(&form.graphql_variables, &loaded.graphql_variables)
+            {
+                // Campos desconhecidos do arquivo seguem com a requisição.
+                let extra = request
+                    .graphql
+                    .take()
+                    .map(|graphql| graphql.extra)
+                    .unwrap_or_default();
+                request.graphql = Some(GraphQl {
+                    query: form.graphql_query.clone(),
+                    variables: form.graphql_variables.clone(),
+                    extra,
+                });
+            }
         }
     }
 

@@ -69,6 +69,11 @@ struct Search {
 }
 
 impl Inspection {
+    /// A resposta de GraphQL trouxe `errors` com status 200. Calculado quando a resposta chega.
+    pub fn graphql_errors(&self) -> bool {
+        self.data.graphql_errors
+    }
+
     pub fn new(mut data: Prepared) -> Self {
         Self {
             json: data.json.take().map(Arc::new),
@@ -965,6 +970,7 @@ mod tests {
             sent,
             final_url: None,
             redirects: Vec::new(),
+            graphql_errors: false,
         })
     }
 

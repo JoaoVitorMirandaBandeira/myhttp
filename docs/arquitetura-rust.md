@@ -73,6 +73,17 @@ Sem alterar a versão do arquivo (`version` continua 1 ou 2), `Request` aceita o
 - Os caminhos são usados como escritos: caminhos relativos partem da pasta em que o motor foi chamado e `~` não é expandido.
 - A persistência e a exportação gravam somente os caminhos, nunca o conteúdo dos arquivos; a limpeza de credenciais (`sanitize_workspace_for_export`) trata os campos de texto do upload como já trata o corpo de formulário comum (sem removê-los). A exportação para Insomnia registra `ExportLoss::Upload` e a cópia como cURL emite um aviso de campo não suportado, omitindo-o.
 
+## GraphQL no formato v2
+
+Também sem alterar a versão, `Request` aceita o campo opcional `graphql`, com `query` e `variables` como texto, omitido quando a requisição não é GraphQL. Como em `upload`, `body_type` fica `"Nenhum"`, e o aplicativo Python recusa o arquivo por campos extras.
+
+- `query` é texto puro; `{{nome}}` é resolvido como no corpo comum, sem regra de JSON. `variables` segue a regra de corpo JSON, dentro e fora de aspas.
+- No envio, o corpo é `{"query": ..., "variables": ...}` em JSON, montado pelo serializador. As variáveis resolvidas precisam ser um objeto JSON e vão como foram escritas, para não mudar números nem a ordem das chaves. Variáveis vazias (ou só com espaços) viram `{}`, de modo que vazio e `{}` enviam o mesmo corpo. O `Content-Type` é `application/json`, salvo se a requisição definir outro.
+- GET e HEAD são recusados, porque não levam corpo. Combinar `graphql` com `upload` ou com `body_type` diferente de `"Nenhum"` também é recusado.
+- O núcleo confere que as variáveis são um objeto JSON só ao preparar o envio. A janela sinaliza a sintaxe no editor; a prévia e a inspeção resolvem sem validar. A prévia mostra a consulta e as variáveis com os valores mascarados; com um segredo fora de aspas, as variáveis saem como texto, e chaves de nome sensível saem mascaradas.
+- A limpeza de credenciais na importação (`strip_request`) trata a consulta e as variáveis como o corpo. A exportação (`sanitize_workspace_for_export`) não altera esses textos, como no corpo JSON: segredos literais neles não são removidos. Na exportação para Insomnia, o corpo GraphQL não é exportado e registra `ExportLoss::GraphQl`. O histórico zera o campo e marca `body_omitted`.
+- Diferente de `upload`, `graphql` não recusa campos desconhecidos: eles ficam em `extra` e voltam ao arquivo.
+
 ## Importação e reimportação do Postman
 
 Como o caminho textual identifica a pasta, o importador renomeia irmãs homônimas com um sufixo `(2)` e junta com `/` os nomes que conteriam `" / "`. Sem isso, uma pasta herdaria a autenticação e as variáveis de outra. `PostmanImport.notes` é o relatório por item.

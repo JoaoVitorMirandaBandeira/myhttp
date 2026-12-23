@@ -1394,6 +1394,7 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
         upload: multipart.then_some(Upload::Multipart {
             fields: std::mem::take(&mut options.multipart),
         }),
+        graphql: None,
         auth_type,
         auth_name,
         auth_value,

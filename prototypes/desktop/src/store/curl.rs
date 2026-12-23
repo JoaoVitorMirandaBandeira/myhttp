@@ -51,7 +51,7 @@ impl Store {
                     .to_owned(),
             );
         }
-        if matches!(edit.form.body_kind, BodyKind::Binary | BodyKind::GraphQl) {
+        if edit.form.body_kind == BodyKind::Binary {
             warnings.push(format!(
                 "O corpo {} ainda não é suportado e ficou fora do comando.",
                 edit.form.body_kind.label()

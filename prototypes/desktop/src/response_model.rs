@@ -224,13 +224,17 @@ pub struct Prepared {
     pub sent: SentRequest,
     pub final_url: Option<String>,
     pub redirects: Vec<String>,
+    /// Resposta de GraphQL com status 200 e `errors` na raiz: o erro está no corpo.
+    pub graphql_errors: bool,
 }
 
 impl Prepared {
-    pub fn new(exchange: &Exchange, sent: SentRequest, redactor: &Redactor) -> Self {
+    /// `graphql` diz se a requisição enviada era GraphQL, e não o que a janela mostra agora.
+    pub fn new(exchange: &Exchange, sent: SentRequest, redactor: &Redactor, graphql: bool) -> Self {
         let json = (exchange.is_json && !exchange.is_binary)
             .then(|| serde_json::from_str::<Value>(&exchange.original).ok())
             .flatten();
+        let graphql_errors = graphql && has_graphql_errors(exchange.status, json.as_ref());
         let tree = json
             .as_ref()
             .map(|value| tree_rows(value, &BTreeSet::new()))
@@ -274,8 +278,18 @@ impl Prepared {
                     format!("{} → {target}", hop.status)
                 })
                 .collect(),
+            graphql_errors,
         }
     }
+}
+
+/// O GraphQL responde com HTTP 200 quando a consulta falha: o erro vem em `errors` na raiz.
+fn has_graphql_errors(status: u16, json: Option<&Value>) -> bool {
+    status == 200
+        && json
+            .and_then(|value| value.get("errors"))
+            .and_then(Value::as_array)
+            .is_some_and(|errors| !errors.is_empty())
 }
 
 /// Nomes de cabeçalho recebidos mais de uma vez, com os valores na ordem.
@@ -301,6 +315,18 @@ mod tests {
         rows.iter()
             .map(|row| (&text[row.range.clone()], row.number))
             .collect()
+    }
+
+    #[test]
+    fn graphql_errors_need_status_200_and_a_non_empty_errors_list() {
+        let with_errors = serde_json::json!({"data": null, "errors": [{"message": "x"}]});
+        let empty = serde_json::json!({"data": {"a": 1}, "errors": []});
+        let nested = serde_json::json!({"data": {"errors": [1]}});
+        assert!(has_graphql_errors(200, Some(&with_errors)));
+        assert!(!has_graphql_errors(400, Some(&with_errors)));
+        assert!(!has_graphql_errors(200, Some(&empty)));
+        assert!(!has_graphql_errors(200, Some(&nested)));
+        assert!(!has_graphql_errors(200, None));
     }
 
     #[test]

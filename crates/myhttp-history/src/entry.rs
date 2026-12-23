@@ -88,6 +88,8 @@ impl Entry {
         let mut original = request.clone();
         original.id = String::new();
         original.body = String::new();
+        // A consulta e as variáveis GraphQL seguem o corpo: ficam fora do histórico.
+        original.graphql = None;
         // Scripts não vão ao histórico: o texto pode trazer credenciais e não é preciso para repetir o envio.
         original.script_before = String::new();
         original.script_after = String::new();
@@ -185,7 +187,7 @@ impl Entry {
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
             size,
             http_version: version.map(str::to_owned),
-            body_omitted: !request.body.is_empty(),
+            body_omitted: !request.body.is_empty() || request.graphql.is_some(),
             redacted: copy != original || !request.extra.is_empty(),
             request: copy,
         })

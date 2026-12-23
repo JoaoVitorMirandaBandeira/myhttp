@@ -346,7 +346,8 @@ fn sanitize_document(
                         }
                     }
                     "headers" => sanitize_headers(value, &names.headers, &location, export),
-                    "body" => {}
+                    // Consulta e variáveis GraphQL são texto, como o corpo: não há o que percorrer.
+                    "body" | "graphql" => {}
                     "upload" => sanitize_upload(value, &names.query, &location, export),
                     "auth_value" => sanitize_auth_value(value, &location, export),
                     "token" | "password" | "api_key" => {

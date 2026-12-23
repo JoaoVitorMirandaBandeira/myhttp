@@ -80,6 +80,9 @@ pub struct Request {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload: Option<Upload>,
+    /// Consulta e variáveis GraphQL. Com ele, `body_type` fica `Nenhum`, como em `upload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql: Option<GraphQl>,
     pub auth_type: AuthType,
     pub auth_name: String,
     pub auth_value: String,
@@ -161,6 +164,29 @@ impl fmt::Debug for UploadField {
                 .field("content_type", content_type)
                 .finish(),
         }
+    }
+}
+
+/// Consulta e variáveis GraphQL, como texto. Enviadas como `{"query", "variables"}` em `POST`.
+/// Campos desconhecidos ficam em `extra`, como na requisição.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphQl {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub variables: String,
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl fmt::Debug for GraphQl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A consulta e as variáveis podem trazer credenciais.
+        formatter
+            .debug_struct("GraphQl")
+            .field("query", &"[REDACTED]")
+            .field("variables", &"[REDACTED]")
+            .finish_non_exhaustive()
     }
 }
 

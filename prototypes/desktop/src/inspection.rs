@@ -7,7 +7,10 @@ use gpui_kit::{prelude::*, *};
 use crate::{
     Workbench, action,
     pairs::{flexible_cell, header_cell, table, table_header, table_row},
-    store::{EffectiveAuth, FROM_VAULT, Inspected, Scopes, Screen, auth_label, fake_examples},
+    store::{
+        EffectiveAuth, FROM_VAULT, GraphQlPreview, Inspected, Scopes, Screen, auth_label,
+        fake_examples,
+    },
     theme::*,
     upload::render_upload_preview,
 };
@@ -133,6 +136,9 @@ impl Workbench {
             .when_some(inspected.upload.as_ref(), |panel, upload| {
                 panel.child(render_upload_preview(upload))
             })
+            .when_some(inspected.graphql.as_ref(), |panel, graphql| {
+                panel.child(render_graphql_preview(graphql))
+            })
             .children(
                 inspected
                     .errors
@@ -187,6 +193,30 @@ impl Workbench {
                 ),
         )
     }
+}
+
+/// Consulta e variáveis GraphQL, como o envio as manda, com os valores mascarados.
+fn render_graphql_preview(graphql: &GraphQlPreview) -> Div {
+    let block = |text: &str| {
+        div()
+            .font_family(MONO)
+            .text_color(rgb(TEXT_SECONDARY))
+            .children(text.lines().map(|line| {
+                div().child(if line.is_empty() {
+                    " ".to_owned()
+                } else {
+                    line.to_owned()
+                })
+            }))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_color(rgb(TEXT_MUTED)).child("Consulta GraphQL"))
+        .child(block(&graphql.query))
+        .child(div().text_color(rgb(TEXT_MUTED)).child("Variáveis GraphQL"))
+        .child(block(&graphql.variables))
 }
 
 /// A regra, a origem e o botão que leva até a pasta ou coleção que a define.

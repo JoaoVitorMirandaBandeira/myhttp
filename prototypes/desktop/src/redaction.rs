@@ -520,6 +520,27 @@ mod tests {
     }
 
     #[test]
+    fn graphql_query_secrets_are_masked_even_when_escaped() {
+        // Aspas e quebra de linha são escapadas dentro do envelope JSON da consulta.
+        let secret = "senha\"com aspas\ne quebra";
+        let body = serde_json::json!({
+            "query": format!("{{ login(senha: \"{secret}\") {{ id }} }}"),
+            "variables": {},
+        })
+        .to_string();
+        let sent = SentRequest::new(
+            &request("http://localhost/graphql", &[], Some(&body)),
+            &Redactor::new(&owned(&[secret]), &[]),
+        );
+        let shown = sent.body.unwrap();
+        assert!(
+            !shown.contains("aspas") && !shown.contains("quebra"),
+            "{shown}"
+        );
+        assert!(shown.contains(MASK), "{shown}");
+    }
+
+    #[test]
     fn the_body_is_masked_before_it_is_cut() {
         let secret = "segredo-na-borda";
         let text = format!("{}{secret}fim", "a".repeat(MAX_SENT_BODY_BYTES - 6));

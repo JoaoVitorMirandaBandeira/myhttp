@@ -4,7 +4,7 @@ Issue #29 (backlog P3-02). Base: commit `938287f`, ramo `coord/aval-protocolos`.
 
 ## Recomendação
 
-1. **GraphQL primeiro**: pequeno a médio. Uma query é um POST JSON, pelo caminho HTTP que já existe. A janela já tem o editor de query e variáveis; hoje ele é recusado no envio e no salvamento.
+1. **GraphQL primeiro**: pequeno a médio. Uma query é um POST JSON, pelo caminho HTTP que já existe. A janela já tinha o editor de query e variáveis, que era recusado no envio e no salvamento; a issue #178 liga os dois ao envio, ao salvamento e ao rascunho.
 2. **SSE em seguida**: médio. É o primeiro passo do fluxo de streaming, que WebSocket e gRPC também exigem. Pela leitura, não precisa de crate novo.
 3. **WebSocket e gRPC ficam de fora por enquanto**: grandes. Reabrir quando houver um serviço real que o mantenedor ou um usuário de teste precise. Para gRPC, o serviço também precisa ter `.proto` ou reflection.
 
@@ -28,8 +28,8 @@ A ordem vem de custo, impacto na janela e capacidade de teste local. **Frequênc
 
 **Janela** (`prototypes/desktop`)
 - `BodyKind::GraphQl` existe, com editores de query e variáveis (`src/body.rs:29, 80-81, 117-118`).
-- Envio recusado: `src/store/tests/preview.rs:262-264`. Salvamento recusado: `src/store.rs:765-770`. A cópia cURL deixa o GraphQL de fora (`src/store/curl.rs:25`), e `docs/guia-janela-rust.md:28` diz o mesmo ao usuário.
-- `Form` não tem campos para query e variáveis (`src/store.rs:159-178`).
+- Antes da #178, o envio, o salvamento e a cópia cURL recusavam o GraphQL. Agora o envio é `POST` JSON com `query` e `variables` (campo opcional `graphql` no workspace), e as três operações o aceitam; `docs/guia-janela-rust.md` e `docs/arquitetura-rust.md` descrevem o formato.
+- `Form` ganhou `graphql_query` e `graphql_variables` com a #178 (antes da #178 não tinha esses campos).
 - A validação JSON das variáveis roda ao montar o editor de corpo (`src/body.rs:450-451`). O custo com variáveis grandes não foi medido.
 - A resposta é montada a partir do `Exchange` completo (`src/response_model.rs`), com limites de linhas e de busca em `src/response_model.rs:14-19`.
 

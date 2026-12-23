@@ -14,6 +14,7 @@ fn workspace(edit: impl FnOnce(&mut Request)) -> Workspace {
         body_type: BodyType::None,
         body: String::new(),
         upload: None,
+        graphql: None,
         auth_type: AuthType::None,
         auth_name: String::new(),
         auth_value: String::new(),

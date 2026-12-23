@@ -535,6 +535,7 @@ impl Draft {
                 .ok_or_else(|| format!("Corrija a edição em lote de {place}."))
         };
         let auth = self.auth.fields(cx);
+        let (graphql_query, graphql_variables) = self.body.graphql_text(cx);
         Ok(Form {
             name: self.name.read(cx).value().to_string(),
             method: self.method.as_str().to_owned(),
@@ -544,6 +545,8 @@ impl Draft {
             body_kind: self.body.kind,
             raw_format: self.body.raw_format,
             raw: self.body.raw.read(cx).value().to_string(),
+            graphql_query,
+            graphql_variables,
             urlencoded: if self.body.kind == BodyKind::UrlEncoded {
                 rows(&self.body.urlencoded, "corpo urlencoded")?
             } else {
