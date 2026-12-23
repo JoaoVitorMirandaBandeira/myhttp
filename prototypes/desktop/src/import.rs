@@ -123,6 +123,8 @@ impl Workbench {
         match self.store.import(import, skipped) {
             Ok(collection) => {
                 self.save_error = None;
+                // Requisições e ambientes importados entram na prévia da execução aberta.
+                self.run_refresh(cx);
                 // Nada marcado e nada novo: a janela fica onde estava.
                 if collection.is_none() && self.store.workspace().environments.len() == before {
                     cx.notify();

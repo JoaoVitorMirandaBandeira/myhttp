@@ -976,6 +976,8 @@ impl Workbench {
                 .or_else(|| self.open_tabs.last())
                 .copied();
         }
+        // A aba que ficou ativa pode ser a de execução, com a prévia desatualizada.
+        self.run_refresh(cx);
         cx.notify();
     }
 
@@ -1339,7 +1341,7 @@ impl Workbench {
                                     .font_family(MONO)
                                     .text_size(px(10.))
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child("RUN"),
+                                    .child("EXEC"),
                                 false,
                             ),
                         };
@@ -1515,6 +1517,7 @@ impl Workbench {
             Some(TabKey::Run) => {}
             None => self.save_active_environment(cx),
         }
+        self.run_refresh(cx);
     }
 
     /// Salva a aba e devolve se deu certo.
@@ -1619,10 +1622,12 @@ impl Workbench {
         cx.notify();
     }
 
-    fn choose_environment(&mut self, id: Option<usize>) {
+    fn choose_environment(&mut self, id: Option<usize>, cx: &mut Context<Self>) {
         self.active_environment = id;
         self.active_environment_touched = true;
         self.close_warning.edited();
+        // A prévia da execução usa o ambiente da tela.
+        self.run_refresh(cx);
     }
 
     /// O ambiente ativo a gravar junto. Um ambiente que ainda não está no arquivo não é

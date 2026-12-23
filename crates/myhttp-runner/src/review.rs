@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use myhttp_core::{AuthType, BodyType, PrepareError, Scope, Workspace, without_variables};
+use myhttp_core::{
+    AuthType, BodyType, FAKE_PREFIX, PrepareError, Scope, Workspace, without_variables,
+};
 use myhttp_secrets::{SecretRef, sanitize_workspace_for_export};
 use serde::Serialize;
 use serde_json::json;
@@ -32,6 +34,18 @@ pub struct ReviewStep {
     pub variables: Vec<ReviewVariable>,
     /// Problema que impediria o preparo, como uma variável indefinida.
     pub problem: Option<String>,
+    /// Os mesmos problemas de `problem`, um a um, com a variável quando ela é o motivo. A janela
+    /// usa esta lista para tratar variável que um script pode definir; o JSON não a traz.
+    #[serde(skip)]
+    pub issues: Vec<ReviewIssue>,
+}
+
+/// Um problema da revisão, com o texto que `problem` também traz.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewIssue {
+    pub message: String,
+    /// Nome da variável, quando o problema é uma variável indefinida.
+    pub variable: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -235,13 +249,17 @@ fn describe(
     }));
 
     let mut variables = BTreeMap::new();
-    let mut problems: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut problems: BTreeMap<(String, Option<String>), Vec<usize>> = BTreeMap::new();
     for (present, rows) in groups {
         let workspace = with_runtime_values(compiled, present, extracted);
         let inspection = match workspace.inspect(&compiled.step.request_id) {
             Ok(inspection) => inspection,
             Err(error) => {
-                problems.entry(error.to_string()).or_default().extend(rows);
+                let variable = undefined_variable(&error);
+                problems
+                    .entry((error.to_string(), variable))
+                    .or_default()
+                    .extend(rows);
                 continue;
             }
         };
@@ -285,22 +303,31 @@ fn describe(
     }
 
     let total: usize = groups.values().map(Vec::len).sum();
-    let problems: Vec<String> = problems
+    let issues: Vec<ReviewIssue> = problems
         .into_iter()
-        .map(|(message, mut rows)| {
-            if rows.len() == total {
-                return message;
-            }
-            rows.sort_unstable();
-            let label = if rows.len() == 1 {
-                "Iteração"
+        .map(|((message, variable), mut rows)| {
+            let message = if rows.len() == total {
+                message
             } else {
-                "Iterações"
+                rows.sort_unstable();
+                let label = if rows.len() == 1 {
+                    "Iteração"
+                } else {
+                    "Iterações"
+                };
+                let rows: Vec<String> = rows.iter().map(usize::to_string).collect();
+                format!("{label} {}: {message}", rows.join(", "))
             };
-            let rows: Vec<String> = rows.iter().map(usize::to_string).collect();
-            format!("{label} {}: {message}", rows.join(", "))
+            ReviewIssue { message, variable }
         })
         .collect();
+    let problem = (!issues.is_empty()).then(|| {
+        issues
+            .iter()
+            .map(|issue| issue.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
 
     ReviewStep {
         request_id: request.id.clone(),
@@ -311,6 +338,18 @@ fn describe(
             .unwrap_or_default()
             .to_owned(),
         variables: variables.into_values().collect(),
-        problem: (!problems.is_empty()).then(|| problems.join(" ")),
+        problem,
+        issues,
+    }
+}
+
+/// Nome da variável quando o erro é uma variável indefinida. Chave de `faker.` desconhecida não
+/// conta: um script não a define.
+fn undefined_variable(error: &PrepareError) -> Option<String> {
+    match error {
+        PrepareError::Undefined { name, .. } if !name.starts_with(FAKE_PREFIX) => {
+            Some(name.clone())
+        }
+        _ => None,
     }
 }

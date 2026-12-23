@@ -16,7 +16,7 @@ use myhttp_transport::CancelHandle;
 use crate::{
     live_http::{self, WindowSender},
     network::{Network, PersistOnDrop},
-    store::{EnvForm, NodeRef, apply_env_form, new_environment, new_id},
+    store::{EnvForm, FOLDER_SEP, NodeRef, apply_env_form, new_environment, new_id},
 };
 
 /// Linhas da tabela desenhadas de uma vez. O relatório salvo traz todas.
@@ -27,6 +27,8 @@ pub const SHOWN_ROWS: usize = 200;
 pub struct Listed {
     pub request_id: String,
     pub name: String,
+    /// Pasta da requisição, com o separador da árvore; vazia na raiz da coleção.
+    pub folder: String,
     /// Envio de arquivo ou multipart: o motor não prepara esse tipo, e a etapa falha com aviso.
     pub upload: bool,
 }
@@ -68,6 +70,7 @@ pub fn listed_steps(workspace: &Workspace, node: &NodeRef) -> Vec<Listed> {
                 .find(|request| request.id == step.request_id);
             Listed {
                 name: request.map_or_else(|| step.request_id.clone(), |item| item.name.clone()),
+                folder: request.map_or_else(String::new, |item| item.folder.clone()),
                 upload: request.is_some_and(|item| item.upload.is_some()),
                 request_id: step.request_id,
             }
@@ -398,18 +401,103 @@ pub fn plan_names(plan: &Plan, listed: &[Listed]) -> Vec<String> {
         .collect()
 }
 
-/// Problemas que a revisão aponta, cada um com a etapa. A revisão não traz valores.
-pub fn problems(review: &Review) -> Vec<String> {
+/// Um aviso da revisão. Neutro quando uma variável deve ser definida por script antes da etapa;
+/// sem isso, é erro.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub neutral: bool,
+    pub text: String,
+}
+
+/// Avisos da revisão, cada um com a etapa. Uma variável indefinida vira aviso neutro quando um
+/// script antes da etapa pode defini-la. A janela não lê o script para saber se ele a define. A
+/// revisão não traz valores.
+pub fn review_notes(review: &Review, workspace: &Workspace) -> Vec<Note> {
+    let mut notes = Vec::new();
+    for (index, step) in review.steps.iter().enumerate() {
+        let scripted = may_define_by_script(review, workspace, index);
+        let label = format!("Etapa {}, {}: ", index + 1, step.name);
+        for issue in &step.issues {
+            notes.push(match &issue.variable {
+                Some(name) if scripted => Note {
+                    neutral: true,
+                    text: format!(
+                        "{label}a variável {name} precisa ser definida por um script antes."
+                    ),
+                },
+                _ => Note {
+                    neutral: false,
+                    text: format!("{label}{}", issue.message),
+                },
+            });
+        }
+    }
+    notes
+}
+
+/// Há script que pode definir variável antes da etapa `index` do plano: o de antes dela, ou o de
+/// antes e o de depois de uma etapa anterior. O de depois da própria etapa roda depois do envio.
+fn may_define_by_script(review: &Review, workspace: &Workspace, index: usize) -> bool {
     review
         .steps
         .iter()
+        .take(index + 1)
         .enumerate()
-        .filter_map(|(index, step)| {
-            step.problem
-                .as_ref()
-                .map(|problem| format!("Etapa {}, {}: {problem}", index + 1, step.name))
+        .any(|(position, step)| {
+            request_scripts(workspace, &step.request_id).is_some_and(|(before, after)| {
+                filled(before) || (position < index && filled(after))
+            })
         })
-        .collect()
+}
+
+/// Scripts de antes e de depois de uma requisição salva.
+fn request_scripts<'a>(workspace: &'a Workspace, request_id: &str) -> Option<(&'a str, &'a str)> {
+    workspace
+        .collections
+        .iter()
+        .flat_map(|collection| &collection.requests)
+        .find(|request| request.id == request_id)
+        .map(|request| {
+            (
+                request.script_before.as_str(),
+                request.script_after.as_str(),
+            )
+        })
+}
+
+fn filled(script: &str) -> bool {
+    !script.trim().is_empty()
+}
+
+/// Etapa sem verificação, extração, erro nem script: a tela diz que não há nada a mostrar.
+pub fn nothing_to_show(step: &StepReport) -> bool {
+    step.assertions.is_empty()
+        && step.extractions.is_empty()
+        && step.error.is_none()
+        && step.script_before.is_none()
+        && step.script_after.is_none()
+}
+
+/// O escopo (coleção ou pasta) vale para alguma requisição marcada da coleção `collection`: a
+/// coleção inteira, ou uma pasta igual ou acima da pasta de uma delas.
+pub fn scope_affects(node: &NodeRef, collection: &str, listed: &[&Listed]) -> bool {
+    match node {
+        NodeRef::Collection(id) => id == collection && !listed.is_empty(),
+        NodeRef::Folder {
+            collection: id,
+            path,
+        } => {
+            id == collection
+                && listed.iter().any(|item| {
+                    item.folder == *path
+                        || item
+                            .folder
+                            .strip_prefix(path.as_str())
+                            .is_some_and(|rest| rest.starts_with(FOLDER_SEP))
+                })
+        }
+        NodeRef::Request(_) => false,
+    }
 }
 
 /// Revisão do plano, para a prévia da tela.

@@ -6,7 +6,9 @@ use std::{
 };
 
 use myhttp_core::{AuthType, Request, Workspace};
-use myhttp_runner::{Assertion, ErrorPolicy, Plan, Progress, Report, Step, StepStatus};
+use myhttp_runner::{
+    Assertion, ErrorPolicy, Plan, Progress, Report, ScriptReport, Step, StepReport, StepStatus,
+};
 use myhttp_secrets::{MapEnv, MemorySecretStore, SECRET_REF_PREFIX, SecretResolver, SecretValue};
 use myhttp_transport::CancelHandle;
 
@@ -474,4 +476,177 @@ fn a_finished_report_becomes_the_table() {
     let grid = Grid::from_report(&report);
     assert_eq!(grid.len(), 1);
     assert_eq!(grid.counts().pending, 0);
+}
+
+/// Coleção com "Login" e "Perfil", cuja URL usa `{{tk}}`, sem nenhuma definição de `tk`.
+fn login_and_profile(
+    login: impl FnOnce(&mut Request),
+    profile: impl FnOnce(&mut Request),
+) -> (Workspace, Vec<String>) {
+    let mut login_request = request("Login", "http://127.0.0.1:1/login".to_owned(), "");
+    login(&mut login_request);
+    let mut profile_request = request("Perfil", "http://127.0.0.1:1/{{tk}}".to_owned(), "");
+    profile(&mut profile_request);
+    workspace(vec![login_request, profile_request])
+}
+
+/// Avisos da revisão do plano formado pelas requisições dadas, na ordem dada.
+fn notes_of(workspace: &Workspace, ids: &[String]) -> Vec<Note> {
+    let steps = ids.iter().map(|id| step(id, Vec::new())).collect();
+    let review = preview(&plan(steps), workspace).unwrap();
+    review_notes(&review, workspace)
+}
+
+const SETS_TK: &str = "env.tk = 'abc';";
+
+#[test]
+fn a_variable_a_script_sets_before_the_step_is_a_neutral_note() {
+    // Script de depois da resposta do login: vale para o perfil.
+    let (workspace, ids) =
+        login_and_profile(|login| login.script_after = SETS_TK.to_owned(), |_| {});
+    let notes = notes_of(&workspace, &ids);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].neutral, "{notes:?}");
+    assert!(notes[0].text.starts_with("Etapa 2, Perfil: "), "{notes:?}");
+    assert!(
+        notes[0]
+            .text
+            .contains("a variável tk precisa ser definida por um script antes"),
+        "{notes:?}"
+    );
+
+    // Script de antes do envio da própria etapa também conta.
+    let (workspace, ids) =
+        login_and_profile(|_| {}, |profile| profile.script_before = SETS_TK.to_owned());
+    let notes = notes_of(&workspace, &ids);
+    assert!(notes.iter().all(|note| note.neutral), "{notes:?}");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+}
+
+#[test]
+fn without_a_script_the_undefined_variable_stays_an_error() {
+    let (workspace, ids) = login_and_profile(|_| {}, |_| {});
+    let notes = notes_of(&workspace, &ids);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(!notes[0].neutral, "{notes:?}");
+    assert!(notes[0].text.contains("Variável indefinida"), "{notes:?}");
+}
+
+#[test]
+fn a_script_only_helps_the_steps_after_it_in_the_plan() {
+    // O perfil vem antes do login: o script do login roda depois dele.
+    let (workspace, ids) =
+        login_and_profile(|login| login.script_after = SETS_TK.to_owned(), |_| {});
+    let notes = notes_of(&workspace, &[ids[1].clone(), ids[0].clone()]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(!notes[0].neutral, "{notes:?}");
+}
+
+#[test]
+fn a_script_of_an_unchecked_step_does_not_count() {
+    let (workspace, ids) =
+        login_and_profile(|login| login.script_after = SETS_TK.to_owned(), |_| {});
+    // Só o perfil está no plano: o login desmarcado não roda.
+    let notes = notes_of(&workspace, &ids[1..]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(!notes[0].neutral, "{notes:?}");
+}
+
+#[test]
+fn the_own_after_script_does_not_count_but_the_own_before_script_does() {
+    let (workspace, ids) =
+        login_and_profile(|_| {}, |profile| profile.script_after = SETS_TK.to_owned());
+    let notes = notes_of(&workspace, &ids);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(!notes[0].neutral, "{notes:?}");
+}
+
+#[test]
+fn a_blank_script_does_not_count() {
+    let (workspace, ids) =
+        login_and_profile(|login| login.script_after = " \n\t".to_owned(), |_| {});
+    let notes = notes_of(&workspace, &ids);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(!notes[0].neutral, "{notes:?}");
+}
+
+#[test]
+fn a_circular_reference_stays_an_error_even_with_a_script() {
+    let (workspace, ids) = login_and_profile(
+        |login| login.script_after = SETS_TK.to_owned(),
+        |profile| {
+            profile
+                .variables
+                .insert("tk".to_owned(), "{{tk}}".to_owned());
+        },
+    );
+    let notes = notes_of(&workspace, &ids);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(!notes[0].neutral, "{notes:?}");
+    assert!(notes[0].text.contains("circular"), "{notes:?}");
+}
+
+fn bare_step() -> StepReport {
+    StepReport {
+        request_id: "r".to_owned(),
+        name: "R".to_owned(),
+        status: StepStatus::Sent,
+        http_status: Some(200),
+        latency_ms: Some(1),
+        error: None,
+        assertions: Vec::new(),
+        extractions: Vec::new(),
+        script_before: None,
+        script_after: None,
+    }
+}
+
+#[test]
+fn a_step_with_nothing_to_show_says_so_only_without_scripts() {
+    assert!(nothing_to_show(&bare_step()));
+
+    let mut with_script = bare_step();
+    with_script.script_after = Some(ScriptReport {
+        error: None,
+        tests: Vec::new(),
+        tests_truncated: false,
+        logs: Vec::new(),
+        logs_truncated: false,
+    });
+    assert!(!nothing_to_show(&with_script));
+}
+
+#[test]
+fn a_scope_counts_when_it_covers_a_checked_request_by_whole_segments() {
+    let listed = |folder: &str| Listed {
+        request_id: "r".to_owned(),
+        name: "R".to_owned(),
+        folder: folder.to_owned(),
+        upload: false,
+    };
+    let folder = |path: &str| NodeRef::Folder {
+        collection: "c".to_owned(),
+        path: path.to_owned(),
+    };
+    let (a, ab, a_b) = (listed("A"), listed("AB"), listed("A / B"));
+
+    // Pasta igual à da requisição, ou acima dela.
+    assert!(scope_affects(&folder("A"), "c", &[&a]));
+    assert!(scope_affects(&folder("A"), "c", &[&a_b]));
+    // "A" não cobre "AB": o prefixo não basta.
+    assert!(!scope_affects(&folder("A"), "c", &[&ab]));
+    // Pasta abaixo da requisição não vale para ela.
+    assert!(!scope_affects(&folder("A / B"), "c", &[&a]));
+    // Outra coleção, nunca.
+    assert!(!scope_affects(&folder("A"), "outra", &[&a]));
+
+    let collection = NodeRef::Collection("c".to_owned());
+    assert!(scope_affects(&collection, "c", &[&a]));
+    assert!(!scope_affects(&collection, "c", &[]));
+    assert!(!scope_affects(&collection, "outra", &[&a]));
+    assert!(!scope_affects(
+        &NodeRef::Request("r".to_owned()),
+        "c",
+        &[&a]
+    ));
 }

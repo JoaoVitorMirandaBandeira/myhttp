@@ -351,6 +351,7 @@ impl Workbench {
                 self.active_environment_touched = false;
             }
         }
+        self.run_refresh(cx);
         cx.notify();
     }
 
@@ -394,6 +395,7 @@ impl Workbench {
             self.show_saved_name(renamed, window, cx);
         }
         self.run_follow_change(outcome.moved.as_ref());
+        self.run_refresh(cx);
         if let Some(moved) = &outcome.moved {
             self.tree.folder_moved(moved);
         }
