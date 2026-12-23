@@ -48,6 +48,8 @@ fn is_blank(form: &Form) -> bool {
         && form.token == start.token
         && form.auth_name.is_empty()
         && form.auth_value.is_empty()
+        && form.script_before.is_empty()
+        && form.script_after.is_empty()
 }
 
 /// O que o comando traz, sobre a identidade da requisição que o recebe. Um nome escolhido
@@ -458,7 +460,7 @@ mod tests {
             description: "nota".to_owned(),
             ..Row::default()
         };
-        let changes: [fn(&mut Form, &Row); 8] = [
+        let changes: [fn(&mut Form, &Row); 10] = [
             |form, _| form.method = "POST".to_owned(),
             |form, _| form.url = "https://exemplo.test".to_owned(),
             |form, row| form.headers = vec![row.clone()],
@@ -467,6 +469,9 @@ mod tests {
             |form, _| form.auth = AuthType::Bearer,
             |form, _| form.token = "abc".to_owned(),
             |form, _| form.auth_value = "abc".to_owned(),
+            // Um script sozinho também é conteúdo: a aba não pode ser sobrescrita por um cURL.
+            |form, _| form.script_before = "// antes".to_owned(),
+            |form, _| form.script_after = "// depois".to_owned(),
         ];
         for (index, change) in changes.into_iter().enumerate() {
             for row in [&row, &note] {

@@ -130,6 +130,26 @@ fn round_trip_preserves_ids_order_and_references() {
 }
 
 #[test]
+fn scripts_round_trip_through_the_file_tree() {
+    let mut document = sample();
+    document["collections"][0]["requests"][0]["script_before"] = json!("// antes");
+    document["collections"][0]["requests"][0]["script_after"] = json!("// depois");
+    let workspace = load(&document);
+    let (_temporary, target) = exported(&workspace);
+
+    assert!(Workspace::import_files(&target).unwrap() == workspace);
+    let tree = files(&target);
+    assert!(
+        tree.values()
+            .any(|text| text.contains("\"script_before\": \"// antes\""))
+    );
+    assert!(
+        tree.values()
+            .any(|text| text.contains("\"script_after\": \"// depois\""))
+    );
+}
+
+#[test]
 fn drafts_are_not_exported() {
     let mut document = sample();
     let without_drafts = load(&document);

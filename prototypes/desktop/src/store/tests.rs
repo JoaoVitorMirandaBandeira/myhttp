@@ -13,6 +13,7 @@ mod history;
 mod import;
 mod organize;
 mod preview;
+mod scripts;
 mod upload;
 mod vault;
 
