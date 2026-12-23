@@ -338,6 +338,71 @@ fn graphql_preview_resolves_both_fields_and_masks_secrets() {
 }
 
 #[test]
+fn graphql_variables_with_fake_data_outside_quotes_are_json_and_masked_like_the_send() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    let environment = screen.environment.as_mut().unwrap();
+    // `nome` vale outra referência, que vale dados falsos: a prévia resolve a cadeia como o envio.
+    let mut chained = environment
+        .variables
+        .iter()
+        .find(|variable| variable.name == "host")
+        .unwrap()
+        .clone();
+    chained.name = "nome".into();
+    chained.value = "{{faker.nome}}".into();
+    environment.variables.push(chained);
+    let mut edit = tab(&store, 0);
+    edit.form.body_kind = BodyKind::GraphQl;
+    edit.form.graphql_query = "{ viewer { id } }".into();
+
+    // O exemplo da issue: dados falsos fora de aspas e uma senha literal.
+    edit.form.graphql_variables = r#"{"nome": {{faker.nome}}, "senha": "literal"}"#.into();
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert!(inspected.errors.is_empty(), "{:?}", inspected.errors);
+    let variables = inspected.graphql.unwrap().variables;
+    assert!(!variables.contains("literal"), "{variables}");
+    assert!(
+        variables.contains(&format!("\"senha\": \"{MASK}\"")),
+        "{variables}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&variables)
+        .unwrap_or_else(|error| panic!("prévia deveria ser JSON: {error}\n{variables}"));
+    assert!(parsed["nome"].is_string(), "{variables}");
+    assert!(variables.contains('\n'), "{variables}");
+
+    // Referência fora de aspas que aponta para dados falsos sai entre aspas, como no envio.
+    edit.form.graphql_variables = r#"{"nome": {{nome}}, "senha": "literal"}"#.into();
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert!(inspected.errors.is_empty(), "{:?}", inspected.errors);
+    let variables = inspected.graphql.unwrap().variables;
+    assert!(!variables.contains("literal"), "{variables}");
+    let parsed: serde_json::Value = serde_json::from_str(&variables)
+        .unwrap_or_else(|error| panic!("prévia deveria ser JSON: {error}\n{variables}"));
+    assert!(parsed["nome"].is_string(), "{variables}");
+
+    // Ciclo: a resolução do núcleo falha, mas a senha continua mascarada.
+    let environment = screen.environment.as_mut().unwrap();
+    let mut cycle = environment
+        .variables
+        .iter()
+        .find(|variable| variable.name == "host")
+        .unwrap()
+        .clone();
+    cycle.name = "ciclo".into();
+    cycle.value = "{{ciclo}}".into();
+    environment.variables.push(cycle);
+    edit.form.graphql_variables = r#"{"id": "{{ciclo}}", "senha": "literal"}"#.into();
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    let variables = inspected.graphql.unwrap().variables;
+    assert!(!variables.contains("literal"), "{variables}");
+    assert!(
+        variables.contains(&format!("\"senha\": \"{MASK}\"")),
+        "{variables}"
+    );
+}
+
+#[test]
 fn a_secret_used_only_in_graphql_is_collected_and_masked_in_the_preview() {
     let (_dir, store) = scoped();
     let mut screen = screen(&store);
