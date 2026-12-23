@@ -578,3 +578,22 @@ fn list_shows_ids_and_send_accepts_an_environment() {
     assert_code(&send("Outro"), 1);
     assert_eq!(project.server.received().len(), 1);
 }
+
+#[test]
+fn send_and_run_warn_without_running_or_printing_scripts() {
+    let project = Project::new();
+    let mut workspace: Value = serde_json::from_str(&project.read("workspace.json")).unwrap();
+    workspace["collections"][0]["requests"][0]["script_after"] = json!("throw Error('privado')");
+    project.write("workspace.json", &workspace.to_string());
+    project.plan(json!({"environment": "a", "steps": [step("ok", 200)]}));
+    for output in [
+        project.command(&["send", "ok"]).output().unwrap(),
+        project.run(&[]),
+    ] {
+        assert_code(&output, 0);
+        assert!(text(&output.stderr).contains("não executa os scripts"));
+        assert!(!text(&output.stderr).contains("privado"));
+    }
+    project.plan(json!({"environment": "a", "steps": [step("erro", 500)]}));
+    assert!(!text(&project.run(&[]).stderr).contains("scripts"));
+}

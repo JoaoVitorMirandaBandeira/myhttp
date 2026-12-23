@@ -349,6 +349,8 @@ struct Draft {
     /// Scripts carregados do arquivo. Ainda não há editor: voltam em `form` sem mudança.
     script_before: String,
     script_after: String,
+    /// Resultado dos scripts do último envio; fica mesmo quando a resposta não chega.
+    scripts: store::ScriptRun,
     request_tab: RequestTab,
     response_tab: ResponseTab,
     response_view: ResponseView,
@@ -494,6 +496,7 @@ impl Draft {
             body,
             script_before: form.script_before.clone(),
             script_after: form.script_after.clone(),
+            scripts: store::ScriptRun::default(),
             request_tab: RequestTab::Params,
             response_tab: ResponseTab::Body,
             response_view: ResponseView::Pretty,

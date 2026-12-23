@@ -6,7 +6,7 @@ use std::fmt;
 use myhttp_core::{PreparedField, PreparedUpload};
 use myhttp_secrets::{SecretError, SecretRef, SecretValue, copy_as_curl};
 
-use super::{Edit, Screen, Store, vault::Outgoing};
+use super::{Edit, Screen, Store, has_scripts, vault::Outgoing};
 use crate::{body::BodyKind, demo::SendError};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -45,6 +45,12 @@ impl Store {
     pub fn curl_outgoing(&self, edit: &Edit, screen: &Screen) -> Result<CurlOutgoing, String> {
         let mut edit = edit.clone();
         let mut warnings = Vec::new();
+        if has_scripts(&edit.form) {
+            warnings.push(
+                "Os scripts desta requisição não foram executados: o comando sai sem as mudanças que eles fariam."
+                    .to_owned(),
+            );
+        }
         if matches!(edit.form.body_kind, BodyKind::Binary | BodyKind::GraphQl) {
             warnings.push(format!(
                 "O corpo {} ainda não é suportado e ficou fora do comando.",

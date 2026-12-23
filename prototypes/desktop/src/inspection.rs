@@ -15,13 +15,15 @@ use crate::{
 impl Workbench {
     /// Ambiente ativo e escopos alterados, como estão nos editores.
     pub fn screen(&self, cx: &App) -> Screen {
+        self.screen_for(self.active_environment, cx)
+    }
+
+    /// Como `screen`, para o ambiente dado. Um envio usa o ambiente que estava ativo no clique,
+    /// mesmo que o usuário troque o ativo enquanto ele roda.
+    pub fn screen_for(&self, environment: Option<usize>, cx: &App) -> Screen {
         Screen {
-            environment: self
-                .active_environment
-                .map(|id| self.environments[id].form(cx)),
-            environment_slot: self
-                .active_environment
-                .and_then(|id| self.environments[id].slot),
+            environment: environment.map(|id| self.environments[id].form(cx)),
+            environment_slot: environment.and_then(|id| self.environments[id].slot),
             scopes: (0..self.scopes.len())
                 .filter(|&id| self.scope_dirty(id, cx))
                 .map(|id| (self.scopes[id].node.clone(), self.scopes[id].form(cx)))
@@ -106,11 +108,18 @@ impl Workbench {
 
     /// Prévia: ambiente, regra de autenticação, erros e cada variável usada.
     pub fn preview_panel(&self, id: usize, cx: &Context<Self>) -> Div {
-        let content = div().flex().flex_col().gap_2().child(
+        let mut content = div().flex().flex_col().gap_2().child(
             div()
                 .text_color(rgb(TEXT_MUTED))
                 .child(format!("Ambiente ativo: {}", self.environment_name(cx))),
         );
+        if !self.drafts[id].script_before.is_empty() || !self.drafts[id].script_after.is_empty() {
+            // A prévia não roda scripts: os valores abaixo são os de antes deles.
+            content =
+                content.child(div().text_color(rgb(TEXT_MUTED)).child(
+                    "Os scripts não foram executados: os valores abaixo podem mudar no envio.",
+                ));
+        }
         let inspected = match self.inspection(id, cx) {
             Ok(inspected) => inspected,
             Err(error) => {

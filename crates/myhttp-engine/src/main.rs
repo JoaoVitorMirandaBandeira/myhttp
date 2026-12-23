@@ -26,7 +26,7 @@ use myhttp_transport::{
 use serde::Serialize;
 
 /// Vai para o stderr das duas exportações; o stdout continua sendo só o JSON.
-const UNCLEANED_WARNING: &str = "Aviso: o corpo JSON ou de texto e variáveis de nome comum não são limpos; revise antes de compartilhar.";
+const UNCLEANED_WARNING: &str = "Aviso: o corpo JSON ou de texto, as variáveis de nome comum e o texto dos scripts não são limpos. Revise antes de compartilhar.";
 
 #[derive(Serialize)]
 struct SendMetadata<'a> {
@@ -417,10 +417,25 @@ fn to_upload_body(upload: PreparedUpload) -> UploadBody {
     }
 }
 
+fn warn_scripts(workspace: &Workspace, selected: impl Fn(&str) -> bool) {
+    if workspace
+        .collections
+        .iter()
+        .flat_map(|collection| &collection.requests)
+        .any(|request| {
+            (!request.script_before.is_empty() || !request.script_after.is_empty())
+                && selected(&request.id)
+        })
+    {
+        eprintln!("Aviso: o myhttp-engine não executa os scripts das requisições.");
+    }
+}
+
 fn run_send(workspace: &Workspace, options: &ArgMatches) -> Result<(), String> {
     let id = options
         .get_one::<String>("request-id")
         .expect("ID é obrigatório");
+    warn_scripts(workspace, |request| request == id);
     let (prepared, upload, redactor) = prepare_with_secrets(workspace, id)?;
     let transport_options = build_transport_options(options);
     let client =

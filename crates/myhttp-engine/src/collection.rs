@@ -51,6 +51,9 @@ fn try_execute(root: &ArgMatches, options: &ArgMatches) -> Result<u8, String> {
     if let Some(wanted) = options.get_one::<String>("environment") {
         plan.environment = find_environment(&workspace, wanted)?;
     }
+    crate::warn_scripts(&workspace, |id| {
+        plan.steps.iter().any(|step| step.request_id == id)
+    });
     // Valida o plano antes de abrir os relatórios e de resolver qualquer credencial.
     let reviewed = review(&plan, &workspace).map_err(|error| error.to_string())?;
     if options.get_flag("review") {

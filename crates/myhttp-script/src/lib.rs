@@ -2,13 +2,35 @@
 
 mod engine;
 
+pub use engine::run;
+
 use std::{fmt, time::Duration};
+
+/// Controles da janela. A validação na atribuição preserva a linha do erro e
+/// interrompe o script antes das gravações seguintes.
+pub struct Hooks {
+    pub cancelled: Box<dyn Fn() -> bool>,
+    pub variable_error: fn(&str) -> Option<String>,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self {
+            cancelled: Box::new(|| false),
+            variable_error: |_| None,
+        }
+    }
+}
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Body {
     #[default]
     Absent,
+    /// Corpo JSON: vira objeto quando o texto é JSON válido, e texto nos outros casos.
+    Json(String),
+    /// Corpo de texto: sempre texto, mesmo que o conteúdo pareça JSON.
     Text(String),
+    /// Corpo que o script não vê, com o motivo em texto.
     Unavailable(String),
 }
 
@@ -102,7 +124,7 @@ pub fn run_before(
     req: &ScriptRequest,
     limits: Limits,
 ) -> Outcome {
-    engine::run(script, env, req, None, limits)
+    engine::run(script, env, req, None, limits, Hooks::default())
 }
 
 /// Mantém as mudanças já feitas no ambiente mesmo em caso de erro.
@@ -113,5 +135,5 @@ pub fn run_after(
     res: &ScriptResponse,
     limits: Limits,
 ) -> Outcome {
-    engine::run(script, env, req, Some(res), limits)
+    engine::run(script, env, req, Some(res), limits, Hooks::default())
 }

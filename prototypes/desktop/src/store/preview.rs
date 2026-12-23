@@ -812,6 +812,33 @@ impl Scopes {
     /// Definições cruas vencedoras de cada variável, com a precedência do núcleo, para o aviso
     /// de JSON resolver as referências. Quem vem do cofre fica trocado por `FROM_VAULT`.
     pub fn raw_definitions(&self) -> HashMap<String, String> {
+        self.raw_winners(true)
+    }
+
+    /// Definições vencedoras cruas, em ordem de nome, como o script as lê: a referência do
+    /// cofre fica como está, para o script gravá-la de volta só se quiser.
+    pub fn script_env(&self) -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = self.raw_winners(false).into_iter().collect();
+        rows.sort();
+        rows
+    }
+
+    /// Nomes em `names` que a requisição, a pasta ou a coleção definem e que vencem o ambiente.
+    /// Pela precedência do núcleo, só a requisição vence o ambiente.
+    pub fn shadowed(&self, names: &[&str]) -> Vec<String> {
+        let mut found: Vec<String> = self
+            .winners(names, |_, definitions| match definitions.first() {
+                Some(Scope::Environment(_)) | None => None,
+                Some(_) => Some(()),
+            })
+            .into_keys()
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// `show_vault` troca a referência do cofre por `FROM_VAULT`, que só serve para mostrar.
+    fn raw_winners(&self, show_vault: bool) -> HashMap<String, String> {
         let names: BTreeSet<&str> = self
             .definitions()
             .map(|(name, _)| name.as_str())
@@ -837,7 +864,7 @@ impl Scopes {
                     .get(name)?,
                 Scope::Request(_) => self.request.variables.get(name)?,
             };
-            Some(if from_vault(value) {
+            Some(if show_vault && from_vault(value) {
                 FROM_VAULT.to_owned()
             } else {
                 value.clone()

@@ -1,10 +1,14 @@
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
 use gpui_kit::component::{Sizable, window_paddings};
 use gpui_kit::{component::spinner::Spinner, prelude::*, *};
+use myhttp_script::ScriptResponse;
 use myhttp_transport::CancelHandle;
 
 use crate::{
@@ -16,7 +20,11 @@ use crate::{
     response_model,
     response_select::selectable,
     response_view::Inspection,
-    store::{Dispatch, Prepared, system_vault},
+    store::{
+        Dispatch, Edit, EnvChange, Outgoing, Phase, Prepared, Screen, ScriptFailure, ScriptJob,
+        ScriptPlan, ScriptReport, ScriptResult, ScriptRun, Snapshot, apply_script_request,
+        run_script, script_request, system_vault,
+    },
     tab_button,
     theme::*,
 };
@@ -46,7 +54,21 @@ pub enum ResponseState {
 pub struct PendingSend {
     _task: Task<()>,
     cancel: CancelHandle,
+    /// A resposta já chegou: daí em diante, cancelar só para o script de depois.
+    answered: Arc<AtomicBool>,
 }
+
+/// O que vem antes do envio: pronto, ou à espera do script de antes.
+enum Before {
+    Ready(Box<Sending>),
+    Script {
+        job: Box<ScriptJob>,
+        edit: Box<Edit>,
+    },
+}
+
+/// O envio montado: a requisição como saiu, o que sai e o histórico dela.
+type Sending = Result<(Edit, Outgoing, Option<Snapshot>), SendError>;
 
 impl Drop for PendingSend {
     fn drop(&mut self) {
@@ -69,23 +91,71 @@ impl Workbench {
         if draft.editing_custom_method {
             return;
         }
+        // O ambiente é o que estava ativo no clique: trocá-lo durante o envio não muda este envio.
+        let environment = self.active_environment;
         let environment_name = self.environment_name(cx);
-        let screen = self.screen(cx);
+        let screen = self.screen_for(environment, cx);
         let edit = draft.edit(cx).map_err(|detail| SendError {
             title: "Requisição não enviada",
             detail,
         });
         let network = self.network.state.clone();
-        let snapshot = match &edit {
-            Ok(edit) => self.history_snapshot(edit, &screen, cx),
-            Err(_) => None,
-        };
-        let outgoing = edit.and_then(|edit| self.store.outgoing(&edit, &screen));
         let cancel = CancelHandle::new();
         let request_cancel = cancel.clone();
-        let task = cx.spawn(async move |view, cx| {
+        let after_cancel = cancel.clone();
+        let answered = Arc::new(AtomicBool::new(false));
+        let answered_flag = answered.clone();
+        let before = match edit {
+            Err(error) => Before::Ready(Box::new(Err(error))),
+            Ok(edit) if edit.form.script_before.is_empty() => Before::Ready(Box::new(
+                self.prepared_send(&edit, &screen, environment, cx)
+                    .map(|(outgoing, snapshot)| (edit, outgoing, snapshot)),
+            )),
+            Ok(edit) => match self.store.script_plan(&edit, &screen) {
+                Ok(plan) => {
+                    let job = ScriptJob::new(
+                        Phase::Before,
+                        edit.form.script_before.clone(),
+                        plan,
+                        environment.is_some(),
+                        cancel.clone(),
+                    );
+                    Before::Script {
+                        job: Box::new(job),
+                        edit: Box::new(edit),
+                    }
+                }
+                Err(detail) => Before::Ready(Box::new(Err(SendError {
+                    title: "Requisição não enviada",
+                    detail,
+                }))),
+            },
+        };
+        self.drafts[id].scripts = ScriptRun::default();
+        let task = cx.spawn_in(window, async move |view, cx| {
             let outcome = async {
-                let outgoing = outgoing?;
+                // Com script de antes, o envio só é montado depois dele, na thread da janela.
+                let (edit, outgoing, snapshot) = match before {
+                    Before::Ready(ready) => (*ready)?,
+                    Before::Script { job, edit } => {
+                        let run = cx
+                            .background_executor()
+                            .spawn(async move { run_script(*job) })
+                            .await;
+                        let finished = view.update_in(cx, |this, window, cx| {
+                            this.finish_before(id, environment, *edit, run, window, cx)
+                        });
+                        match finished {
+                            Ok(finished) => finished?,
+                            Err(_) => {
+                                return Err(SendError {
+                                    title: "Requisição não enviada",
+                                    detail: "A janela foi fechada antes do envio.".to_owned(),
+                                });
+                            }
+                        }
+                    }
+                };
                 // A leitura do cofre pode bloquear: fica fora da thread da interface.
                 let Prepared {
                     request,
@@ -141,6 +211,32 @@ impl Workbench {
                     error.detail = redactor.redact_text(&error.detail);
                     error
                 })?;
+                answered_flag.store(true, Ordering::Release);
+                // Depois da resposta: o script roda em segundo plano, e a resposta aparece mesmo se ele falhar.
+                if !edit.form.script_after.is_empty() {
+                    let job = view.update_in(cx, |this, _window, cx| {
+                        let plan = this.after_plan(id, environment, &edit, cx)?;
+                        Some(
+                            ScriptJob::new(
+                                Phase::After,
+                                edit.form.script_after.clone(),
+                                plan,
+                                environment.is_some(),
+                                after_cancel,
+                            )
+                            .after_response(script_response(&exchange), redactor.clone()),
+                        )
+                    });
+                    if let Ok(Some(job)) = job {
+                        let run = cx
+                            .background_executor()
+                            .spawn(async move { run_script(job) })
+                            .await;
+                        let _ = view.update_in(cx, |this, window, cx| {
+                            this.finish_after(id, environment, &edit, run, window, cx)
+                        });
+                    }
+                }
                 let response = cx
                     .background_executor()
                     .spawn(async move {
@@ -167,6 +263,7 @@ impl Workbench {
         self.drafts[id].response = ResponseState::Sending(PendingSend {
             _task: task,
             cancel,
+            answered,
         });
         self.reveal_response_in_narrow_window(window);
         cx.notify();
@@ -200,6 +297,15 @@ impl Workbench {
             return;
         };
         let response = &mut self.drafts[id].response;
+        if let ResponseState::Sending(pending) = &*response
+            && pending.answered.load(Ordering::Acquire)
+        {
+            // Com a resposta na mão, só o script de depois pode estar rodando: ele para sozinho,
+            // e a resposta continua na tela com o erro dele.
+            pending.cancel.cancel();
+            cx.notify();
+            return;
+        }
         if matches!(response, ResponseState::Sending(_))
             && let ResponseState::Sending(task) =
                 std::mem::replace(response, ResponseState::Cancelled)
@@ -329,6 +435,16 @@ impl Workbench {
                         .child(size_label(exchange.body_len() as u64)),
                 );
             panel = panel.child(heading);
+            if let Some(text) = script_summary(&draft.scripts) {
+                panel = panel.child(
+                    div()
+                        .px_5()
+                        .py_1()
+                        .text_size(px(12.))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(text),
+                );
+            }
             return panel.child(match draft.response_tab {
                 ResponseTab::Body => self
                     .response_body(exchange, inspection, cx)
@@ -409,6 +525,240 @@ impl Workbench {
             ResponseState::Complete(..) => unreachable!(),
         })
     }
+}
+
+impl Workbench {
+    /// Monta o envio sem script de antes: o que sai, e o histórico do que sai.
+    fn prepared_send(
+        &self,
+        edit: &Edit,
+        screen: &Screen,
+        environment: Option<usize>,
+        cx: &App,
+    ) -> Result<(Outgoing, Option<Snapshot>), SendError> {
+        let snapshot = self.history_snapshot(edit, screen, environment, cx);
+        let outgoing = self.store.outgoing(edit, screen)?;
+        Ok((outgoing, snapshot))
+    }
+
+    /// Com o script de antes rodado: aplica o `req` e o `env` dele e monta o envio. Se o script
+    /// falhou, nada é enviado nem gravado.
+    fn finish_before(
+        &mut self,
+        id: usize,
+        environment: Option<usize>,
+        mut edit: Edit,
+        run: ScriptResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(Edit, Outgoing, Option<Snapshot>), SendError> {
+        let ScriptResult {
+            mut report,
+            changes,
+            request,
+            secrets,
+        } = run;
+        if let Some(failure) = &report.failure {
+            let detail = failure_text(failure);
+            self.drafts[id].scripts.before = Some(report);
+            return Err(SendError {
+                title: "Script de antes falhou",
+                detail,
+            });
+        }
+        // O `req` que o script viu é o do clique: é a base para descobrir o que ele mudou.
+        let input = script_request(&edit.form);
+        if let Err(error) = self.script_edit(id, &mut edit, &input, request.as_ref()) {
+            self.drafts[id].scripts.before = Some(report);
+            return Err(error);
+        }
+        report
+            .notes
+            .extend(self.write_script_env(environment, &changes, &edit, window, cx));
+        self.drafts[id].scripts.before = Some(report);
+        let screen = self.screen_for(environment, cx);
+        // Os sensíveis que o script leu ou gravou saem mascarados também quando o `req` os copiou.
+        let outgoing = self
+            .store
+            .outgoing(&edit, &screen)?
+            .with_secrets(secrets.clone());
+        let snapshot = self
+            .history_snapshot(&edit, &screen, environment, cx)
+            .map(|snapshot| snapshot.with_secrets(secrets));
+        Ok((edit, outgoing, snapshot))
+    }
+
+    /// Copia para o envio o `req` que o script mudou, e valida o formulário resultante. Não grava nada.
+    fn script_edit(
+        &self,
+        id: usize,
+        edit: &mut Edit,
+        input: &myhttp_script::ScriptRequest,
+        request: Option<&myhttp_script::ScriptRequest>,
+    ) -> Result<(), SendError> {
+        if let Some(request) = request {
+            apply_script_request(edit, input, request).map_err(|detail| SendError {
+                title: "Requisição não enviada",
+                detail,
+            })?;
+        }
+        *edit = self.current_edit(id, edit);
+        self.store
+            .edited(edit)
+            .map(|_| ())
+            .map_err(|detail| SendError {
+                title: "Requisição não enviada",
+                detail,
+            })
+    }
+
+    /// `edit` com a posição atual da aba: a árvore pode ter movido a requisição durante o envio.
+    fn current_edit(&self, id: usize, edit: &Edit) -> Edit {
+        let draft = &self.drafts[id];
+        Edit {
+            slot: draft.slot,
+            collection_id: draft.collection_id.clone(),
+            base: draft.base.clone(),
+            ..edit.clone()
+        }
+    }
+
+    /// O que o script de depois lê, na thread da janela. Uma falha de montagem vira o resultado dele.
+    fn after_plan(
+        &mut self,
+        id: usize,
+        environment: Option<usize>,
+        edit: &Edit,
+        cx: &App,
+    ) -> Option<ScriptPlan> {
+        let screen = self.screen_for(environment, cx);
+        let current = self.current_edit(id, edit);
+        match self.store.script_plan(&current, &screen) {
+            Ok(plan) => Some(plan),
+            Err(message) => {
+                self.drafts[id].scripts.after = Some(ScriptReport {
+                    failure: Some(ScriptFailure {
+                        message,
+                        line: None,
+                    }),
+                    ..ScriptReport::default()
+                });
+                None
+            }
+        }
+    }
+
+    /// Com o script de depois rodado: grava o `env` dele e guarda o resultado. A resposta não muda.
+    fn finish_after(
+        &mut self,
+        id: usize,
+        environment: Option<usize>,
+        edit: &Edit,
+        run: ScriptResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ScriptResult {
+            mut report,
+            changes,
+            ..
+        } = run;
+        let current = self.current_edit(id, edit);
+        report
+            .notes
+            .extend(self.write_script_env(environment, &changes, &current, window, cx));
+        self.drafts[id].scripts.after = Some(report);
+        cx.notify();
+    }
+
+    /// Grava na tela o `env` que um script pediu, e depois no arquivo, em uma só gravação.
+    /// Devolve os avisos, que nunca trazem o valor.
+    fn write_script_env(
+        &mut self,
+        environment: Option<usize>,
+        changes: &[EnvChange],
+        edit: &Edit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        if changes.is_empty() {
+            return Vec::new();
+        }
+        let Some(id) = environment else {
+            return vec!["Escolha um ambiente para o script gravar variáveis.".to_owned()];
+        };
+        self.show_script_env(id, changes, window, cx);
+        let names: Vec<&str> = changes
+            .iter()
+            .filter(|(_, value)| value.is_some())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let screen = self.screen_for(environment, cx);
+        let mut notes: Vec<String> = self
+            .store
+            .shadowed_names(edit, &screen, &names)
+            .iter()
+            .map(|name| {
+                format!(
+                    "A variável \"{name}\" é definida pela requisição e vence o ambiente: o valor gravado não vale neste envio."
+                )
+            })
+            .collect();
+        if let Some(slot) = self.environments[id].slot
+            && let Err(error) = self.store.save_script_env(slot, changes)
+        {
+            notes.push(format!(
+                "O valor está na tela, mas o ambiente não foi gravado no arquivo. {error}"
+            ));
+        }
+        notes
+    }
+}
+
+/// A resposta como o script de depois a vê.
+fn script_response(exchange: &Exchange) -> ScriptResponse {
+    ScriptResponse {
+        status: exchange.status,
+        headers: exchange.headers.clone(),
+        text: String::from_utf8_lossy(&exchange.bytes).into_owned(),
+        tempo: u64::try_from(exchange.duration_ms).unwrap_or(u64::MAX),
+    }
+}
+
+/// A mensagem do script, com a linha quando o motor a sabe.
+fn failure_text(failure: &ScriptFailure) -> String {
+    match failure.line {
+        Some(line) => format!("Linha {line}: {}", failure.message),
+        None => failure.message.clone(),
+    }
+}
+
+/// Uma linha com o resultado dos scripts que rodaram. A aba de resultados mostra o resto.
+fn script_summary(run: &ScriptRun) -> Option<String> {
+    let lines: Vec<String> = [("antes", &run.before), ("depois", &run.after)]
+        .into_iter()
+        .filter_map(|(label, report)| report.as_ref().map(|report| report_line(label, report)))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(" · "))
+}
+
+fn report_line(label: &str, report: &ScriptReport) -> String {
+    let mut parts = Vec::new();
+    if !report.tests.is_empty() {
+        parts.push(format!(
+            "{} de {} testes passaram",
+            report.passed(),
+            report.tests.len()
+        ));
+    }
+    if let Some(failure) = &report.failure {
+        parts.push(format!("erro: {}", failure_text(failure)));
+    }
+    parts.extend(report.notes.iter().cloned());
+    if parts.is_empty() {
+        parts.push("sem resultados".to_owned());
+    }
+    format!("Script de {label}: {}.", parts.join("; "))
 }
 
 /// Calcula o novo deslocamento vertical para deixar o cabeçalho da resposta à vista.

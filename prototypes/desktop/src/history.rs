@@ -250,18 +250,24 @@ fn note(text: impl Into<SharedString>, color: u32) -> Div {
 }
 
 impl Workbench {
-    /// ID no arquivo e nome do ambiente ativo.
-    fn active_environment_key(&self, cx: &App) -> Option<(String, String)> {
-        let environment = &self.environments[self.active_environment?];
+    /// ID no arquivo e nome do ambiente dado.
+    fn environment_key(&self, environment: Option<usize>, cx: &App) -> Option<(String, String)> {
+        let environment = &self.environments[environment?];
         let id = environment.slot.map_or_else(String::new, |slot| {
             self.store.workspace().environments[slot].id.clone()
         });
         Some((id, environment.label(cx).to_string()))
     }
 
-    /// O que registrar de um envio, lido da tela antes de ele sair.
-    pub fn history_snapshot(&self, edit: &Edit, screen: &Screen, cx: &App) -> Option<Snapshot> {
-        let environment = self.active_environment_key(cx).unwrap_or_default().0;
+    /// O que registrar de um envio, lido da tela antes de ele sair. `environment` é o do clique.
+    pub fn history_snapshot(
+        &self,
+        edit: &Edit,
+        screen: &Screen,
+        environment: Option<usize>,
+        cx: &App,
+    ) -> Option<Snapshot> {
+        let environment = self.environment_key(environment, cx).unwrap_or_default().0;
         // Se a tela não dá para montar, o envio também não sai, e a resposta mostra o motivo.
         self.store.history_snapshot(edit, screen, &environment).ok()
     }
@@ -463,7 +469,7 @@ impl Workbench {
         else {
             return Vec::new();
         };
-        let active = self.active_environment_key(cx);
+        let active = self.environment_key(self.active_environment, cx);
         let pair = |pair: &(String, String)| (pair.0.clone(), pair.1.clone());
         let sent = opened.environment.as_ref().map(pair);
         let environment = environment_warning(

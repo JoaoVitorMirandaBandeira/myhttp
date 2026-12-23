@@ -640,6 +640,42 @@ impl Workbench {
         }
         cx.notify();
     }
+
+    /// Mostra no editor o que um script gravou no ambiente. Troca o valor da linha ativa de mesmo
+    /// nome, cria uma linha ou tira a linha. As outras linhas, com as edições pendentes, ficam.
+    pub fn show_script_env(
+        &mut self,
+        id: usize,
+        changes: &[store::EnvChange],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (name, value) in changes {
+            let Some(env) = self.environments.get_mut(id) else {
+                return;
+            };
+            let active = env.variables.iter().position(|variable| {
+                variable.enabled && &*variable.key.read(cx).value() == name.as_str()
+            });
+            match (value, active) {
+                (Some(value), Some(at)) => {
+                    let variable = &mut env.variables[at];
+                    variable.vault_error = None;
+                    let input = variable.value.clone();
+                    input.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+                }
+                (Some(value), None) => {
+                    let row = Variable::new(name, value, false, window, cx);
+                    env.variables.push(row);
+                }
+                (None, Some(at)) => {
+                    env.variables.remove(at);
+                }
+                (None, None) => {}
+            }
+        }
+        cx.notify();
+    }
 }
 
 /// Botão que guarda o valor da variável no cofre, ou o aviso de que ele já é do cofre.
