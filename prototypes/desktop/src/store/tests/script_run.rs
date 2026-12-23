@@ -1047,6 +1047,7 @@ fn segredo_copiado_para_a_url_pelo_script_nao_vai_para_o_historico() {
                 size: 2,
             },
             Duration::from_millis(1),
+            None,
             SystemTime::now(),
         )
         .unwrap();

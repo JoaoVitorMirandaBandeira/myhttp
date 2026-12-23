@@ -1,5 +1,7 @@
 //! Histórico local de requisições, um arquivo JSON por workspace. Nada aqui envia requisições.
+//! Os corpos das respostas, quando a opção está ligada, ficam em arquivos ao lado (`body`).
 
+mod body;
 mod entry;
 mod file;
 
@@ -12,6 +14,7 @@ use myhttp_core::{Collection, Environment, Request};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use body::{BodyState, MAX_BODY_BYTES, MAX_TOTAL_BYTES, ResponseCopy, SavedResponse};
 pub use entry::Entry;
 /// Quem grava precisa montar o redator de [`History::record`].
 pub use myhttp_secrets::Redactor;
@@ -131,13 +134,66 @@ impl History {
         redactor: &Redactor,
         now: SystemTime,
     ) -> Result<u64, HistoryError> {
+        self.record_with_response(execution, redactor, None, now)
+    }
+
+    /// Como `record`, e guarda o corpo da resposta se a opção estiver ligada. A opção é lida sob o
+    /// bloqueio. Se o corpo não puder ser gravado, o envio é registrado mesmo assim, com `Failed`.
+    pub fn record_with_response(
+        &self,
+        execution: Execution<'_>,
+        redactor: &Redactor,
+        response: Option<ResponseCopy>,
+        now: SystemTime,
+    ) -> Result<u64, HistoryError> {
         let mut entry = Entry::new(execution, redactor, millis(execution.sent_at))?;
         entry.recorded_at_ms = Some(millis(now));
-        file::update(&self.path, |store| {
+        let prepared = response.map(|copy| body::prepare(copy, redactor));
+        file::update(&self.path, |store, bodies| {
+            let id = store.next_id();
+            entry.body = match prepared {
+                Some(prepared) if store.keep_responses => Some(match prepared {
+                    Err(state) => state,
+                    Ok(saved) => match body::write(bodies, id, &saved) {
+                        Ok(()) => BodyState::Saved {
+                            bytes: saved.body.len() as u64,
+                        },
+                        Err(_) => BodyState::Failed,
+                    },
+                }),
+                _ => None,
+            };
             let id = store.push(entry);
             store.prune(millis(now));
             id
         })
+    }
+
+    /// Se as respostas são guardadas. Desligar não apaga o que já foi guardado.
+    pub fn keep_responses(&self) -> Result<bool, HistoryError> {
+        Ok(file::load(&self.path)?.keep_responses)
+    }
+
+    pub fn set_keep_responses(&self, keep: bool) -> Result<(), HistoryError> {
+        file::update(&self.path, |store, _| store.keep_responses = keep)
+    }
+
+    /// O corpo guardado de uma entrada. `None` se ela não tem corpo guardado, ou se o arquivo
+    /// sumiu depois de a lista ser lida.
+    pub fn saved_response(&self, id: u64) -> Result<Option<SavedResponse>, HistoryError> {
+        let store = file::load(&self.path)?;
+        let saved = store
+            .entries
+            .iter()
+            .any(|entry| entry.id == id && matches!(entry.body, Some(BodyState::Saved { .. })));
+        if !saved {
+            return Ok(None);
+        }
+        let target = self
+            .path
+            .canonicalize()
+            .unwrap_or_else(|_| self.path.clone());
+        Ok(body::read(&body::dir_of(&target), id)?)
     }
 
     /// Entradas que atendem ao filtro, da mais recente para a mais antiga.
@@ -153,15 +209,15 @@ impl History {
     }
 
     pub fn set_retention(&self, retention: Retention, now: SystemTime) -> Result<(), HistoryError> {
-        file::update(&self.path, |store| {
+        file::update(&self.path, |store, _| {
             store.retention = retention;
             store.prune(millis(now));
         })
     }
 
-    /// Apaga todas as entradas e mantém a retenção configurada.
+    /// Apaga todas as entradas, com seus corpos, e mantém a retenção configurada.
     pub fn clear(&self) -> Result<(), HistoryError> {
-        file::update(&self.path, |store| store.entries.clear())
+        file::update(&self.path, |store, _| store.entries.clear())
     }
 
     pub fn remove_collection(
@@ -169,7 +225,7 @@ impl History {
         collection_id: &str,
         now: SystemTime,
     ) -> Result<(), HistoryError> {
-        file::update(&self.path, |store| {
+        file::update(&self.path, |store, _| {
             store
                 .entries
                 .retain(|entry| entry.collection_id != collection_id);
@@ -179,7 +235,7 @@ impl History {
 
     /// Apaga uma entrada e indica se ela existia.
     pub fn remove(&self, id: u64, now: SystemTime) -> Result<bool, HistoryError> {
-        file::update(&self.path, |store| {
+        file::update(&self.path, |store, _| {
             let before = store.entries.len();
             store.entries.retain(|entry| entry.id != id);
             let removed = store.entries.len() != before;

@@ -242,6 +242,21 @@ pub struct SentRequest {
     pub body_clipped: bool,
 }
 
+impl SentRequest {
+    /// O que o histórico guarda de um envio: método e URL. Cabeçalhos e corpo enviados não ficam
+    /// guardados, então saem vazios.
+    pub fn recorded(method: &str, url: &str) -> Self {
+        Self {
+            method: method.to_owned(),
+            url: url.to_owned(),
+            headers: Vec::new(),
+            unmasked_headers: Vec::new(),
+            body: None,
+            body_clipped: false,
+        }
+    }
+}
+
 impl fmt::Debug for SentRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let masked = self

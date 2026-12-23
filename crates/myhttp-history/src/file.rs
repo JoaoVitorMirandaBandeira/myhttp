@@ -1,5 +1,6 @@
 //! Leitura e gravação atômica do arquivo, com as garantias de `persistence.rs` do núcleo.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use crate::body::{self, BodyState, MAX_TOTAL_BYTES};
 use crate::{Entry, HistoryError, Retention};
 
 const VERSION: u64 = 1;
@@ -19,10 +21,18 @@ pub(crate) struct Store {
     /// Nunca volta atrás: um ID antigo não pode apontar para uma entrada nova.
     next_id: u64,
     pub(crate) retention: Retention,
+    /// Guardar o corpo das respostas. Desligado não apaga o que já foi guardado. Ausente em
+    /// arquivos anteriores, que ficam desligados.
+    #[serde(default)]
+    pub(crate) keep_responses: bool,
     pub(crate) entries: Vec<Entry>,
 }
 
 impl Store {
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
     pub(crate) fn push(&mut self, mut entry: Entry) -> u64 {
         let id = self.next_id;
         self.next_id = id.saturating_add(1);
@@ -43,6 +53,27 @@ impl Store {
             .len()
             .saturating_sub(self.retention.max_entries);
         self.entries.drain(..excess);
+        self.evict_bodies();
+    }
+
+    /// Tira os corpos mais antigos até a soma caber em `MAX_TOTAL_BYTES`. As entradas ficam, e a
+    /// varredura de `update` apaga os arquivos.
+    fn evict_bodies(&mut self) {
+        let saved = |entry: &Entry| match entry.body {
+            Some(BodyState::Saved { bytes }) => Some(bytes),
+            _ => None,
+        };
+        let mut total: u64 = self.entries.iter().filter_map(saved).sum();
+        // Em ordem do mais antigo para o mais novo.
+        for entry in &mut self.entries {
+            if total <= MAX_TOTAL_BYTES {
+                break;
+            }
+            if let Some(bytes) = saved(entry) {
+                total -= bytes;
+                entry.body = Some(BodyState::Evicted);
+            }
+        }
     }
 }
 
@@ -67,6 +98,7 @@ pub(crate) fn load(path: &Path) -> Result<Store, HistoryError> {
                 version: VERSION,
                 next_id: 1,
                 retention: Retention::default(),
+                keep_responses: false,
                 entries: Vec::new(),
             });
         }
@@ -82,10 +114,12 @@ pub(crate) fn load(path: &Path) -> Result<Store, HistoryError> {
     serde_json::from_slice(&bytes).map_err(corrupted)
 }
 
-/// Lê, altera e grava sob o mesmo bloqueio, para que gravações simultâneas não se percam.
+/// Lê, altera e grava sob o mesmo bloqueio, para que gravações simultâneas não se percam. `change`
+/// recebe a pasta dos corpos, que só deve ser escrita por ele. Depois de gravar o arquivo, apaga o
+/// que nenhuma entrada guardada referencia.
 pub(crate) fn update<T>(
     path: &Path,
-    change: impl FnOnce(&mut Store) -> T,
+    change: impl FnOnce(&mut Store, &Path) -> T,
 ) -> Result<T, HistoryError> {
     let file_name = path
         .file_name()
@@ -119,8 +153,9 @@ pub(crate) fn update<T>(
         .open(lock_path(&target))?;
     lock.lock()?;
 
+    let bodies = body::dir_of(&target);
     let mut store = load(&target)?;
-    let result = change(&mut store);
+    let result = change(&mut store, &bodies);
 
     let mut temporary = NamedTempFile::new_in(directory)?;
     temporary
@@ -136,6 +171,14 @@ pub(crate) fn update<T>(
     temporary.as_file().sync_all()?;
     temporary.persist(&target).map_err(|error| error.error)?;
     File::open(directory)?.sync_all()?;
+    // Depois de gravado: um corpo só some quando nenhuma entrada gravada o aponta mais.
+    let keep: HashSet<u64> = store
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.body, Some(BodyState::Saved { .. })))
+        .map(|entry| entry.id)
+        .collect();
+    body::sweep(&bodies, &keep)?;
     Ok(result)
 }
 

@@ -1,6 +1,7 @@
 mod auth;
 mod auth_response;
 mod body;
+mod compare;
 mod completion;
 mod curl;
 mod demo;

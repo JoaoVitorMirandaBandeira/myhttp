@@ -10,9 +10,12 @@ use std::{
 use myhttp_core::{Collection, Environment, Request};
 use myhttp_history::{
     Entry, ErrorKind, Execution, Filter, History, HistoryError, Outcome, Redactor, Retention,
+    ResponseCopy, SavedResponse,
 };
+use myhttp_transport::{HttpResponse, HttpVersion, ResponseTiming};
 
 use super::{Edit, Screen, Store, file_path};
+use crate::demo::Exchange;
 
 /// O que a tela tinha no momento do envio. É montado antes dele, porque a requisição e o
 /// ambiente podem mudar até a resposta chegar.
@@ -40,12 +43,15 @@ impl Snapshot {
         self
     }
 
+    /// `response` é a cópia da resposta recebida, se houve uma. O histórico só a guarda se a opção
+    /// estiver ligada.
     pub fn record(
         &self,
         history: &History,
         dispatch: &Dispatch,
         outcome: Outcome,
         duration: Duration,
+        response: Option<ResponseCopy>,
         now: SystemTime,
     ) -> Result<(), HistoryError> {
         // O núcleo do histórico só reconhece variáveis pelo nome. Uma marcada como secreta
@@ -67,11 +73,13 @@ impl Snapshot {
             outcome,
             duration,
         };
-        history.record(execution, &redactor, now).map(|_| ())
+        history
+            .record_with_response(execution, &redactor, response, now)
+            .map(|_| ())
     }
 }
 
-type Deliver = Box<dyn FnOnce(Outcome, Duration)>;
+type Deliver = Box<dyn FnOnce(Outcome, Duration, Option<ResponseCopy>)>;
 
 /// Um envio despachado à espera do desfecho, entregue uma única vez. Cancelar, fechar a
 /// aba ou excluir a requisição derruba a tarefa do envio no meio da espera; por isso,
@@ -82,38 +90,55 @@ pub struct Recording {
 }
 
 impl Recording {
-    pub fn new(deliver: impl FnOnce(Outcome, Duration) + 'static) -> Self {
+    pub fn new(deliver: impl FnOnce(Outcome, Duration, Option<ResponseCopy>) + 'static) -> Self {
         Self {
             deliver: Some(Box::new(deliver)),
             started: Instant::now(),
         }
     }
 
-    /// Sem `duration`, vale o tempo de espera.
-    pub fn finish(mut self, outcome: Outcome, duration: Option<Duration>) {
-        self.deliver(outcome, duration);
+    /// Entrega o desfecho, com a cópia da resposta recebida se houve uma. Sem `duration`, vale o
+    /// tempo de espera.
+    pub fn finish_with_response(
+        mut self,
+        outcome: Outcome,
+        duration: Option<Duration>,
+        response: Option<ResponseCopy>,
+    ) {
+        self.deliver(outcome, duration, response);
     }
 
-    fn deliver(&mut self, outcome: Outcome, duration: Option<Duration>) {
+    fn deliver(
+        &mut self,
+        outcome: Outcome,
+        duration: Option<Duration>,
+        response: Option<ResponseCopy>,
+    ) {
         if let Some(deliver) = self.deliver.take() {
-            deliver(outcome, duration.unwrap_or_else(|| self.started.elapsed()));
+            deliver(
+                outcome,
+                duration.unwrap_or_else(|| self.started.elapsed()),
+                response,
+            );
         }
     }
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        self.deliver(Outcome::Failure(ErrorKind::Cancelled), None);
+        self.deliver(Outcome::Failure(ErrorKind::Cancelled), None, None);
     }
 }
 
-/// Entradas e retenção lidas do arquivo.
+/// Entradas e configurações lidas do arquivo.
 #[derive(Default)]
 pub struct Listing {
     /// Sem filtro, de onde saem as opções de coleção e método.
     pub all: Vec<Entry>,
     pub shown: Vec<Entry>,
     pub retention: Retention,
+    /// Se as respostas são guardadas.
+    pub keep_responses: bool,
 }
 
 pub fn load_history(history: &History, filter: &Filter) -> Result<Listing, HistoryError> {
@@ -121,6 +146,7 @@ pub fn load_history(history: &History, filter: &Filter) -> Result<Listing, Histo
         all: history.list(&Filter::default())?,
         shown: history.list(filter)?,
         retention: history.retention()?,
+        keep_responses: history.keep_responses()?,
     })
 }
 
@@ -167,6 +193,40 @@ pub fn environment_warning(
         |(_, name)| format!("o ativo agora é \"{name}\""),
     );
     Some(format!("O envio original {sent}; {active}."))
+}
+
+/// A resposta guardada como se tivesse acabado de chegar, para a aba de revisão. Os tempos que o
+/// histórico não guarda (primeiro byte) saem zerados.
+pub fn saved_exchange(entry: &Entry, saved: SavedResponse) -> Exchange {
+    let content_type = saved
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.clone());
+    let version = match entry.http_version.as_deref() {
+        Some("HTTP/1.0") => HttpVersion::Http10,
+        Some("HTTP/1.1") => HttpVersion::Http11,
+        Some("HTTP/2") => HttpVersion::Http2,
+        _ => HttpVersion::Other,
+    };
+    // A URL guardada é a enviada, já limpa; se não der para ler, a resposta ainda aparece.
+    let final_url = url::Url::parse(&entry.url)
+        .or_else(|_| url::Url::parse("about:blank"))
+        .unwrap_or_else(|_| url::Url::parse("https://invalid.invalid/").expect("URL fixa"));
+    Exchange::from_http(HttpResponse {
+        status: saved.status,
+        reason: None,
+        version,
+        final_url,
+        redirects: Vec::new(),
+        headers: saved.headers,
+        body: saved.body.into_bytes(),
+        content_type,
+        timing: ResponseTiming {
+            ttfb: Duration::ZERO,
+            total: Duration::from_millis(entry.duration_ms),
+        },
+    })
 }
 
 /// FNV-1a: o nome do arquivo precisa ser o mesmo entre execuções e versões do Rust.

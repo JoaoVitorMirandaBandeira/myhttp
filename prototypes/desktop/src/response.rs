@@ -208,7 +208,15 @@ impl Workbench {
                         .as_ref()
                         .ok()
                         .map(|exchange| Duration::from_millis(exchange.duration_ms as u64));
-                    recording.finish(outcome, duration);
+                    // A cópia já vem cortada no limite do histórico, e só é gravada se a opção estiver ligada.
+                    let response = result.as_ref().ok().map(|exchange| {
+                        myhttp_history::ResponseCopy::new(
+                            exchange.status,
+                            &exchange.headers,
+                            exchange.body(),
+                        )
+                    });
+                    recording.finish_with_response(outcome, duration, response);
                 }
                 let exchange = result.map_err(|mut error| {
                     error.detail = redactor.redact_text(&error.detail);
