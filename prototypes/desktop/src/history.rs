@@ -3,17 +3,27 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use gpui_kit::{prelude::*, *};
-use myhttp_history::{Entry, ErrorFilter, Filter, History, HistoryError, Retention};
+use myhttp_history::{
+    BodyState, Entry, ErrorFilter, Filter, History, HistoryError, Retention, SavedResponse,
+};
 
 use crate::{
-    Draft, HttpMethod, Workbench, action, method_label,
+    Draft, HttpMethod, Workbench, action,
+    compare::{self, Body, Comparison, Mark, Side},
+    demo::Exchange,
+    method_label,
+    redaction::{Redactor, SentRequest},
+    response::ResponseState,
+    response_model::Prepared,
+    response_view::Inspection,
     store::{
         Dispatch, Edit, Listing, Recording, Screen, Snapshot, environment_warning, load_history,
-        prune_history,
+        prune_history, saved_exchange,
     },
     theme::*,
 };
@@ -21,8 +31,35 @@ use crate::{
 const DAY: u64 = 24 * 60 * 60;
 const MAX_ENTRIES: [usize; 3] = [100, 500, 2000];
 const MAX_DAYS: [u64; 3] = [7, 30, 90];
+/// Linhas diferentes mostradas no comparativo da barra lateral. O resto é contado, não desenhado.
+const MAX_SHOWN_CHANGES: usize = 300;
 const NO_DIRECTORY: &str =
     "Sem diretório de dados (XDG_DATA_HOME ou HOME): os envios não vão para o histórico.";
+/// Aparece com a opção ligada ou desligada: a pessoa precisa ver o aviso antes de ligar.
+const KEEP_WARNING: &str = "Guardar o corpo das respostas: ele pode ter dados sensíveis e fica em texto claro neste computador.";
+const KEEP_ON_NOTE: &str = "Ligada: até 512 KiB por resposta e 50 MiB no total; o mais antigo sai primeiro. Desligar não apaga o que já foi guardado: para apagar, use Apagar tudo ou o × de cada item.";
+const KEEP_OFF_NOTE: &str = "Desligada: os envios novos não guardam o corpo. O que já foi guardado continua até Apagar tudo ou o × de cada item.";
+
+/// O comparativo na tela e os itens que ele compara. Quando um deles sai do histórico, sai junto.
+pub struct Compared {
+    ids: [u64; 2],
+    result: Result<Shown, String>,
+}
+
+/// Uma comparação em andamento. Soltá-la cancela a tarefa.
+struct Comparing {
+    ids: [u64; 2],
+    _task: Task<()>,
+}
+
+/// O comparativo pronto para a tela: as datas das duas respostas e o resultado.
+pub struct Shown {
+    /// A mais antiga, que é `−` no relatório.
+    older: String,
+    /// A mais nova, que é `+`.
+    newer: String,
+    result: Comparison,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatusChoice {
@@ -133,6 +170,8 @@ struct Opened {
     warnings: Vec<String>,
     /// ID e nome do ambiente do envio.
     environment: Option<(String, String)>,
+    /// A resposta guardada que a aba recebeu, e a data do envio dela. Some quando um envio novo a substitui.
+    saved: Option<(Arc<Exchange>, String)>,
 }
 
 pub struct HistoryPanel {
@@ -148,6 +187,12 @@ pub struct HistoryPanel {
     loading: Option<Task<()>>,
     /// Pelo ID do rascunho da aba.
     opened: HashMap<String, Opened>,
+    /// Itens marcados para comparar, do mais antigo marcado ao mais novo. No máximo dois.
+    marked: Vec<u64>,
+    /// O último comparativo pedido, ou o erro de quem tentou.
+    comparison: Option<Compared>,
+    /// Substituir a comparação em andamento descarta a anterior, que já não vale.
+    comparing: Option<Comparing>,
 }
 
 impl HistoryPanel {
@@ -163,6 +208,9 @@ impl HistoryPanel {
             reading: Reading::Pending,
             loading: None,
             opened: HashMap::new(),
+            marked: Vec::new(),
+            comparison: None,
+            comparing: None,
         }
     }
 
@@ -175,6 +223,28 @@ impl HistoryPanel {
         self.write_error = None;
         self.read_error = None;
     }
+}
+
+/// Data do envio, no fuso local.
+fn local_date(entry: &Entry) -> String {
+    chrono::DateTime::<chrono::Local>::from(entry.at())
+        .format("%d/%m/%Y %H:%M:%S")
+        .to_string()
+}
+
+/// A resposta guardada pronta para a aba. A análise do corpo fica fora da thread da janela, por
+/// isso roda em segundo plano.
+fn saved_view(entry: &Entry, saved: SavedResponse) -> (Arc<Exchange>, Prepared) {
+    let exchange = saved_exchange(entry, saved);
+    let sent = SentRequest::recorded(&entry.method, &entry.url);
+    let redactor = Redactor::new(&[], &[]);
+    // `false`: o histórico não guarda a requisição GraphQL, então não há como dizer se a resposta é GraphQL.
+    let mut prepared = Prepared::new(&exchange, sent, &redactor, false);
+    // A URL final não foi guardada: a aba não mostra uma que não foi seguida.
+    prepared.final_url = None;
+    // Primeiro byte, cabeçalhos e corpo enviados não foram guardados: a aba diz isso em vez de mostrar valores.
+    prepared.from_history = true;
+    (Arc::new(exchange), prepared)
 }
 
 fn status_text(entry: &Entry) -> (String, u32) {
@@ -249,6 +319,137 @@ fn note(text: impl Into<SharedString>, color: u32) -> Div {
         .child(text.into())
 }
 
+/// O que o histórico diz do corpo de um envio, quando há algo a dizer.
+fn body_note(entry: &Entry) -> Option<&'static str> {
+    match entry.body? {
+        BodyState::Saved { .. } => Some("resposta guardada"),
+        BodyState::TooLarge => Some("corpo não guardado: maior que 512 KiB"),
+        BodyState::Binary => Some("corpo não guardado: binário"),
+        BodyState::Evicted => Some("corpo apagado pelo limite total"),
+        BodyState::Failed => Some("corpo não gravado: erro de E/S"),
+    }
+}
+
+/// Uma linha do comparativo. O sinal vem antes da cor: a diferença aparece também em tela sem cor.
+fn change_line(line: &compare::Line) -> Div {
+    let (sign, color) = match line.mark {
+        Mark::Removed => ("−", DANGER),
+        Mark::Added => ("+", SUCCESS),
+        Mark::Same => (" ", TEXT_MUTED),
+    };
+    div()
+        .w_full()
+        .px(px(6.))
+        .font_family(MONO)
+        .text_size(px(11.))
+        .text_color(rgb(color))
+        .child(format!("{sign} {}", line.text))
+}
+
+/// O comparativo como linhas da barra lateral. Mostra só as linhas que mudam, até um limite.
+fn comparison_rows(shown: &Shown) -> Vec<Div> {
+    let result = &shown.result;
+    let mut rows = vec![note(
+        format!(
+            "− é a mais antiga ({}) e + a mais nova ({}).",
+            shown.older, shown.newer
+        ),
+        TEXT_MUTED,
+    )];
+    rows.push(match result.status {
+        Some((old, new)) => note(format!("Status: {old} → {new}"), WARNING),
+        None => note("Status: igual.", TEXT_MUTED),
+    });
+    if result.headers.is_empty() {
+        rows.push(note("Cabeçalhos: iguais.", TEXT_MUTED));
+    } else {
+        rows.push(note("Cabeçalhos diferentes:", WARNING));
+        rows.extend(result.headers.iter().map(change_line));
+    }
+    if result.masked_headers > 0 {
+        rows.push(note(
+            format!(
+                "{} cabeçalho(s) mascarado(s) nos dois lados: não comparado(s).",
+                result.masked_headers
+            ),
+            TEXT_MUTED,
+        ));
+    }
+    match &result.body {
+        Body::Equal => rows.push(note("Corpo: igual.", TEXT_MUTED)),
+        Body::TooLarge => rows.push(note(
+            "Corpo grande demais para comparar linha a linha.",
+            WARNING,
+        )),
+        Body::Changed {
+            lines,
+            total,
+            clipped,
+        } => {
+            rows.push(note(
+                format!("Corpo: {total} linha(s) diferentes."),
+                WARNING,
+            ));
+            rows.extend(lines.iter().take(MAX_SHOWN_CHANGES).map(change_line));
+            if lines.len() > MAX_SHOWN_CHANGES {
+                rows.push(note(
+                    format!(
+                        "Mostrando as primeiras {MAX_SHOWN_CHANGES} de {} linhas diferentes.",
+                        lines.len()
+                    ),
+                    TEXT_MUTED,
+                ));
+            }
+            if *clipped {
+                rows.push(note(
+                    format!(
+                        "Passou de {} linhas diferentes: o resto ficou de fora.",
+                        compare::MAX_REPORT_LINES
+                    ),
+                    WARNING,
+                ));
+            }
+        }
+    }
+    rows.extend(
+        result
+            .notes
+            .iter()
+            .map(|text| note(text.clone(), TEXT_MUTED)),
+    );
+    rows
+}
+
+/// Lê as duas respostas guardadas e as compara. O erro vai para a tela como está.
+fn compare_saved(history: &History, older: &Entry, newer: &Entry) -> Result<Shown, String> {
+    let read = |entry: &Entry| {
+        history
+            .saved_response(entry.id)
+            .map_err(|error| format!("A comparação não foi feita. {error}"))?
+            .ok_or_else(|| {
+                "Um dos corpos não está mais guardado: a comparação não foi feita.".to_owned()
+            })
+    };
+    let (old, new) = (read(older)?, read(newer)?);
+    let result = compare::compare(
+        Side {
+            status: old.status,
+            headers: &old.headers,
+            body: &old.body,
+        },
+        Side {
+            status: new.status,
+            headers: &new.headers,
+            body: &new.body,
+        },
+    );
+    Ok(Shown {
+        older: local_date(older),
+        newer: local_date(newer),
+        result,
+    })
+}
+
 impl Workbench {
     /// ID no arquivo e nome do ambiente dado.
     fn environment_key(&self, environment: Option<usize>, cx: &App) -> Option<(String, String)> {
@@ -280,7 +481,7 @@ impl Workbench {
         cx: &AsyncApp,
     ) -> Recording {
         let app = cx.clone();
-        Recording::new(move |outcome, duration| {
+        Recording::new(move |outcome, duration, response| {
             // O desfecho pode vir do descarte da tarefa do envio: a gravação sai em outra.
             app.spawn(async move |cx| {
                 let _ = view.update(cx, |this, cx| {
@@ -292,6 +493,7 @@ impl Workbench {
                                 &dispatch,
                                 outcome,
                                 duration,
+                                response,
                                 SystemTime::now(),
                             )
                         },
@@ -341,6 +543,26 @@ impl Workbench {
             let _ = view.update(cx, |this, cx| {
                 match result {
                     Ok(listing) => {
+                        // Só fica marcado quem ainda tem corpo guardado: apagado, pela retenção ou pelo limite, sai.
+                        this.history.marked.retain(|id| {
+                            listing.all.iter().any(|entry| {
+                                entry.id == *id
+                                    && matches!(entry.body, Some(BodyState::Saved { .. }))
+                            })
+                        });
+                        // Um comparativo cujo item sumiu já não diz respeito à lista.
+                        let still_listed = |ids: &[u64; 2]| {
+                            ids.iter()
+                                .all(|id| listing.all.iter().any(|entry| entry.id == *id))
+                        };
+                        if this
+                            .history
+                            .comparison
+                            .as_ref()
+                            .is_some_and(|compared| !still_listed(&compared.ids))
+                        {
+                            this.history.comparison = None;
+                        }
                         this.history.listing = listing;
                         this.history.read_error = None;
                         this.history.reading = Reading::Done;
@@ -404,11 +626,16 @@ impl Workbench {
     fn apply_history(&mut self, confirmed: Confirm, cx: &mut Context<Self>) {
         self.history.confirm = None;
         match confirmed {
-            Confirm::Clear => self.write_history(
-                "O histórico não foi apagado.",
-                |history| history.clear(),
-                cx,
-            ),
+            Confirm::Clear => {
+                // Apagar tudo tira também o comparativo e a comparação em andamento.
+                self.history.comparison = None;
+                self.history.comparing = None;
+                self.write_history(
+                    "O histórico não foi apagado.",
+                    |history| history.clear(),
+                    cx,
+                )
+            }
             Confirm::Retention(retention) => self.write_history(
                 "A retenção não foi alterada.",
                 move |history| history.set_retention(retention, SystemTime::now()),
@@ -418,7 +645,83 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Marca ou desmarca um item para comparar. Com dois marcados, marcar outro tira o mais antigo.
+    fn toggle_mark(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(index) = self.history.marked.iter().position(|marked| *marked == id) {
+            self.history.marked.remove(index);
+        } else {
+            if self.history.marked.len() == 2 {
+                self.history.marked.remove(0);
+            }
+            self.history.marked.push(id);
+        }
+        cx.notify();
+    }
+
+    /// Compara os dois itens marcados, do mais antigo para o mais novo, em segundo plano.
+    fn compare_marked(&mut self, cx: &mut Context<Self>) {
+        let Some(history) = self.history.file.clone() else {
+            return;
+        };
+        let find = |id: u64| {
+            self.history
+                .listing
+                .all
+                .iter()
+                .find(|entry| entry.id == id)
+                .cloned()
+        };
+        let (Some(first), Some(second)) = (
+            self.history.marked.first().copied(),
+            self.history.marked.get(1).copied(),
+        ) else {
+            return;
+        };
+        let (Some(a), Some(b)) = (find(first), find(second)) else {
+            return;
+        };
+        let (older, newer) = if (a.at_ms, a.id) <= (b.at_ms, b.id) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let ids = [older.id, newer.id];
+        let task = cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { compare_saved(&history, &older, &newer) })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                this.history.comparison = Some(Compared { ids, result });
+                cx.notify();
+            });
+        });
+        self.history.comparing = Some(Comparing { ids, _task: task });
+        cx.notify();
+    }
+
+    /// Tira da tela o comparativo e a comparação em andamento de um item que saiu do histórico.
+    fn forget_comparisons_of(&mut self, id: u64) {
+        if self
+            .history
+            .comparison
+            .as_ref()
+            .is_some_and(|compared| compared.ids.contains(&id))
+        {
+            self.history.comparison = None;
+        }
+        if self
+            .history
+            .comparing
+            .as_ref()
+            .is_some_and(|comparing| comparing.ids.contains(&id))
+        {
+            self.history.comparing = None;
+        }
+    }
+
     fn remove_history_entry(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.forget_comparisons_of(id);
         self.write_history(
             "A entrada não foi apagada.",
             move |history| history.remove(id, SystemTime::now()).map(|_| ()),
@@ -426,7 +729,8 @@ impl Workbench {
         );
     }
 
-    /// Abre a entrada numa aba nova, para revisar. Nada é enviado.
+    /// Abre a entrada numa aba nova, para revisar. Nada é enviado. Se a resposta foi guardada, ela
+    /// aparece na aba; a resposta de outra aba não muda.
     fn open_history_entry(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self
             .history
@@ -434,10 +738,11 @@ impl Workbench {
             .shown
             .iter()
             .find(|entry| entry.id == id)
+            .cloned()
         else {
             return;
         };
-        let reopened = self.store.reopen_history(entry);
+        let reopened = self.store.reopen_history(&entry);
         let environment = entry
             .environment_id
             .clone()
@@ -447,15 +752,75 @@ impl Workbench {
         draft.collection_id = reopened.collection_id;
         // Sem a base, o que o formulário não mostra, como pasta e variáveis, se perderia.
         draft.base = Some(reopened.request);
+        let draft_id = draft.draft_id.clone();
         self.history.opened.insert(
-            draft.draft_id.clone(),
+            draft_id.clone(),
             Opened {
                 warnings: reopened.warnings,
                 environment,
+                saved: None,
             },
         );
         self.drafts.push(draft);
         self.select(index, cx);
+        if matches!(entry.body, Some(BodyState::Saved { .. })) {
+            self.show_saved_response(entry, draft_id, cx);
+        }
+    }
+
+    /// Lê a resposta guardada em segundo plano e a põe na aba, se ela ainda não tiver resposta.
+    fn show_saved_response(&mut self, entry: Entry, draft_id: String, cx: &mut Context<Self>) {
+        let Some(history) = self.history.file.clone() else {
+            return;
+        };
+        let saved_at = local_date(&entry);
+        cx.spawn(async move |view, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let saved = history.saved_response(entry.id)?;
+                    Ok::<_, HistoryError>(saved.map(|saved| saved_view(&entry, saved)))
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                let Some(index) = this
+                    .drafts
+                    .iter()
+                    .position(|draft| draft.draft_id == draft_id)
+                else {
+                    return;
+                };
+                match loaded {
+                    Ok(Some((exchange, prepared)))
+                        if matches!(this.drafts[index].response, ResponseState::Idle) =>
+                    {
+                        this.drafts[index].response = ResponseState::Complete(
+                            exchange.clone(),
+                            Box::new(Inspection::new(prepared)),
+                        );
+                        if let Some(opened) = this.history.opened.get_mut(&draft_id) {
+                            opened.saved = Some((exchange, saved_at));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        this.history.read_error =
+                            Some(format!("A resposta guardada não foi lida. {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Liga ou desliga o registro do corpo das respostas. Desligar não apaga nada.
+    fn toggle_keep_responses(&mut self, keep: bool, cx: &mut Context<Self>) {
+        self.write_history(
+            "A opção de guardar respostas não foi alterada.",
+            move |history| history.set_keep_responses(keep),
+            cx,
+        );
     }
 
     /// Avisos de uma aba aberta do histórico, um por linha, até ela ser salva.
@@ -478,9 +843,20 @@ impl Workbench {
                 .as_ref()
                 .map(|(id, name)| (id.as_str(), name.as_str())),
         );
+        // Só enquanto a aba ainda mostra a resposta guardada, e não uma de um envio novo.
+        let saved = opened
+            .saved
+            .as_ref()
+            .filter(|(exchange, _)| {
+                matches!(&draft.response, ResponseState::Complete(current, _) if Arc::ptr_eq(current, exchange))
+            })
+            .map(|(_, date)| {
+                format!("Resposta guardada em {date}, de um envio anterior. Nada foi enviado.")
+            });
         std::iter::once("Cópia do histórico: revise antes de enviar.".to_owned())
             .chain(opened.warnings.iter().cloned())
             .chain(environment)
+            .chain(saved)
             .collect()
     }
 
@@ -662,6 +1038,7 @@ impl Workbench {
             .children(pending.then(|| note("Carregando…", TEXT_MUTED)))
             .child(entries)
             .child(ages)
+            .child(self.keep_responses_row(pending, cx))
             .child(
                 div().flex().px(px(6.)).child(
                     chip("history-clear", "Apagar tudo", false)
@@ -675,12 +1052,124 @@ impl Workbench {
             .children(confirmation)
     }
 
+    /// A opção de guardar o corpo das respostas, junto da retenção, com o aviso ao lado.
+    fn keep_responses_row(&self, pending: bool, cx: &Context<Self>) -> Div {
+        let keep = self.history.listing.keep_responses;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px(px(6.))
+            .child(
+                div().flex().flex_wrap().child(
+                    chip(
+                        "history-keep-responses",
+                        if keep {
+                            "Guardar respostas: ligado"
+                        } else {
+                            "Guardar respostas: desligado"
+                        },
+                        keep,
+                    )
+                    .disabled(pending)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.toggle_keep_responses(!keep, cx)),
+                    ),
+                ),
+            )
+            .child(note(KEEP_WARNING, WARNING))
+            .child(note(
+                if keep { KEEP_ON_NOTE } else { KEEP_OFF_NOTE },
+                TEXT_MUTED,
+            ))
+    }
+
+    /// Os dois itens marcados e o botão que compara.
+    fn compare_row(&self, cx: &Context<Self>) -> Div {
+        let marked = self.history.marked.len();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px(px(6.))
+            .child(note(
+                format!("Marcados para comparar: {marked} de 2"),
+                TEXT_MUTED,
+            ))
+            .child(
+                chip("history-compare", "Comparar", false)
+                    .disabled(marked != 2)
+                    .on_click(cx.listener(|this, _, _, cx| this.compare_marked(cx))),
+            )
+    }
+
+    /// O último comparativo, com `−` para a resposta mais antiga e `+` para a mais nova, além das cores.
+    fn comparison_view(&self, cx: &Context<Self>) -> Option<Div> {
+        let compared = self.history.comparison.as_ref()?;
+        let rows: Vec<Div> = match &compared.result {
+            Err(error) => vec![note(error.clone(), DANGER)],
+            Ok(shown) => comparison_rows(shown),
+        };
+        // O Fechar fica no título, para ser alcançável sem rolar a lista que o comparativo empurra.
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px(px(6.))
+                .py_1()
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(12.))
+                                .child("Comparação"),
+                        )
+                        .child(chip("history-compare-close", "Fechar", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.history.comparison = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .children(rows),
+        )
+    }
+
     fn history_row(&self, entry: &Entry, cx: &Context<Self>) -> Div {
         let id = entry.id;
         let (status, color) = status_text(entry);
         let moment = chrono::DateTime::<chrono::Local>::from(entry.at()).format("%d/%m %H:%M:%S");
         let environment = entry.environment_name.as_deref().unwrap_or("Sem ambiente");
-        let details = format!("{moment} · {} ms · {environment}", entry.duration_ms);
+        let stored = body_note(entry).map_or_else(String::new, |note| format!(" · {note}"));
+        let details = format!(
+            "{moment} · {} ms · {environment}{stored}",
+            entry.duration_ms
+        );
+        let marked = self.history.marked.contains(&id);
+        // Só quem tem corpo guardado pode ser comparado.
+        let mark = matches!(entry.body, Some(BodyState::Saved { .. })).then(|| {
+            action(("history-mark", id as usize))
+                .accessibility_label(format!(
+                    "{} para comparar: {}",
+                    if marked { "Desmarcar" } else { "Marcar" },
+                    entry.request_name
+                ))
+                .flex_none()
+                .px_1()
+                .text_size(px(11.))
+                .when(marked, |button| button.text_color(rgb(ACCENT)))
+                .child(if marked { "Desmarcar" } else { "Marcar" })
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_mark(id, cx)))
+        });
         let method = HttpMethod::parse(&entry.method)
             .unwrap_or_else(|_| HttpMethod(SharedString::new_static("GET")));
         let open = action(("history-open", id as usize))
@@ -731,14 +1220,19 @@ impl Workbench {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.open_history_entry(id, window, cx)),
             );
-        div().flex().items_center().child(open).child(
-            action(("history-remove", id as usize))
-                .size(px(22.))
-                .flex_none()
-                .child("×")
-                .accessibility_label(format!("Apagar do histórico: {}", entry.request_name))
-                .on_click(cx.listener(move |this, _, _, cx| this.remove_history_entry(id, cx))),
-        )
+        div()
+            .flex()
+            .items_center()
+            .child(open)
+            .children(mark)
+            .child(
+                action(("history-remove", id as usize))
+                    .size(px(22.))
+                    .flex_none()
+                    .child("×")
+                    .accessibility_label(format!("Apagar do histórico: {}", entry.request_name))
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_history_entry(id, cx))),
+            )
     }
 
     pub fn history_list(&self, cx: &Context<Self>) -> Div {
@@ -757,6 +1251,8 @@ impl Workbench {
         list.children(history.error().map(|error| note(error.to_owned(), DANGER)))
             .child(self.history_filters(cx))
             .child(self.history_retention(cx))
+            .child(self.compare_row(cx))
+            .children(self.comparison_view(cx))
             .children(empty.map(|text| note(text, TEXT_MUTED)))
             .children(
                 history

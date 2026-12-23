@@ -241,7 +241,15 @@ impl Workbench {
                                 .as_ref()
                                 .ok()
                                 .map(|exchange| Duration::from_millis(exchange.duration_ms as u64));
-                            recording.finish(outcome, duration);
+                            // A cópia já vem cortada no limite do histórico, e só é gravada se a opção estiver ligada.
+                            let response = result.as_ref().ok().map(|exchange| {
+                                myhttp_history::ResponseCopy::new(
+                                    exchange.status,
+                                    &exchange.headers,
+                                    exchange.body(),
+                                )
+                            });
+                            recording.finish_with_response(outcome, duration, response);
                         }
                         let exchange = result.map_err(|mut error| {
                             error.detail = redactor.redact_text(&error.detail);
@@ -274,15 +282,17 @@ impl Workbench {
                             })
                             .await;
                         let ended = error.map(|error| redactor.redact_text(error.message()));
-                        // Os bytes do histórico são os da rede; a duração conta do envio ao fim.
+                        // Os bytes do histórico são os da rede; a duração conta do envio ao fim. O texto do
+                        // stream não é guardado: pode estar incompleto.
                         if let Some(recording) = recording {
-                            recording.finish(
+                            recording.finish_with_response(
                                 Outcome::Response {
                                     status: head.status,
                                     version: head.version,
                                     size: received_bytes,
                                 },
                                 Some(total),
+                                None,
                             );
                         }
                         let exchange = cx

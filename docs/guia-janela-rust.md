@@ -209,8 +209,11 @@ Ao importar do Postman, coleções, pastas e requisições entram, mas os **scri
 - Filtros por **Coleção**, **Método** e **Status** (**2xx**, **3xx**, **4xx**, **5xx** ou **Falha**). Eles se combinam.
 - **Guardar até**: 100, 500 (padrão) ou 2000 envios. **Por**: 7, 30 (padrão) ou 90 dias. Reduzir qualquer um pede confirmação, porque apaga o que passar do limite. Os botões esperam a primeira leitura do histórico.
 - **Apagar tudo** pede confirmação. O **×** ao lado de um item apaga só ele.
-- Clicar em um item abre uma **cópia** da requisição em aba nova, para revisar. Nada é enviado nem salvo. A aba avisa **Cópia do histórico: revise antes de enviar.** e diz se o ambiente ativo é outro.
-- Corpos e respostas não são guardados. Credenciais com nome conhecido, como token ou senha, são retiradas antes de gravar. Um valor literal sob nome comum pode ficar gravado, se a janela não o conhecer como segredo.
+- Clicar em um item abre uma **cópia** da requisição em aba nova, para revisar. Nada é enviado nem salvo. A aba avisa **Cópia do histórico: revise antes de enviar.** e diz se o ambiente ativo é outro. Se a resposta foi guardada, ela aparece nessa aba, com o aviso **Resposta guardada em** e a data do envio. A resposta da aba atual não muda.
+- **Guardar respostas** fica junto da retenção e vem desligada. Ligada, guarda o corpo de cada resposta, até 512 KiB por resposta e 50 MiB no total; o aviso ao lado diz que o corpo pode ter dados sensíveis e fica em texto claro neste computador. Desligar não apaga o que já foi guardado: para apagar, use **Apagar tudo** ou o **×** de cada item.
+- **Marcar** um item com resposta guardada e marcar outro, depois **Comparar**, mostra as diferenças de status, cabeçalhos e corpo. `−` é a resposta mais antiga e `+` a mais nova. Em JSON, a formatação não conta, mas a ordem das chaves conta e os números são comparados como escritos. Cabeçalhos mascarados nos dois lados não são comparados.
+- Numa resposta reaberta do histórico, **Detalhes** mostra o primeiro byte como 0 ms e não traz os cabeçalhos nem o corpo enviados: o histórico não guarda esses dados.
+- Credenciais com nome conhecido, como token ou senha, são retiradas antes de gravar. Um valor literal sob nome comum pode ficar gravado, se a janela não o conhecer como segredo.
 
 ## Resposta
 

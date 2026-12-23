@@ -14,6 +14,62 @@ use super::{
     *,
 };
 
+#[test]
+fn a_resposta_guardada_volta_com_status_cabecalhos_e_corpo() {
+    let dir = TempDir::new();
+    let history = History::new(dir.file());
+    history.set_keep_responses(true).unwrap();
+    let collection: myhttp_core::Collection = serde_json::from_value(serde_json::json!({
+        "id": "c", "name": "API", "requests": [], "variables": {}
+    }))
+    .unwrap();
+    let request: myhttp_core::Request = serde_json::from_value(serde_json::json!({
+        "id": "r", "name": "Listar", "method": "GET", "url": "https://example.invalid/a",
+        "headers": "", "params": "", "body_type": "Nenhum", "body": "",
+        "auth_type": "Herdar", "auth_name": "", "auth_value": "", "folder": ""
+    }))
+    .unwrap();
+    let now = SystemTime::now();
+    let headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+    history
+        .record_with_response(
+            myhttp_history::Execution {
+                collection: &collection,
+                request: &request,
+                environment: None,
+                url: &request.url,
+                sent_at: now,
+                outcome: Outcome::Response {
+                    status: 201,
+                    version: HttpVersion::Http11,
+                    size: 8,
+                },
+                duration: Duration::from_millis(9),
+            },
+            &myhttp_history::Redactor::default(),
+            Some(myhttp_history::ResponseCopy::new(
+                201,
+                &headers,
+                b"{\"id\":7}",
+            )),
+            now,
+        )
+        .unwrap();
+
+    let entry = history.list(&Filter::default()).unwrap().remove(0);
+    let saved = history.saved_response(entry.id).unwrap().unwrap();
+    let exchange = crate::store::saved_exchange(&entry, saved);
+    assert_eq!(exchange.status, 201);
+    assert_eq!(exchange.body(), b"{\"id\":7}");
+    assert_eq!(exchange.http_version, "HTTP/1.1");
+    assert_eq!(exchange.duration_ms, 9);
+    assert!(exchange.is_json);
+    assert_eq!(
+        exchange.transport.final_url.as_str(),
+        "https://example.invalid/a"
+    );
+}
+
 const SECRETS_IN_PLAIN_TEXT: [&str; 4] = [
     "valor-secreto",
     "chave-da-pasta",
@@ -83,6 +139,7 @@ fn record(store: &Store, history: &History, outcome: Outcome) {
             &dispatch,
             outcome,
             Duration::from_millis(12),
+            None,
             SystemTime::now(),
         )
         .unwrap();
@@ -171,6 +228,7 @@ fn a_vault_value_in_the_path_never_reaches_the_history_file() {
                     &dispatch,
                     OK,
                     Duration::from_millis(12),
+                    None,
                     SystemTime::now(),
                 )
                 .unwrap();
@@ -228,9 +286,9 @@ fn a_recording_delivers_once_and_counts_as_cancelled_when_dropped() {
     let delivered = Rc::new(RefCell::new(Vec::new()));
     let recording = || {
         let delivered = delivered.clone();
-        Recording::new(move |outcome, duration| delivered.borrow_mut().push((outcome, duration)))
+        Recording::new(move |outcome, duration, _| delivered.borrow_mut().push((outcome, duration)))
     };
-    recording().finish(OK, Some(Duration::from_millis(7)));
+    recording().finish_with_response(OK, Some(Duration::from_millis(7)), None);
     assert_eq!(*delivered.borrow(), [(OK, Duration::from_millis(7))]);
 
     delivered.borrow_mut().clear();

@@ -29,6 +29,7 @@ mod vault;
 pub use drafts::{DraftState, Edit, new_id};
 pub use history::{
     Dispatch, Listing, Recording, Snapshot, environment_warning, load_history, prune_history,
+    saved_exchange,
 };
 pub use import::{Import, Summary, read_import, read_import_folder};
 pub use oauth::{FlowKind, Profile};

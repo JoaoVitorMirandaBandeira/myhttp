@@ -12,6 +12,7 @@ use myhttp_secrets::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::body::BodyState;
 use crate::{Execution, HistoryError, Outcome};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -38,6 +39,10 @@ pub struct Entry {
     /// Tamanho da resposta, em bytes.
     pub size: Option<u64>,
     pub http_version: Option<String>,
+    /// Estado do corpo da resposta. Ausente se não houve resposta, a opção estava desligada ou a
+    /// entrada é de antes deste campo.
+    #[serde(default)]
+    pub body: Option<BodyState>,
     /// A requisição tinha um corpo, que não é guardado.
     pub body_omitted: bool,
     /// Algo além do corpo foi retirado ou mascarado na cópia.
@@ -187,6 +192,7 @@ impl Entry {
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
             size,
             http_version: version.map(str::to_owned),
+            body: None,
             body_omitted: !request.body.is_empty() || request.graphql.is_some(),
             redacted: copy != original || !request.extra.is_empty(),
             request: copy,
