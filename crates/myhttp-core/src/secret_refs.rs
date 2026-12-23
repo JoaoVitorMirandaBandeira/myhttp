@@ -15,7 +15,9 @@ use crate::import::{
     FOLDER_SEP, FieldKind, ImportIssue, ImportNote, ImportedItem, NoteScope, join_path, safe_label,
 };
 use crate::pairs::read_pair_lines;
-use crate::workspace::{BodyType, Collection, Environment, Request, Variables};
+use crate::workspace::{
+    BodyType, Collection, Environment, Request, Upload, UploadField, Variables,
+};
 
 /// Prefixo padrão das referências persistidas em vez de segredos em texto claro.
 pub const SECRET_REF_PREFIX: &str = "myhttp-secret://";
@@ -126,6 +128,44 @@ pub(crate) fn strip_request(request: &mut Request) -> Removed {
         removed.add(FieldKind::FormFields, strip_pairs(&mut request.body, '='));
     } else {
         removed.add(FieldKind::Body, strip_references(&mut request.body));
+    }
+    if let Some(Upload::Multipart { fields }) = &mut request.upload {
+        let mut count = 0;
+        fields.retain_mut(|field| {
+            let name = match field {
+                UploadField::Text { name, value } => {
+                    count += strip_references(value);
+                    name
+                }
+                UploadField::File {
+                    name,
+                    path,
+                    file_name,
+                    content_type,
+                } => {
+                    // Tirar só a referência do caminho poderia selecionar outro arquivo.
+                    if REFERENCE.is_match(path) {
+                        count += 1;
+                        return false;
+                    }
+                    for option in [file_name, content_type] {
+                        if let Some(text) = option {
+                            count += strip_references(text);
+                            if text.is_empty() {
+                                *option = None;
+                            }
+                        }
+                    }
+                    name
+                }
+            };
+            count += strip_references(name);
+            !name.trim().is_empty()
+        });
+        removed.add(FieldKind::FormFields, count);
+        if fields.is_empty() {
+            request.upload = None;
+        }
     }
     removed.add(
         FieldKind::Variables,
