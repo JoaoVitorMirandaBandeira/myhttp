@@ -296,6 +296,44 @@ fn multipart_da_tela_resolve_variaveis_e_valida_o_arquivo() {
 }
 
 #[test]
+fn caminho_relativo_do_multipart_sai_relativo_com_aviso() {
+    let (_dir, store) = plain();
+    let mut form = form_at(&store, 0, 0);
+    form.body_kind = BodyKind::FormData;
+    // `Cargo.toml` existe na pasta do pacote, de onde o `cargo test` roda.
+    form.multipart = vec![MultipartRow::file("foto", "Cargo.toml", "", "")];
+    let copied = copy(&store, form);
+    assert!(copied.command.contains("Cargo.toml"), "{}", copied.command);
+    assert_eq!(copied.warnings.len(), 1, "{:?}", copied.warnings);
+    assert!(has(&copied.warnings, "relativo"), "{:?}", copied.warnings);
+}
+
+#[test]
+fn arquivo_salvo_fica_fora_do_comando_com_aviso() {
+    let (_dir, store) = plain();
+    let mut request = store.workspace().collections[0].requests[0].clone();
+    request.method = "PUT".into();
+    request.body_type = BodyType::None;
+    request.body.clear();
+    request.upload = Some(Upload::File {
+        path: format!("/tmp/{SECRET}.bin"),
+    });
+    let mut edit = edit(Some((0, 0)), form_from_request(&request));
+    edit.base = Some(request);
+    let copied = copy_with(&store, edit, &screen(&store), |_| {
+        Ok(SecretValue::new("valor-do-cofre"))
+    })
+    .expect("cópia");
+    assert_eq!(copied.warnings.len(), 1, "{:?}", copied.warnings);
+    assert!(has(&copied.warnings, "ficou fora do comando"));
+    assert!(!copied.command.contains(SECRET), "{}", copied.command);
+    assert!(!copied.command.contains("--data-raw"), "{}", copied.command);
+    let imported = import_curl(&copied.command).unwrap();
+    assert_eq!(imported.request.method, "PUT");
+    assert!(imported.request.upload.is_none());
+}
+
+#[test]
 fn inherited_authentication_enters_the_command_or_blocks_the_copy() {
     let dir = TempDir::new();
     let mut value = document();

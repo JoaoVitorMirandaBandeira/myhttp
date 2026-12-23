@@ -420,12 +420,40 @@ fn multipart_preserva_ordem_e_valores_no_shell_e_na_importacao() {
         ]
     );
     let imported = import_curl(&copied.command).unwrap();
-    assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+    // O caminho `pasta/...` é relativo: só ele gera aviso, sem citar o caminho.
+    assert_eq!(imported.warnings.len(), 1, "{:?}", imported.warnings);
+    assert!(imported.warnings[0].contains("relativo"));
     assert_eq!(imported.request.method, "POST");
     assert_eq!(
         workspace(imported.request).prepare_upload("r").unwrap().1,
         Some(fields)
     );
+}
+
+#[test]
+fn corpo_arquivo_nao_e_copiado() {
+    let prepared = prepare(request());
+    let upload = PreparedUpload::File(format!("/tmp/{SECRET}.bin").into());
+    assert_eq!(
+        copy_as_curl(&prepared, Some(&upload)),
+        Err(CurlCopyError::File)
+    );
+    let error = copy_as_curl(&prepared, Some(&upload)).unwrap_err();
+    assert!(!error.to_string().contains(SECRET), "{error}");
+}
+
+#[test]
+fn nome_de_arquivo_vazio_falha_sem_expor_valores() {
+    let prepared = prepare(request());
+    let upload = PreparedUpload::Multipart(vec![PreparedField::File {
+        name: SECRET.into(),
+        path: "foto.png".into(),
+        file_name: Some(String::new()),
+        content_type: None,
+    }]);
+    let error = copy_as_curl(&prepared, Some(&upload)).unwrap_err();
+    assert_eq!(error, CurlCopyError::FileName);
+    assert!(!error.to_string().contains(SECRET), "{error}");
 }
 
 #[test]

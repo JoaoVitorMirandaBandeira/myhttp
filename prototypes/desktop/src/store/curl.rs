@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use myhttp_core::PreparedUpload;
+use myhttp_core::{PreparedField, PreparedUpload};
 use myhttp_secrets::{SecretError, SecretRef, SecretValue, copy_as_curl};
 
 use super::{Edit, Screen, Store, vault::Outgoing};
@@ -12,7 +12,7 @@ use crate::{body::BodyKind, demo::SendError};
 #[derive(Clone, PartialEq, Eq)]
 pub struct Copied {
     pub command: String,
-    /// O que ficou fora do comando, sem nenhum valor.
+    /// O que ficou fora do comando ou mudou nele, sem nenhum valor.
     pub warnings: Vec<String>,
 }
 
@@ -63,6 +63,17 @@ impl Store {
     }
 }
 
+/// Um arquivo do Multipart com caminho relativo sai assim no comando, e o terminal o resolve
+/// pela própria pasta. Os caminhos já têm as variáveis resolvidas.
+fn relative_upload_path(upload: Option<&PreparedUpload>) -> bool {
+    let Some(PreparedUpload::Multipart(fields)) = upload else {
+        return false;
+    };
+    fields
+        .iter()
+        .any(|field| matches!(field, PreparedField::File { path, .. } if path.is_relative()))
+}
+
 impl CurlOutgoing {
     /// Prepara como o envio, resolve o cofre pela função dada e gera o comando.
     pub fn copy(
@@ -74,6 +85,12 @@ impl CurlOutgoing {
         if matches!(&prepared.upload, Some(PreparedUpload::Multipart(fields)) if fields.is_empty())
         {
             warnings.push("O corpo Multipart sem campos ficou fora do comando.".into());
+        }
+        if relative_upload_path(prepared.upload.as_ref()) {
+            warnings.push(
+                "Caminho relativo: o cURL copiado o lê pela pasta do terminal, não pela do app."
+                    .into(),
+            );
         }
         let copied = copy_as_curl(&prepared.request, prepared.upload.as_ref())
             .map_err(|error| error.to_string())?;

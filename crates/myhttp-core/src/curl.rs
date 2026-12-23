@@ -1,7 +1,7 @@
 //! Importação de uma linha cURL. O texto é apenas analisado: nenhum shell, processo ou
 //! arquivo é usado, e os avisos e erros citam somente nomes de flags, nunca valores.
 
-use std::sync::LazyLock;
+use std::{path::Path, sync::LazyLock};
 
 use http::Method;
 use regex::Regex;
@@ -713,6 +713,8 @@ struct Options {
     headers: Vec<(String, HeaderArg)>,
     data: Option<String>,
     multipart: Vec<UploadField>,
+    /// Houve `-F`, `--form` ou `--form-string`, mesmo que nenhum campo tenha sido aceito.
+    form_seen: bool,
     json: bool,
     get: bool,
     head: bool,
@@ -807,7 +809,13 @@ impl Options {
                 .split_once('=')
                 .filter(|(k, _)| !k.contains([';', ',']))
             else {
-                return self.warn(invalid());
+                // Sem `=`, o modificador não muda o envio: o arquivo fica e só ele é pulado.
+                let end = modifier.find([';', ',']).unwrap_or(modifier.len());
+                self.warn(format!(
+                    "{flag}: modificador de arquivo sem valor ignorado."
+                ));
+                rest = &modifier[end..];
+                continue;
             };
             let key = key.trim();
             let (value, tail) = if key.eq_ignore_ascii_case("type") && !value.starts_with('"') {
@@ -835,6 +843,13 @@ impl Options {
         }
         if !rest.is_empty() {
             return self.warn(invalid());
+        }
+        // Só uma variável no início pode tornar o caminho absoluto. Sem ela, o app lê o arquivo
+        // pela própria pasta.
+        if !path.starts_with("{{") && Path::new(&path).is_relative() {
+            self.warn(format!(
+                "{flag}: caminho relativo é resolvido pela pasta do app, não pela do terminal."
+            ));
         }
         self.multipart.push(UploadField::File {
             name,
@@ -922,6 +937,7 @@ impl Options {
             }
             "form" | "form-string" => {
                 self.implied_method = Some("POST");
+                self.form_seen = true;
                 self.add_form(flag, &value, name == "form-string");
             }
             "upload-file" => {
@@ -1118,7 +1134,12 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
     if !options.globoff && URL_GLOB.is_match(&URL_ESCAPE.replace_all(&address, "_")) {
         options.warn("O padrão de curinga na URL não foi expandido.".into());
     }
-    let multipart = !options.multipart.is_empty();
+    // Vale mesmo sem campo aceito: o cabeçalho e o corpo do comando seguem o `-F`.
+    let multipart = options.form_seen;
+    if multipart && options.multipart.is_empty() {
+        options
+            .warn("Os campos -F foram todos ignorados; o corpo multipart ficou sem campos.".into());
+    }
     let body = if options.get {
         if let Some(data) = options.data.take() {
             if multipart {
@@ -1128,6 +1149,7 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
         }
         None
     } else if multipart && options.data.is_some() {
+        // O corpo multipart prevalece também quando nenhum campo foi aceito.
         options.warn(
             "O corpo multipart prevalece. Os dados de -d/--data ou equivalentes foram ignorados."
                 .into(),
@@ -1382,6 +1404,11 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
         extra: Default::default(),
     };
     let mut fields: Vec<_> = strip_request(&mut request).fields().collect();
+    // Um `-F` sem campo continua multipart. Campos tirados por referência de segredo somem
+    // por inteiro, como antes, e não contam aqui.
+    if multipart && request.upload.is_none() && !fields.contains(&FieldKind::FormFields) {
+        request.upload = Some(Upload::Multipart { fields: Vec::new() });
+    }
     if user_reference && !fields.contains(&FieldKind::Auth) {
         fields.insert(0, FieldKind::Auth);
     }
