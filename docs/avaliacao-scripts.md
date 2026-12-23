@@ -12,8 +12,9 @@ Documento de decisão: nenhum código foi alterado e nenhum teste foi executado.
 
 ## O que o myhttp faz hoje
 
-- **Postman:** qualquer `event` não vazio gera o aviso "Scripts não são importados nem executados", em coleções e pastas (`crates/myhttp-core/src/import.rs:275-276`) e em requisições (`:438-439`). O aviso sai mesmo sem código: `"listen": "prerequest"` vazio já conta (`crates/myhttp-core/tests/import.rs:151`). O texto do script nunca entra no workspace (`tests/import.rs:596-615`).
-- **Insomnia:** só `preRequestScript` e `afterResponseScript` não vazios geram o aviso (`crates/myhttp-core/src/insomnia.rs:442-450`).
+- **Postman:** em coleções e pastas, código de `event` gera o aviso "Scripts não são importados nem executados" e não é guardado (`crates/myhttp-core/src/import.rs`, `read_group_scope`). Em requisições, o código de `prerequest` e `test` vai para `script_before` e `script_after` comentado, linha a linha com `//`, e o aviso "Scripts importados desativados, como comentário" pede a reescrita. `event` vazio ou desativado não gera aviso.
+- **Insomnia:** `preRequestScript` e `afterResponseScript` da requisição seguem o mesmo caminho, comentados (`crates/myhttp-core/src/insomnia.rs`). Em pastas, só o aviso. Texto só de espaços não conta.
+- **Exportação para Insomnia:** requisição com script sai com o aviso `ExportLoss::Scripts`, porque o myhttp ainda não exporta scripts.
 - **Nos dois importadores** o aviso não diz se o script é pré ou pós-requisição.
 - **Janela:** a confirmação de importação mostra os avisos (`prototypes/desktop/src/import.rs:311`). Só parte deles é desenhada; o resto é contado (`:15`). Não executa nada.
 - **Execução:** asserções e extrações existem só em `myhttp-engine run` (`docs/execucao-de-colecoes.md:3, 16-17`). `send` não tem asserções. O plano é um arquivo separado do workspace (`crates/myhttp-runner/src/plan.rs:12-24`) e a importação não o gera. Hoje a conversão é manual.

@@ -372,6 +372,39 @@ fn credenciais_e_corpo_nao_chegam_ao_arquivo() {
 }
 
 #[test]
+fn scripts_do_not_reach_the_history_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.json");
+    let history = History::new(&path);
+    let collection = collection("c", json!({}));
+    let mut request = request(json!({"url": "https://example.invalid/a"}));
+    request.script_before = "// sintetico-script-antes".to_owned();
+    request.script_after = "// sintetico-script-depois".to_owned();
+
+    history
+        .record(
+            Execution {
+                collection: &collection,
+                request: &request,
+                environment: None,
+                url: &request.url,
+                sent_at: at(1),
+                outcome: response(200),
+                duration: Duration::ZERO,
+            },
+            &Redactor::default(),
+            at(1),
+        )
+        .unwrap();
+
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("sintetico-script"), "{raw}");
+    let draft = entries(&history).remove(0).draft();
+    assert!(draft.script_before.is_empty());
+    assert!(draft.script_after.is_empty());
+}
+
+#[test]
 fn sobra_de_usuario_sai_e_nome_de_api_key_fica() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("h.json");

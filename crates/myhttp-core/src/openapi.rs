@@ -995,6 +995,8 @@ impl<'a> Importer<'a> {
             auth_value: String::new(),
             folder: String::new(),
             variables: Default::default(),
+            script_before: String::new(),
+            script_after: String::new(),
             extra: Default::default(),
         };
         if let Some(auth) = auth {

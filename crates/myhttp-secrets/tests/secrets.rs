@@ -9,6 +9,23 @@ use myhttp_secrets::{
 use serde_json::json;
 
 #[test]
+fn export_keeps_script_text_as_written() {
+    let doc = json!({"collections": [{"id": "c", "requests": [{
+        "id": "r", "url": "https://example.invalid/a", "folder": "",
+        "script_before": "// antes\n// fetch('https://example.invalid/a')",
+        "script_after": "// depois"
+    }]}]});
+
+    let sanitized = sanitize_workspace_for_export(&doc);
+    let request = &sanitized.document["collections"][0]["requests"][0];
+    assert_eq!(
+        request["script_before"],
+        "// antes\n// fetch('https://example.invalid/a')"
+    );
+    assert_eq!(request["script_after"], "// depois");
+}
+
+#[test]
 fn delete_remove_do_cofre_e_da_sessao_ou_nao_remove_nada() {
     let store = MemorySecretStore::new();
     store.set("item", "item", &SecretValue::new("a")).unwrap();

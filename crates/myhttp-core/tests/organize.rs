@@ -22,7 +22,35 @@ fn req(id: &str, name: &str, folder: &str) -> Request {
         auth_name: String::new(),
         auth_value: String::new(),
         folder: folder.into(),
+        script_before: String::new(),
+        script_after: String::new(),
         extra: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn duplicating_and_moving_a_request_keep_its_scripts() {
+    let mut request = req("r1", "R1", "A");
+    request.script_before = "// antes".to_owned();
+    request.script_after = "// depois".to_owned();
+    let mut workspace = Workspace {
+        collections: vec![Collection {
+            requests: vec![request],
+            ..col()
+        }],
+        ..Workspace::default()
+    };
+
+    let copy = workspace.duplicate_request("r1").unwrap();
+    workspace.move_request("r1", "c1", "A / B", None).unwrap();
+    for id in ["r1", copy.as_str()] {
+        let found = workspace.collections[0]
+            .requests
+            .iter()
+            .find(|request| request.id == id)
+            .unwrap();
+        assert_eq!(found.script_before, "// antes", "{id}");
+        assert_eq!(found.script_after, "// depois", "{id}");
     }
 }
 

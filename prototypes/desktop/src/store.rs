@@ -183,6 +183,10 @@ pub struct Form {
     pub auth_name: String,
     /// Senha do Basic ou valor da API key.
     pub auth_value: String,
+    /// Script antes do envio, como está no arquivo. Ainda não há editor: a janela só o devolve.
+    pub script_before: String,
+    /// Script depois da resposta, como está no arquivo.
+    pub script_after: String,
 }
 
 impl Form {
@@ -470,6 +474,8 @@ pub fn new_request() -> Request {
         auth_value: String::new(),
         folder: String::new(),
         variables: BTreeMap::new(),
+        script_before: String::new(),
+        script_after: String::new(),
         extra: BTreeMap::new(),
     }
 }
@@ -537,6 +543,8 @@ pub fn form_from_request(request: &Request) -> Form {
         token: auth.token,
         auth_name: auth.name,
         auth_value: auth.value,
+        script_before: request.script_before.clone(),
+        script_after: request.script_after.clone(),
     }
 }
 
@@ -797,6 +805,9 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
             set_descriptions(&mut request, list, new);
         }
     }
+    // Sem a cópia da original, uma aba que não parte dela perderia os scripts da janela.
+    request.script_before.clone_from(&form.script_before);
+    request.script_after.clone_from(&form.script_after);
     Ok(request)
 }
 
