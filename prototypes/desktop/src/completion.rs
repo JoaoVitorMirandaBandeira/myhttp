@@ -398,6 +398,26 @@ impl OpenCompletion {
 pub struct CompletionState {
     open: Option<OpenCompletion>,
     scroll: ScrollHandle,
+    /// Editor de scripts, texto e cursor logo depois de uma escolha. A troca emite `Change`, que é
+    /// o eco dela e não deve reabrir a lista.
+    accepted: Option<(EntityId, String, usize)>,
+}
+
+/// Diz se a mudança é o eco da escolha guardada: mesmo alvo, texto e cursor. O eco pode vir mais
+/// de uma vez, então só uma mudança diferente gasta a escolha.
+fn is_echo<T: PartialEq>(
+    accepted: &mut Option<(T, String, usize)>,
+    target: T,
+    text: &str,
+    cursor: usize,
+) -> bool {
+    let echo = accepted
+        .as_ref()
+        .is_some_and(|(id, value, at)| *id == target && value == text && *at == cursor);
+    if !echo {
+        *accepted = None;
+    }
+    echo
 }
 
 impl CompletionState {
@@ -676,6 +696,14 @@ impl Workbench {
                 state.replace(inserted, window, cx);
                 state.set_selected_range(cursor_after..cursor_after, cx);
             });
+            // A lista fica fechada depois da escolha, mesmo que a troca reabra por prefixo: o
+            // `Change` que ela emite chega com este texto e cursor, e é ignorado.
+            let (value, at) = {
+                let state = editor.read(cx);
+                (state.value().to_string(), state.cursor())
+            };
+            self.completion.open = None;
+            self.completion.accepted = Some((editor.entity_id(), value, at));
             cx.notify();
             return true;
         }
@@ -811,8 +839,17 @@ impl Workbench {
             let state = editor.read(cx);
             (state.value().to_string(), state.cursor())
         };
+        if is_echo(
+            &mut self.completion.accepted,
+            editor.entity_id(),
+            &text,
+            cursor,
+        ) {
+            self.completion.dismiss();
+            return;
+        }
         let suggestions = script::fragment(&text, cursor, after)
-            .map(|fragment| self.script_suggestions(request, &fragment, after, cx))
+            .map(|fragment| self.script_suggestions(request, &text, &fragment, after, cx))
             .unwrap_or_default();
         self.set_completion(
             CompletionTarget::Editor(editor.clone()),
@@ -823,10 +860,12 @@ impl Workbench {
     }
 
     /// Itens do trecho, filtrados pelo que foi digitado. Se o texto já é um item inteiro, a lista
-    /// fecha, como nos nomes de cabeçalho: Enter então quebra a linha.
+    /// fecha, como nos nomes de cabeçalho: Enter então quebra a linha. Em `faker`, o item exato
+    /// só fecha se não acrescentaria `()` e não houver outra chave com o mesmo começo.
     fn script_suggestions(
         &self,
         request: usize,
+        text: &str,
         fragment: &script::ScriptFragment,
         after: bool,
         cx: &App,
@@ -843,7 +882,7 @@ impl Workbench {
                 })
                 .collect()
         };
-        script::listed(items, &fragment.query, |item| item.label.as_str())
+        script::listed(items, text, fragment, |item| item.label.as_str())
     }
 
     pub fn completion_auth_changed(
@@ -1052,8 +1091,25 @@ impl Workbench {
 mod tests {
     use super::{
         ACCEPT_VALUES, apply_variable, apply_variable_in_editor, filter_items, filter_strs,
-        header_options, matches_query, variable_fragment, variable_fragment_in_editor,
+        header_options, is_echo, matches_query, variable_fragment, variable_fragment_in_editor,
     };
+
+    #[test]
+    fn eco_da_escolha_so_vale_para_o_mesmo_alvo_texto_e_cursor() {
+        let saved = || Some((1u8, "env.token".to_owned(), 9));
+        assert!(is_echo(&mut saved(), 1, "env.token", 9));
+        // Outro editor, outro texto ou outro cursor não é o eco.
+        assert!(!is_echo(&mut saved(), 2, "env.token", 9));
+        assert!(!is_echo(&mut saved(), 1, "env.tokenx", 10));
+        assert!(!is_echo(&mut saved(), 1, "env.token", 8));
+        // O eco pode repetir; uma mudança diferente gasta a escolha, e a igual depois já não é eco.
+        let mut accepted = saved();
+        assert!(is_echo(&mut accepted, 1, "env.token", 9));
+        assert!(is_echo(&mut accepted, 1, "env.token", 9));
+        assert!(!is_echo(&mut accepted, 1, "env.tok", 7));
+        assert!(accepted.is_none());
+        assert!(!is_echo(&mut accepted, 1, "env.token", 9));
+    }
 
     #[test]
     fn finds_the_open_fragment_at_the_cursor_with_before_after_text() {

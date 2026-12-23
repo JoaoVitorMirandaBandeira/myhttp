@@ -17,12 +17,27 @@ use myhttp_transport::{MultipartField, UploadBody};
 use crate::{
     Icon, IconName, Workbench, action,
     body::{file_name, pick_file, size_label},
+    environments::pending_message,
     pairs::{fixed_cell, flexible_cell, header_cell, input_cell, table, table_header, table_row},
-    store::{MultipartKind, MultipartRow, UploadPreview, UploadPreviewField, inspect_path},
+    store::{
+        MultipartKind, MultipartRow, UploadPathIssue, UploadPreview, UploadPreviewField,
+        inspect_path,
+    },
     theme::*,
 };
 
 const FIELD_TYPES: [&str; 2] = ["Texto", "Arquivo"];
+
+/// O aviso de um problema de caminho e se ele é erro. Sem valor para uma variável que o script de
+/// antes pode definir, o aviso é neutro, como na URL e no corpo.
+fn issue_notice(issue: &UploadPathIssue, script_defines: bool) -> (String, bool) {
+    match issue {
+        UploadPathIssue::UndefinedVariable(name) if script_defines => {
+            (pending_message(&[format!("{{{{{name}}}}}")]), false)
+        }
+        _ => (issue.to_string(), true),
+    }
+}
 
 pub fn to_upload_body(upload: PreparedUpload) -> UploadBody {
     match upload {
@@ -182,6 +197,7 @@ impl MultipartEditor {
     pub fn render(
         &self,
         variables: &HashMap<SharedString, SharedString>,
+        script_defines: bool,
         window: &Window,
         cx: &Context<Workbench>,
     ) -> Div {
@@ -218,12 +234,17 @@ impl MultipartEditor {
                                         name
                                     }
                                 };
-                                let detail = if let Some(issue) = &status.issue {
+                                let notice = status
+                                    .issue
+                                    .as_ref()
+                                    .map(|issue| issue_notice(issue, script_defines));
+                                let failing = notice.as_ref().is_some_and(|(_, error)| *error);
+                                let detail = if let Some((text, error)) = notice {
                                     div()
                                         .text_size(px(11.))
-                                        .text_color(rgb(DANGER))
+                                        .text_color(rgb(if error { DANGER } else { TEXT_MUTED }))
                                         .truncate()
-                                        .child(issue.to_string())
+                                        .child(text)
                                 } else {
                                     let size = status.size.map(size_label).unwrap_or_default();
                                     div()
@@ -247,7 +268,7 @@ impl MultipartEditor {
                                                 action(("pick-multipart-file", row_id))
                                                     .min_w_0()
                                                     .gap_2()
-                                                    .text_color(rgb(if status.issue.is_some() {
+                                                    .text_color(rgb(if failing {
                                                         DANGER
                                                     } else if row.path.is_empty() {
                                                         ACCENT_TEXT
@@ -367,6 +388,7 @@ pub fn render_file_body(
     request: usize,
     raw_path: &str,
     variables: &HashMap<SharedString, SharedString>,
+    script_defines: bool,
     cx: &Context<Workbench>,
 ) -> Div {
     let status = inspect_path(raw_path, |var| {
@@ -382,14 +404,15 @@ pub fn render_file_body(
         )
     } else if let Some(issue) = &status.issue {
         let name = file_name(Path::new(&status.resolved));
+        let (notice, error) = issue_notice(issue, script_defines);
         (
             if name.is_empty() {
                 status.resolved.clone()
             } else {
                 name
             },
-            issue.to_string(),
-            true,
+            notice,
+            error,
         )
     } else {
         let size = status.size.map(size_label).unwrap_or_default();
@@ -563,5 +586,40 @@ pub fn render_upload_preview(upload: &UploadPreview) -> Div {
                     })),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::issue_notice;
+    use crate::store::UploadPathIssue;
+
+    #[test]
+    fn variavel_sem_valor_com_script_que_pode_defini_la_e_aviso_neutro() {
+        let issue = UploadPathIssue::UndefinedVariable("dir".to_owned());
+        let (text, error) = issue_notice(&issue, true);
+        assert_eq!(
+            text,
+            "{{dir}} ainda não tem valor: o script pode defini-la."
+        );
+        assert!(!error);
+    }
+
+    #[test]
+    fn variavel_sem_valor_sem_script_continua_erro() {
+        let issue = UploadPathIssue::UndefinedVariable("dir".to_owned());
+        let (text, error) = issue_notice(&issue, false);
+        assert_eq!(text, issue.to_string());
+        assert!(error);
+    }
+
+    #[test]
+    fn outros_problemas_continuam_erro_mesmo_com_script() {
+        let issue = UploadPathIssue::NotFound(PathBuf::from("/tmp/ausente.bin"));
+        let (text, error) = issue_notice(&issue, true);
+        assert_eq!(text, issue.to_string());
+        assert!(error);
     }
 }

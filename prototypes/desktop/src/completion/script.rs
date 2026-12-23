@@ -52,20 +52,34 @@ pub fn starts_with_ignore_case(label: &str, query: &str) -> bool {
     label.to_lowercase().starts_with(&query.to_lowercase())
 }
 
-/// Os itens que a lista mostra para o que foi digitado. Se o texto já é um item inteiro, não há
-/// lista: Enter então quebra a linha, como nos nomes de cabeçalho. `faker.nome` conta como
-/// `nome()` digitado.
-pub fn listed<T>(items: Vec<T>, query: &str, label: impl Fn(&T) -> &str) -> Vec<T> {
-    if items
-        .iter()
-        .any(|item| label(item).trim_end_matches("()") == query)
-    {
-        return Vec::new();
+/// Os itens que a lista mostra para o trecho. O item exato vai primeiro, porque Enter aceita o
+/// primeiro. Com o nome inteiro digitado, a lista fecha e Enter quebra a linha, como nos nomes de
+/// cabeçalho. Em `faker`, ela só fecha se o item não acrescentaria `()` e se nenhuma outra chave
+/// começa igual: `faker.nome` continua aberta para completar os parênteses.
+pub fn listed<T>(
+    items: Vec<T>,
+    text: &str,
+    fragment: &ScriptFragment,
+    label: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    let query = fragment.query.as_str();
+    let is_exact = |item: &T| label(item).trim_end_matches("()") == query;
+    if items.iter().any(&is_exact) {
+        let adds_parens = !text[fragment.word.end..].starts_with('(');
+        let shares_start = items
+            .iter()
+            .any(|item| !is_exact(item) && starts_with_ignore_case(label(item), query));
+        let keeps_open = fragment.scope == ScriptScope::Faker && (adds_parens || shares_start);
+        if !keeps_open {
+            return Vec::new();
+        }
     }
-    items
+    let mut shown: Vec<T> = items
         .into_iter()
         .filter(|item| starts_with_ignore_case(label(item), query))
-        .collect()
+        .collect();
+    shown.sort_by_key(|item| !is_exact(item));
+    shown
 }
 
 /// Modo em que o lexador está. A pilha tem um quadro por modo aninhado, como `${` dentro de
@@ -548,31 +562,61 @@ mod tests {
         assert!(!starts_with_ignore_case("token", "en"));
     }
 
+    /// Os itens que a lista mostra para os itens dados, com o cursor no fim do texto.
+    fn shown(text: &str, items: &[&str]) -> Vec<String> {
+        let fragment = at_end(text, true).unwrap();
+        let items = items.iter().map(|item| (*item).to_owned()).collect();
+        super::listed(items, text, &fragment, |item| item.as_str())
+    }
+
+    /// Os rótulos que a lista de `faker` mostra para o cursor dado.
+    fn faker_labels(text: &str, cursor: usize) -> Vec<String> {
+        let fragment = fragment(text, cursor, true).unwrap();
+        super::listed(
+            static_items(ScriptScope::Faker, true),
+            text,
+            &fragment,
+            |item| item.label.as_str(),
+        )
+        .into_iter()
+        .map(|item| item.label)
+        .collect()
+    }
+
     #[test]
     fn item_exato_fecha_a_lista_para_o_enter_quebrar_a_linha() {
-        let names = |items: &[&str]| {
-            items
-                .iter()
-                .map(|item| (*item).to_owned())
-                .collect::<Vec<_>>()
-        };
         // `token` é um item inteiro: sem lista, Enter não aceita `token2`.
-        assert!(
-            super::listed(names(&["token", "token2"]), "token", |item| item.as_str()).is_empty()
-        );
-        // `nome` é o item `nome()` digitado sem parênteses.
-        assert!(
-            super::listed(names(&["nome()", "nomes()"]), "nome", |item| item.as_str()).is_empty()
-        );
+        assert!(shown("env.token", &["token", "token2"]).is_empty());
         // Sem item exato, filtra pelo começo, sem diferenciar maiúsculas.
         assert_eq!(
-            super::listed(names(&["token", "Token2", "outro"]), "TOK", |item| item
-                .as_str()),
+            shown("env.TOK", &["token", "Token2", "outro"]),
             ["token", "Token2"]
         );
-        assert_eq!(
-            super::listed(names(&["token", "outro"]), "", |item| item.as_str()),
-            ["token", "outro"]
-        );
+        assert_eq!(shown("env.", &["token", "outro"]), ["token", "outro"]);
+    }
+
+    #[test]
+    fn faker_nome_digitado_inteiro_continua_aberto_para_completar_os_parenteses() {
+        assert_eq!(faker_labels("faker.nome", 10), ["nome()"]);
+        assert_eq!(faker_labels("faker.data", 10).first().unwrap(), "data()");
+    }
+
+    #[test]
+    fn faker_com_parenteses_depois_do_cursor_fecha_sem_outras_chaves() {
+        // `nome` não tem outra chave com o mesmo começo: Enter quebra a linha.
+        assert!(faker_labels("faker.nome()", 10).is_empty());
+        // `data` tem `data_passada` e outras: a lista continua aberta, com `data()` primeiro.
+        let data = faker_labels("faker.data()", 10);
+        assert_eq!(data.first().unwrap(), "data()");
+        assert!(data.contains(&"data_hora()".to_owned()));
+    }
+
+    #[test]
+    fn faker_item_exato_e_o_primeiro_para_todas_as_chaves() {
+        for key in myhttp_core::FAKE_KEYS {
+            let text = format!("faker.{}", key.name);
+            let labels = faker_labels(&text, text.len());
+            assert_eq!(labels.first(), Some(&format!("{}()", key.name)), "{text}");
+        }
     }
 }

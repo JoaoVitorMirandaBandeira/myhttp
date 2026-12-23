@@ -1735,8 +1735,9 @@ impl Workbench {
         let url = draft.url.read(cx).value();
         let resolved = resolve(&url, &self.effective_values(request_id, cx));
         let missing = resolved.missing;
-        // Com script de antes, a variável sem valor pode ser definida por ele: o aviso é neutro.
-        let before_script = !draft.script_before.read(cx).value().is_empty();
+        // Com script de antes e ambiente ativo, a variável sem valor pode ser definida por ele: o
+        // aviso é neutro. Sem ambiente, o script não grava nada e a falta continua sendo erro.
+        let before_script = self.script_may_define(request_id, cx);
         let styled_url = !resolved.references.is_empty()
             && !draft.url.read(cx).focus_handle(cx).is_focused(window);
         let mut end = 0;
