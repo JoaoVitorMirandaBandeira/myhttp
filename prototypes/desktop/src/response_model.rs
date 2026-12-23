@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{
     demo::Exchange,
-    json_format::format_json,
+    json_format::readable_json,
     redaction::{Redactor, SentRequest},
     theme::{ACCENT_TEXT, DANGER, SUCCESS, WARNING},
 };
@@ -332,11 +332,12 @@ pub struct FilteredBody {
     pub clipped: bool,
 }
 
-/// O Formatado de `raw`, um JSON válido: 4 espaços de indentação, números, chaves repetidas e ordem
-/// como estão no texto, e no máximo `MAX_FORMATTED_LINES` linhas. O booleano diz se houve corte.
-/// É o mesmo caminho para a resposta inteira e para o trecho do filtro.
+/// O Formatado de `raw`, um JSON que `serde_json` aceita: 4 espaços de indentação, textos legíveis
+/// (`ç` e não `\u00e7`), e números, chaves repetidas e ordem como estão no texto. No máximo
+/// `MAX_FORMATTED_LINES` linhas; o booleano diz se houve corte. É o mesmo caminho para a resposta
+/// inteira e para o trecho do filtro.
 pub fn formatted_view(raw: &str) -> (String, bool) {
-    let mut formatted = format_json(raw).unwrap_or_else(|_| raw.to_owned());
+    let mut formatted = readable_json(raw).unwrap_or_else(|| raw.to_owned());
     match formatted
         .match_indices('\n')
         .nth(MAX_FORMATTED_LINES - 1)
@@ -476,10 +477,10 @@ impl Prepared {
 }
 
 /// O GraphQL responde com HTTP 200 quando a consulta falha: o erro vem em `errors` na raiz.
-fn has_graphql_errors(status: u16, json: Option<&Value>) -> bool {
+fn has_graphql_errors(status: u16, json: Option<&JsonDoc>) -> bool {
     status == 200
         && json
-            .and_then(|value| value.get("errors"))
+            .and_then(|doc| doc.value.get("errors"))
             .and_then(Value::as_array)
             .is_some_and(|errors| !errors.is_empty())
 }
@@ -511,9 +512,10 @@ mod tests {
 
     #[test]
     fn graphql_errors_need_status_200_and_a_non_empty_errors_list() {
-        let with_errors = serde_json::json!({"data": null, "errors": [{"message": "x"}]});
-        let empty = serde_json::json!({"data": {"a": 1}, "errors": []});
-        let nested = serde_json::json!({"data": {"errors": [1]}});
+        let doc = |value: Value| JsonDoc::parse(&value.to_string()).unwrap();
+        let with_errors = doc(serde_json::json!({"data": null, "errors": [{"message": "x"}]}));
+        let empty = doc(serde_json::json!({"data": {"a": 1}, "errors": []}));
+        let nested = doc(serde_json::json!({"data": {"errors": [1]}}));
         assert!(has_graphql_errors(200, Some(&with_errors)));
         assert!(!has_graphql_errors(400, Some(&with_errors)));
         assert!(!has_graphql_errors(200, Some(&empty)));
@@ -836,6 +838,30 @@ mod tests {
         assert_eq!(path("b]"), None);
         assert_eq!(path("c.d"), None);
         assert_eq!(path("ok"), Some("$.ok".to_owned()));
+    }
+
+    #[test]
+    fn texto_legivel_no_formatado_da_arvore_e_da_busca() {
+        let text = r#"{"itens":[{"nome":"Ana \u00e7\u00e3o"}],"ok":"\u00e7"}"#;
+        let picked = pick(text, "itens[0]").unwrap();
+        // O Original continua como escrito; o Formatado e a Árvore mostram o texto.
+        assert!(picked.body.original.contains(r"\u00e7"));
+        assert_eq!(picked.body.formatted, "{\n    \"nome\": \"Ana ção\"\n}");
+        let summary = picked
+            .tree
+            .rows
+            .iter()
+            .find(|row| row.label == "nome")
+            .unwrap()
+            .summary
+            .clone();
+        assert_eq!(summary, "\"Ana ção\"");
+        assert_eq!(search_text(&picked.body.formatted, "ç", 10).ranges.len(), 1);
+
+        // Um trecho que é só uma string.
+        let string = pick(text, "ok").unwrap();
+        assert_eq!(string.body.formatted, "\"ç\"");
+        assert_eq!(string.tree.rows[0].summary, "\"ç\"");
     }
 
     #[test]

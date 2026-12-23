@@ -10,7 +10,7 @@ use url::Url;
 
 use crate::{
     auth_response::{known_scheme, masker},
-    json_format::format_json,
+    json_format::{JsonRules, format_json, rewrite_json},
     store::{MASK, sensitive_name},
 };
 
@@ -195,181 +195,39 @@ impl Redactor {
     /// O JSON já filtrado, reindentado. Números, chaves repetidas e a ordem saem como foram
     /// escritos, o que a leitura como `Value` não preserva.
     fn json_text(&self, masked: &str) -> Option<String> {
-        let mut walk = Rewrite {
-            redactor: self,
-            src: masked,
-            at: 0,
-            out: String::with_capacity(masked.len()),
-        };
-        walk.value()?;
-        walk.skip_ws();
-        if walk.at != masked.len() {
-            return None;
-        }
-        format_json(&walk.out).ok()
-    }
-}
-
-/// Copia um JSON já filtrado, token a token, mascarando o que a máscara manda. Só roda depois de
-/// `serde_json` aceitar o texto, então não confere a sintaxe de novo.
-struct Rewrite<'a, 'r> {
-    redactor: &'r Redactor,
-    src: &'a str,
-    at: usize,
-    out: String,
-}
-
-impl<'a> Rewrite<'a, '_> {
-    fn peek(&self) -> Option<u8> {
-        self.src.as_bytes().get(self.at).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.at += 1;
-        }
-    }
-
-    /// Consome `byte`, depois dos espaços, se for o próximo.
-    fn eat(&mut self, byte: u8) -> bool {
-        self.skip_ws();
-        let found = self.peek() == Some(byte);
-        if found {
-            self.at += 1;
-        }
-        found
-    }
-
-    /// Lê a string na posição atual e devolve o texto decodificado.
-    fn string(&mut self) -> Option<String> {
-        self.skip_ws();
-        let start = self.at;
-        if self.peek()? != b'"' {
-            return None;
-        }
-        self.at += 1;
-        loop {
-            match self.peek()? {
-                b'\\' => self.at += 2,
-                b'"' => break,
-                _ => self.at += 1,
-            }
-        }
-        self.at += 1;
-        serde_json::from_str(&self.src[start..self.at]).ok()
-    }
-
-    /// Lê um número, `true`, `false` ou `null` na posição atual.
-    fn word(&mut self) -> Option<&'a str> {
-        self.skip_ws();
-        let src = self.src;
-        let start = self.at;
-        while matches!(self.peek(), Some(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'.'))
-        {
-            self.at += 1;
-        }
-        (self.at > start).then(|| &src[start..self.at])
-    }
-
-    fn push_json_string(&mut self, text: &str) -> Option<()> {
-        self.out.push_str(&serde_json::to_string(text).ok()?);
-        Some(())
-    }
-
-    fn value(&mut self) -> Option<()> {
-        self.skip_ws();
-        match self.peek()? {
-            b'{' => self.object(),
-            b'[' => self.array(),
-            b'"' => {
-                let text = self.string()?;
-                let shown = self.redactor.text(&text);
-                self.push_json_string(&shown)
-            }
-            _ => self.scalar(),
-        }
+        format_json(&rewrite_json(masked, self)?).ok()
     }
 
     /// Um número sai como foi escrito só se a máscara não o altera, nem na escrita nem na forma que
     /// `serde_json` lhe dá: um segredo `100000.0` também acha `1E5`.
     fn number_is_shown(&self, literal: &str) -> bool {
         let normal = serde_json::from_str::<Value>(literal).map(|value| value.to_string());
-        self.redactor.text(literal) == literal
-            && normal.is_ok_and(|normal| self.redactor.text(&normal) == normal)
+        self.text(literal) == literal && normal.is_ok_and(|normal| self.text(&normal) == normal)
+    }
+}
+
+/// A máscara da Requisição enviada. As regras de `rewrite_json`: o que esconder, e o resto como está.
+impl JsonRules for Redactor {
+    fn key(&self, key: &str) -> String {
+        self.text(key)
     }
 
-    fn scalar(&mut self) -> Option<()> {
-        let literal = self.word()?;
+    fn string(&self, text: &str) -> String {
+        self.text(text)
+    }
+
+    fn literal(&self, literal: &str) -> Option<&'static str> {
         let shown = match literal {
             "null" => true,
-            "true" | "false" => self.redactor.text(literal) == literal,
+            "true" | "false" => self.text(literal) == literal,
             _ => self.number_is_shown(literal),
         };
-        if shown {
-            self.out.push_str(literal);
-            Some(())
-        } else {
-            self.push_json_string(MASK)
-        }
+        (!shown).then_some(MASK)
     }
 
-    fn object(&mut self) -> Option<()> {
-        self.at += 1;
-        self.out.push('{');
-        if self.eat(b'}') {
-            self.out.push('}');
-            return Some(());
-        }
-        loop {
-            let key = self.string()?;
-            let shown_key = self.redactor.text(&key);
-            self.push_json_string(&shown_key)?;
-            if !self.eat(b':') {
-                return None;
-            }
-            self.out.push(':');
-            self.skip_ws();
-            let start = self.at;
-            let mark = self.out.len();
-            self.value()?;
-            // Chave sensível esconde o valor inteiro, até um objeto aninhado. `null` e `""` não têm
-            // o que esconder e continuam como estão.
-            let raw = &self.src[start..self.at];
-            if sensitive_name(&key) && raw != "null" && raw != "\"\"" {
-                self.out.truncate(mark);
-                self.push_json_string(MASK)?;
-            }
-            if self.eat(b',') {
-                self.out.push(',');
-                continue;
-            }
-            if !self.eat(b'}') {
-                return None;
-            }
-            self.out.push('}');
-            return Some(());
-        }
-    }
-
-    fn array(&mut self) -> Option<()> {
-        self.at += 1;
-        self.out.push('[');
-        if self.eat(b']') {
-            self.out.push(']');
-            return Some(());
-        }
-        loop {
-            self.value()?;
-            if self.eat(b',') {
-                self.out.push(',');
-                continue;
-            }
-            if !self.eat(b']') {
-                return None;
-            }
-            self.out.push(']');
-            return Some(());
-        }
+    fn hidden_value(&self, key: &str, raw: &str) -> Option<&'static str> {
+        // `null` e `""` não têm o que esconder e continuam como estão.
+        (sensitive_name(key) && raw != "null" && raw != "\"\"").then_some(MASK)
     }
 }
 

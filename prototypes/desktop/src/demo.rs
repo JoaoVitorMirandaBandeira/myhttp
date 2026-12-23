@@ -226,7 +226,7 @@ mod tests {
         });
         assert_eq!(
             exchange.formatted,
-            "{\n    \"z\": 123456789012345678901234567890,\n    \"a\": 1E5,\n    \"z\": [\n        true\n    ],\n    \"m\": \"ç\\u00e7\"\n}"
+            "{\n    \"z\": 123456789012345678901234567890,\n    \"a\": 1E5,\n    \"z\": [\n        true\n    ],\n    \"m\": \"çç\"\n}"
         );
         assert!(!exchange.clipped);
     }
