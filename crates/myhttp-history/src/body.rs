@@ -118,6 +118,16 @@ fn file_name(id: u64) -> String {
     format!("{id}.json")
 }
 
+/// O ID de um nome `<id>.json`, só na forma que `file_name` escreve. Zeros à esquerda, sinal ou
+/// outra extensão não são corpo nosso, e a varredura os apaga.
+fn canonical_id(name: &str) -> Option<u64> {
+    let digits = name.strip_suffix(".json")?;
+    let canonical = !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && (digits == "0" || !digits.starts_with('0'));
+    canonical.then(|| digits.parse().ok()).flatten()
+}
+
 /// Grava o corpo de uma entrada. Temporário dentro da pasta, com `0600`, para que o `rename` seja
 /// atômico e nada de sobra apareça com outro nome.
 pub(crate) fn write(dir: &Path, id: u64, saved: &SavedResponse) -> io::Result<()> {
@@ -162,7 +172,8 @@ pub(crate) fn sweep(dir: &Path, keep: &HashSet<u64>) -> io::Result<()> {
         let name = entry.file_name();
         let wanted = name
             .to_str()
-            .is_some_and(|name| keep.iter().any(|id| file_name(*id) == name));
+            .and_then(canonical_id)
+            .is_some_and(|id| keep.contains(&id));
         if wanted {
             continue;
         }

@@ -9,8 +9,8 @@ use std::{
 
 use myhttp_core::{Collection, Environment, Request};
 use myhttp_history::{
-    Entry, ErrorKind, Execution, Filter, History, HistoryError, Outcome, Redactor, Retention,
-    ResponseCopy, SavedResponse,
+    Entry, ErrorKind, Execution, Filter, History, HistoryError, Outcome, Redactor, ResponseCopy,
+    Retention, SavedResponse,
 };
 use myhttp_transport::{HttpResponse, HttpVersion, ResponseTiming};
 

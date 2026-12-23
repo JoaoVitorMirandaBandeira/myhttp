@@ -6,7 +6,7 @@ use crate::json_format::format_json;
 /// Células da tabela de LCS (`linhas de A × linhas de B`). Acima disso, os corpos não são
 /// comparados linha a linha.
 pub const MAX_DIFF_CELLS: usize = 4_000_000;
-/// Linhas do comparativo mostradas. O resto fica de fora, com aviso.
+/// Linhas que mudam, mostradas no comparativo. O resto fica de fora, com aviso.
 pub const MAX_REPORT_LINES: usize = 2_000;
 /// Mesma máscara do histórico para cabeçalhos sensíveis. É o que chega do arquivo.
 const MASK: &str = "[REDACTED]";
@@ -38,8 +38,11 @@ pub struct Side<'a> {
 pub enum Body {
     Equal,
     Changed {
+        /// Só as linhas que mudam, até `MAX_REPORT_LINES`. As iguais já saíram.
         lines: Vec<Line>,
-        /// Mais linhas que `MAX_REPORT_LINES`: o final ficou de fora.
+        /// Todas as linhas que mudam, cortadas ou não.
+        total: usize,
+        /// Mais linhas que `MAX_REPORT_LINES` mudaram: o final ficou de fora.
         clipped: bool,
     },
     /// Grande demais para comparar linha a linha.
@@ -76,11 +79,23 @@ pub fn compare(older: Side<'_>, newer: Side<'_>) -> Comparison {
     let (headers, masked_headers) = header_lines(older.headers, newer.headers);
     let body = match lines_diff(&old_text, &new_text) {
         None => Body::TooLarge,
-        Some(lines) if lines.iter().all(|line| line.mark == Mark::Same) => Body::Equal,
-        Some(mut lines) => {
-            let clipped = lines.len() > MAX_REPORT_LINES;
-            lines.truncate(MAX_REPORT_LINES);
-            Body::Changed { lines, clipped }
+        Some(lines) => {
+            // Tira as iguais antes de cortar: o limite vale para diferenças, não para linhas de contexto.
+            let mut changes: Vec<Line> = lines
+                .into_iter()
+                .filter(|line| line.mark != Mark::Same)
+                .collect();
+            if changes.is_empty() {
+                Body::Equal
+            } else {
+                let total = changes.len();
+                changes.truncate(MAX_REPORT_LINES);
+                Body::Changed {
+                    lines: changes,
+                    total,
+                    clipped: total > MAX_REPORT_LINES,
+                }
+            }
         }
     };
     Comparison {
@@ -273,7 +288,11 @@ mod tests {
         ];
         for (old, new) in samples {
             let lines = lines_diff(old, new).unwrap();
-            assert_eq!(rebuild(&lines), (old.to_owned(), new.to_owned()), "{old:?} → {new:?}");
+            assert_eq!(
+                rebuild(&lines),
+                (old.to_owned(), new.to_owned()),
+                "{old:?} → {new:?}"
+            );
         }
     }
 
@@ -316,11 +335,48 @@ mod tests {
     #[test]
     fn comparativo_longo_e_cortado_com_aviso() {
         let old = "";
-        let new: String = (0..MAX_REPORT_LINES + 10).map(|i| format!("{i}\n")).collect();
+        let new: String = (0..MAX_REPORT_LINES + 10)
+            .map(|i| format!("{i}\n"))
+            .collect();
         match compare(side(200, &[], old), side(200, &[], &new)).body {
-            Body::Changed { lines, clipped } => {
+            Body::Changed {
+                lines,
+                total,
+                clipped,
+            } => {
                 assert!(clipped);
                 assert_eq!(lines.len(), MAX_REPORT_LINES);
+                assert!(total > MAX_REPORT_LINES);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn diferenca_depois_de_muitas_linhas_iguais_nao_some() {
+        // Mais linhas iguais que o limite antes da única mudança: ela tem de aparecer e ser contada.
+        let old: String = (0..MAX_REPORT_LINES + 500)
+            .map(|i| format!("linha {i}\n"))
+            .collect();
+        let new = old.replacen(
+            &format!("linha {}\n", MAX_REPORT_LINES + 200),
+            "trocada\n",
+            1,
+        );
+        match compare(side(200, &[], &old), side(200, &[], &new)).body {
+            Body::Changed {
+                lines,
+                total,
+                clipped,
+            } => {
+                assert_eq!(total, 2);
+                assert!(!clipped);
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.text == "trocada" && line.mark == Mark::Added)
+                );
+                assert!(lines.iter().all(|line| line.mark != Mark::Same));
             }
             other => panic!("{other:?}"),
         }
@@ -370,15 +426,26 @@ mod tests {
         assert!(result.notes.is_empty());
         assert!(matches!(result.body, Body::Changed { .. }));
         // JSON de um lado só também fica como texto, sem nota.
-        let mixed = compare(side(200, &[], "{\"a\":1}"), side(200, &[], "{ \"a\":1 } fim"));
+        let mixed = compare(
+            side(200, &[], "{\"a\":1}"),
+            side(200, &[], "{ \"a\":1 } fim"),
+        );
         assert!(mixed.notes.is_empty());
         assert!(matches!(mixed.body, Body::Changed { .. }));
     }
 
     #[test]
     fn cabecalhos_comparam_pelo_nome_sem_maiusculas_e_com_repetidos() {
-        let old = headers(&[("Content-Type", "text/plain"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]);
-        let new = headers(&[("content-type", "text/plain"), ("set-cookie", "a=1"), ("X-Novo", "1")]);
+        let old = headers(&[
+            ("Content-Type", "text/plain"),
+            ("Set-Cookie", "a=1"),
+            ("Set-Cookie", "b=2"),
+        ]);
+        let new = headers(&[
+            ("content-type", "text/plain"),
+            ("set-cookie", "a=1"),
+            ("X-Novo", "1"),
+        ]);
         let result = compare(side(200, &old, ""), side(200, &new, ""));
         let texts: Vec<(Mark, &str)> = result
             .headers
@@ -398,8 +465,14 @@ mod tests {
 
     #[test]
     fn cabecalho_mascarado_dos_dois_lados_nao_vira_igual_nem_diferente() {
-        let old = headers(&[("Set-Cookie", "[REDACTED]"), ("Authorization", "Bearer [REDACTED]")]);
-        let new = headers(&[("set-cookie", "[REDACTED]"), ("Authorization", "Bearer [REDACTED]")]);
+        let old = headers(&[
+            ("Set-Cookie", "[REDACTED]"),
+            ("Authorization", "Bearer [REDACTED]"),
+        ]);
+        let new = headers(&[
+            ("set-cookie", "[REDACTED]"),
+            ("Authorization", "Bearer [REDACTED]"),
+        ]);
         let result = compare(side(200, &old, ""), side(200, &new, ""));
         assert!(result.headers.is_empty());
         assert_eq!(result.masked_headers, 2);

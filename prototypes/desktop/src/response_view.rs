@@ -950,10 +950,13 @@ impl Workbench {
             ),
             field("Versão HTTP", select(exchange.http_version.to_owned())),
         ];
-        lines.push(field(
-            "Primeiro byte",
-            select(format!("{} ms", exchange.transport.ttfb.as_millis())),
-        ));
+        // Do histórico, o primeiro byte não foi guardado: não aparece, para não parecer medido.
+        if !data.from_history {
+            lines.push(field(
+                "Primeiro byte",
+                select(format!("{} ms", exchange.transport.ttfb.as_millis())),
+            ));
+        }
         lines.push(field(
             "Tempo total",
             select(format!("{} ms", exchange.duration_ms)),
@@ -989,51 +992,59 @@ impl Workbench {
 
         let sent = &data.sent;
         lines.push(heading("Requisição enviada"));
-        lines.push(note(
-            "Segredos mascarados e JSON reformatado. É a requisição preparada: o que o transporte acrescenta no envio (Host, Content-Length, cookies, proxy) não aparece.",
-        ));
+        lines.push(note(if data.from_history {
+            "Do histórico: método e URL foram guardados. Cabeçalhos e corpo enviados não são guardados, e não aparecem aqui."
+        } else {
+            "Segredos mascarados e JSON reformatado. É a requisição preparada: o que o transporte acrescenta no envio (Host, Content-Length, cookies, proxy) não aparece."
+        }));
         lines.push(div().child(select(format!("{} {}", sent.method, sent.url))));
-        lines.push(
-            div().children(
-                sent.headers
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (name, value))| {
-                        let Some(actual) = sent.revealable_header(index) else {
-                            return field(name, select(value.to_owned())).into_any_element();
-                        };
-                        let revealed = inspection.header_revealed(index);
-                        let shown = if revealed { actual } else { value.as_str() };
-                        let label = if revealed {
-                            format!("Ocultar {name}")
-                        } else {
-                            format!("Mostrar {name}")
-                        };
-                        // O botão continua não selecionável: o clique revela ou esconde o valor.
-                        action(("sent-header", index))
-                            .accessibility_label(label)
-                            .justify_start()
-                            .w_full()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(field(name, shown.to_owned()).w_full()),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let Some(id) = this.current_request() else {
-                                    return;
-                                };
-                                if let Some((_, _, inspection)) = this.inspected(id) {
-                                    inspection.toggle_header(index);
-                                    cx.notify();
-                                }
-                            }))
-                            .into_any_element()
-                    }),
-            ),
-        );
+        if !data.from_history {
+            lines.push(
+                div().children(
+                    sent.headers
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (name, value))| {
+                            let Some(actual) = sent.revealable_header(index) else {
+                                return field(name, select(value.to_owned())).into_any_element();
+                            };
+                            let revealed = inspection.header_revealed(index);
+                            let shown = if revealed { actual } else { value.as_str() };
+                            let label = if revealed {
+                                format!("Ocultar {name}")
+                            } else {
+                                format!("Mostrar {name}")
+                            };
+                            // O botão continua não selecionável: o clique revela ou esconde o valor.
+                            action(("sent-header", index))
+                                .accessibility_label(label)
+                                .justify_start()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(field(name, shown.to_owned()).w_full()),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let Some(id) = this.current_request() else {
+                                        return;
+                                    };
+                                    if let Some((_, _, inspection)) = this.inspected(id) {
+                                        inspection.toggle_header(index);
+                                        cx.notify();
+                                    }
+                                }))
+                                .into_any_element()
+                        }),
+                ),
+            );
+        }
         match &sent.body {
+            _ if data.from_history => {
+                lines.push(heading("Corpo enviado"));
+                lines.push(note("Não guardado no histórico."));
+            }
             Some(body) => {
                 lines.push(heading("Corpo enviado"));
                 if sent.body_clipped {
@@ -1311,6 +1322,7 @@ mod tests {
             final_url: None,
             redirects: Vec::new(),
             graphql_errors: false,
+            from_history: false,
         })
     }
 

@@ -64,7 +64,10 @@ fn a_resposta_guardada_volta_com_status_cabecalhos_e_corpo() {
     assert_eq!(exchange.http_version, "HTTP/1.1");
     assert_eq!(exchange.duration_ms, 9);
     assert!(exchange.is_json);
-    assert_eq!(exchange.transport.final_url.as_str(), "https://example.invalid/a");
+    assert_eq!(
+        exchange.transport.final_url.as_str(),
+        "https://example.invalid/a"
+    );
 }
 
 const SECRETS_IN_PLAIN_TEXT: [&str; 4] = [
@@ -283,9 +286,7 @@ fn a_recording_delivers_once_and_counts_as_cancelled_when_dropped() {
     let delivered = Rc::new(RefCell::new(Vec::new()));
     let recording = || {
         let delivered = delivered.clone();
-        Recording::new(move |outcome, duration, _| {
-            delivered.borrow_mut().push((outcome, duration))
-        })
+        Recording::new(move |outcome, duration, _| delivered.borrow_mut().push((outcome, duration)))
     };
     recording().finish_with_response(OK, Some(Duration::from_millis(7)), None);
     assert_eq!(*delivered.borrow(), [(OK, Duration::from_millis(7))]);

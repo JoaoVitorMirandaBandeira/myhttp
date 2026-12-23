@@ -419,6 +419,8 @@ pub struct Prepared {
     pub redirects: Vec<String>,
     /// Resposta de GraphQL com status 200 e `errors` na raiz: o erro está no corpo.
     pub graphql_errors: bool,
+    /// Resposta reaberta do histórico: primeiro byte, cabeçalhos e corpo enviados não foram guardados.
+    pub from_history: bool,
 }
 
 impl Prepared {
@@ -472,6 +474,7 @@ impl Prepared {
                 })
                 .collect(),
             graphql_errors,
+            from_history: false,
         }
     }
 }

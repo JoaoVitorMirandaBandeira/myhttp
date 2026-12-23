@@ -13,10 +13,10 @@ use myhttp_history::{
 };
 
 use crate::{
-    Draft, HttpMethod, Workbench,
+    Draft, HttpMethod, Workbench, action,
     compare::{self, Body, Comparison, Mark, Side},
     demo::Exchange,
-    action, method_label,
+    method_label,
     redaction::{Redactor, SentRequest},
     response::ResponseState,
     response_model::Prepared,
@@ -35,8 +35,22 @@ const MAX_DAYS: [u64; 3] = [7, 30, 90];
 const MAX_SHOWN_CHANGES: usize = 300;
 const NO_DIRECTORY: &str =
     "Sem diretório de dados (XDG_DATA_HOME ou HOME): os envios não vão para o histórico.";
-const KEEP_ON_NOTE: &str = "O corpo pode ter dados sensíveis e fica em texto claro neste computador. Até 512 KiB por resposta e 50 MiB no total; o mais antigo sai primeiro.";
-const KEEP_OFF_NOTE: &str = "Os envios novos não guardam o corpo. Desligar não apaga o que já foi guardado: para isso, use Apagar tudo ou o × de cada item.";
+/// Aparece com a opção ligada ou desligada: a pessoa precisa ver o aviso antes de ligar.
+const KEEP_WARNING: &str = "Guardar o corpo das respostas: ele pode ter dados sensíveis e fica em texto claro neste computador.";
+const KEEP_ON_NOTE: &str = "Ligada: até 512 KiB por resposta e 50 MiB no total; o mais antigo sai primeiro. Desligar não apaga o que já foi guardado: para apagar, use Apagar tudo ou o × de cada item.";
+const KEEP_OFF_NOTE: &str = "Desligada: os envios novos não guardam o corpo. O que já foi guardado continua até Apagar tudo ou o × de cada item.";
+
+/// O comparativo na tela e os itens que ele compara. Quando um deles sai do histórico, sai junto.
+pub struct Compared {
+    ids: [u64; 2],
+    result: Result<Shown, String>,
+}
+
+/// Uma comparação em andamento. Soltá-la cancela a tarefa.
+struct Comparing {
+    ids: [u64; 2],
+    _task: Task<()>,
+}
 
 /// O comparativo pronto para a tela: as datas das duas respostas e o resultado.
 pub struct Shown {
@@ -176,9 +190,9 @@ pub struct HistoryPanel {
     /// Itens marcados para comparar, do mais antigo marcado ao mais novo. No máximo dois.
     marked: Vec<u64>,
     /// O último comparativo pedido, ou o erro de quem tentou.
-    comparison: Option<Result<Shown, String>>,
-    /// Substituir a tarefa descarta a comparação anterior, que já não vale.
-    comparing: Option<Task<()>>,
+    comparison: Option<Compared>,
+    /// Substituir a comparação em andamento descarta a anterior, que já não vale.
+    comparing: Option<Comparing>,
 }
 
 impl HistoryPanel {
@@ -224,9 +238,12 @@ fn saved_view(entry: &Entry, saved: SavedResponse) -> (Arc<Exchange>, Prepared) 
     let exchange = saved_exchange(entry, saved);
     let sent = SentRequest::recorded(&entry.method, &entry.url);
     let redactor = Redactor::new(&[], &[]);
-    let mut prepared = Prepared::new(&exchange, sent, &redactor);
+    // `false`: o histórico não guarda a requisição GraphQL, então não há como dizer se a resposta é GraphQL.
+    let mut prepared = Prepared::new(&exchange, sent, &redactor, false);
     // A URL final não foi guardada: a aba não mostra uma que não foi seguida.
     prepared.final_url = None;
+    // Primeiro byte, cabeçalhos e corpo enviados não foram guardados: a aba diz isso em vez de mostrar valores.
+    prepared.from_history = true;
     (Arc::new(exchange), prepared)
 }
 
@@ -364,19 +381,21 @@ fn comparison_rows(shown: &Shown) -> Vec<Div> {
             "Corpo grande demais para comparar linha a linha.",
             WARNING,
         )),
-        Body::Changed { lines, clipped } => {
-            let changes: Vec<&compare::Line> =
-                lines.iter().filter(|line| line.mark != Mark::Same).collect();
+        Body::Changed {
+            lines,
+            total,
+            clipped,
+        } => {
             rows.push(note(
-                format!("Corpo: {} linha(s) diferentes.", changes.len()),
+                format!("Corpo: {total} linha(s) diferentes."),
                 WARNING,
             ));
-            rows.extend(changes.iter().take(MAX_SHOWN_CHANGES).map(|line| change_line(line)));
-            if changes.len() > MAX_SHOWN_CHANGES {
+            rows.extend(lines.iter().take(MAX_SHOWN_CHANGES).map(change_line));
+            if lines.len() > MAX_SHOWN_CHANGES {
                 rows.push(note(
                     format!(
                         "Mostrando as primeiras {MAX_SHOWN_CHANGES} de {} linhas diferentes.",
-                        changes.len()
+                        lines.len()
                     ),
                     TEXT_MUTED,
                 ));
@@ -384,7 +403,7 @@ fn comparison_rows(shown: &Shown) -> Vec<Div> {
             if *clipped {
                 rows.push(note(
                     format!(
-                        "O comparativo passou de {} linhas e foi cortado.",
+                        "Passou de {} linhas diferentes: o resto ficou de fora.",
                         compare::MAX_REPORT_LINES
                     ),
                     WARNING,
@@ -524,10 +543,26 @@ impl Workbench {
             let _ = view.update(cx, |this, cx| {
                 match result {
                     Ok(listing) => {
-                        // Uma marca de item que sumiu (apagado ou pela retenção) sai junto.
+                        // Só fica marcado quem ainda tem corpo guardado: apagado, pela retenção ou pelo limite, sai.
                         this.history.marked.retain(|id| {
-                            listing.all.iter().any(|entry| entry.id == *id)
+                            listing.all.iter().any(|entry| {
+                                entry.id == *id
+                                    && matches!(entry.body, Some(BodyState::Saved { .. }))
+                            })
                         });
+                        // Um comparativo cujo item sumiu já não diz respeito à lista.
+                        let still_listed = |ids: &[u64; 2]| {
+                            ids.iter()
+                                .all(|id| listing.all.iter().any(|entry| entry.id == *id))
+                        };
+                        if this
+                            .history
+                            .comparison
+                            .as_ref()
+                            .is_some_and(|compared| !still_listed(&compared.ids))
+                        {
+                            this.history.comparison = None;
+                        }
                         this.history.listing = listing;
                         this.history.read_error = None;
                         this.history.reading = Reading::Done;
@@ -591,11 +626,16 @@ impl Workbench {
     fn apply_history(&mut self, confirmed: Confirm, cx: &mut Context<Self>) {
         self.history.confirm = None;
         match confirmed {
-            Confirm::Clear => self.write_history(
-                "O histórico não foi apagado.",
-                |history| history.clear(),
-                cx,
-            ),
+            Confirm::Clear => {
+                // Apagar tudo tira também o comparativo e a comparação em andamento.
+                self.history.comparison = None;
+                self.history.comparing = None;
+                self.write_history(
+                    "O histórico não foi apagado.",
+                    |history| history.clear(),
+                    cx,
+                )
+            }
             Confirm::Retention(retention) => self.write_history(
                 "A retenção não foi alterada.",
                 move |history| history.set_retention(retention, SystemTime::now()),
@@ -645,20 +685,43 @@ impl Workbench {
         } else {
             (b, a)
         };
-        self.history.comparing = Some(cx.spawn(async move |view, cx| {
+        let ids = [older.id, newer.id];
+        let task = cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { compare_saved(&history, &older, &newer) })
                 .await;
             let _ = view.update(cx, |this, cx| {
-                this.history.comparison = Some(result);
+                this.history.comparison = Some(Compared { ids, result });
                 cx.notify();
             });
-        }));
+        });
+        self.history.comparing = Some(Comparing { ids, _task: task });
         cx.notify();
     }
 
+    /// Tira da tela o comparativo e a comparação em andamento de um item que saiu do histórico.
+    fn forget_comparisons_of(&mut self, id: u64) {
+        if self
+            .history
+            .comparison
+            .as_ref()
+            .is_some_and(|compared| compared.ids.contains(&id))
+        {
+            self.history.comparison = None;
+        }
+        if self
+            .history
+            .comparing
+            .as_ref()
+            .is_some_and(|comparing| comparing.ids.contains(&id))
+        {
+            self.history.comparing = None;
+        }
+    }
+
     fn remove_history_entry(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.forget_comparisons_of(id);
         self.write_history(
             "A entrada não foi apagada.",
             move |history| history.remove(id, SystemTime::now()).map(|_| ()),
@@ -1009,14 +1072,15 @@ impl Workbench {
                         keep,
                     )
                     .disabled(pending)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_keep_responses(!keep, cx)
-                    })),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.toggle_keep_responses(!keep, cx)),
+                    ),
                 ),
             )
+            .child(note(KEEP_WARNING, WARNING))
             .child(note(
                 if keep { KEEP_ON_NOTE } else { KEEP_OFF_NOTE },
-                if keep { WARNING } else { TEXT_MUTED },
+                TEXT_MUTED,
             ))
     }
 
@@ -1042,11 +1106,12 @@ impl Workbench {
 
     /// O último comparativo, com `−` para a resposta mais antiga e `+` para a mais nova, além das cores.
     fn comparison_view(&self, cx: &Context<Self>) -> Option<Div> {
-        let shown = self.history.comparison.as_ref()?;
-        let rows: Vec<Div> = match shown {
+        let compared = self.history.comparison.as_ref()?;
+        let rows: Vec<Div> = match &compared.result {
             Err(error) => vec![note(error.clone(), DANGER)],
             Ok(shown) => comparison_rows(shown),
         };
+        // O Fechar fica no título, para ser alcançável sem rolar a lista que o comparativo empurra.
         Some(
             div()
                 .flex()
@@ -1058,19 +1123,24 @@ impl Workbench {
                 .border_color(rgb(BORDER))
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(12.))
-                        .child("Comparação"),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(12.))
+                                .child("Comparação"),
+                        )
+                        .child(chip("history-compare-close", "Fechar", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.history.comparison = None;
+                                cx.notify();
+                            }),
+                        )),
                 )
-                .children(rows)
-                .child(
-                    chip("history-compare-close", "Fechar comparação", false).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.history.comparison = None;
-                            cx.notify();
-                        }),
-                    ),
-                ),
+                .children(rows),
         )
     }
 
@@ -1150,14 +1220,19 @@ impl Workbench {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.open_history_entry(id, window, cx)),
             );
-        div().flex().items_center().child(open).children(mark).child(
-            action(("history-remove", id as usize))
-                .size(px(22.))
-                .flex_none()
-                .child("×")
-                .accessibility_label(format!("Apagar do histórico: {}", entry.request_name))
-                .on_click(cx.listener(move |this, _, _, cx| this.remove_history_entry(id, cx))),
-        )
+        div()
+            .flex()
+            .items_center()
+            .child(open)
+            .children(mark)
+            .child(
+                action(("history-remove", id as usize))
+                    .size(px(22.))
+                    .flex_none()
+                    .child("×")
+                    .accessibility_label(format!("Apagar do histórico: {}", entry.request_name))
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_history_entry(id, cx))),
+            )
     }
 
     pub fn history_list(&self, cx: &Context<Self>) -> Div {

@@ -290,6 +290,8 @@ fn a_varredura_apaga_sobras_e_temporarios_na_proxima_gravacao() {
     folder.push(".respostas");
     let folder = PathBuf::from(folder);
     fs::write(folder.join("999.json"), "sobra").unwrap();
+    // Mesmo ID, mas fora da forma que a janela escreve: não é corpo nosso.
+    fs::write(folder.join(format!("0{id}.json")), "sobra").unwrap();
     fs::write(folder.join(".tmpABCDEF"), "temporario").unwrap();
     fs::create_dir(folder.join("subpasta")).unwrap();
     fs::write(folder.join("subpasta/dentro.json"), "x").unwrap();
