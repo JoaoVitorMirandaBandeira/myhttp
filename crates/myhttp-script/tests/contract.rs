@@ -137,6 +137,10 @@ fn somente_leitura_e_resposta() {
     for expr in [
         "req = {}",
         "res = {}",
+        "env = {}",
+        "teste = 1",
+        "faker = {}",
+        "console = {}",
         "req.method = 'GET'",
         "req.headers.a = 1",
         "delete req.body.id",
@@ -151,6 +155,30 @@ fn somente_leitura_e_resposta() {
         assert!(e.message.contains("somente leitura"));
     }
     assert!(before("res.status").error.is_some());
+    success(before("const token = 'livre'; env.token = token;"));
+}
+
+#[test]
+fn resposta_so_interpreta_o_corpo_no_primeiro_acesso() {
+    let res = ScriptResponse {
+        text: format!("[{}0]", "0,".repeat(100_000)),
+        ..response()
+    };
+    let limits = Limits {
+        memory_bytes: 1024 * 1024,
+        ..Limits::default()
+    };
+    let out = success(run_after(
+        "console.log(res.status, res.text.length);",
+        &[],
+        &request(),
+        &res,
+        limits,
+    ));
+    assert_eq!(out.logs, ["201 200003"]);
+    success(after(
+        "if (res.body !== res.body) throw Error('corpo recriado');",
+    ));
 }
 
 #[test]
@@ -194,6 +222,37 @@ fn cabecalhos_troca_acrescimo_e_remocao() {
 }
 
 #[test]
+fn cabecalhos_por_objeto_e_por_chave_seguem_as_mesmas_regras() {
+    assert!(success(before("req.headers.a = 1;")).request.is_none());
+    assert!(
+        success(before("req.headers = {...req.headers};"))
+            .request
+            .is_none()
+    );
+    let out = success(before(
+        "req.headers = {...req.headers, 'x-id': 'novo', B: 4};",
+    ));
+    assert_eq!(
+        out.request,
+        success(before("req.headers['x-id'] = 'novo'; req.headers.B = 4;")).request
+    );
+    let out = success(before("req.headers = {a: 1, B: false};"));
+    assert_eq!(
+        out.request.unwrap().headers,
+        [("A", "1"), ("a", "2"), ("B", "false")].map(|(k, v)| (k.into(), v.into()))
+    );
+    for value in ["null", "undefined"] {
+        for script in [
+            format!("req.headers.A = {value}"),
+            format!("req.headers = {{A: {value}}}"),
+        ] {
+            let e = before(&script).error.unwrap();
+            assert!(e.message.contains("cabeçalho"), "{}", e.message);
+        }
+    }
+}
+
+#[test]
 fn edita_json_sem_arredondar_inteiros_nem_confundir_referencias() {
     let out = success(before("req.body.extra = [1];"));
     let copy = success(before("req.body = {...req.body, extra: [1]};"));
@@ -215,6 +274,72 @@ fn edita_json_sem_arredondar_inteiros_nem_confundir_referencias() {
     assert_eq!(
         out.request.unwrap().body,
         Body::Text(r#"{"a":[4,{{faker.nome}}],"b":"\"{{x}}","c":"{0"}"#.into())
+    );
+}
+
+#[test]
+fn preserva_literais_em_copias_e_deslocamentos() {
+    for (text, script, expected) in [
+        (
+            r#"{"cliente":{"id":{{id}},"conta":9007199254740993}}"#,
+            "req.body.cliente = {...req.body.cliente, nome: 'x'};",
+            r#"{"cliente":{"id":{{id}},"conta":9007199254740993,"nome":"x"}}"#,
+        ),
+        (
+            r#"[{"id":{{a}},"conta":9007199254740993}]"#,
+            "req.body = req.body.map(x => ({chave: x.id, numero: x.conta}));",
+            r#"[{"chave":{{a}},"numero":9007199254740993}]"#,
+        ),
+        ("[{{a}},{{b}}]", "req.body.shift();", "[{{b}}]"),
+        (
+            "[9007199254740993]",
+            "req.body = req.body[0];",
+            "9007199254740993",
+        ),
+        (
+            "[1,1.00000000000000001,9007199254740992,9007199254740993]",
+            "req.body.push(2);",
+            "[1,1.00000000000000001,9007199254740992,9007199254740993,2]",
+        ),
+        (
+            "[1.00000000000000001,1.0,2e0,-0]",
+            "req.body = {n: req.body[0], outro: 2, zero: 0};",
+            r#"{"n":1.00000000000000001,"outro":2,"zero":0}"#,
+        ),
+        (
+            "[-1e-999,1e-999]",
+            "req.body = {valores: req.body};",
+            r#"{"valores":[-1e-999,1e-999]}"#,
+        ),
+        (
+            r#"{"x":{"a":"{{id}}","b":{{id}}}}"#,
+            "req.body.x = {...req.body.x, c: req.body.x.b};",
+            r#"{"x":{"a":"{{id}}","b":{{id}},"c":{{id}}}}"#,
+        ),
+    ] {
+        let req = ScriptRequest {
+            body: Body::Text(text.into()),
+            ..request()
+        };
+        let out = success(run_before(script, &[], &req, Limits::default()));
+        assert_eq!(
+            out.request.unwrap().body,
+            Body::Text(expected.into()),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn referencia_como_chave_mantem_corpo_textual() {
+    let req = ScriptRequest {
+        body: Body::Text("{ {{k}}: 1 }".into()),
+        ..request()
+    };
+    let out = success(run_before("req.body += '!';", &[], &req, Limits::default()));
+    assert_eq!(
+        out.request.unwrap().body,
+        Body::Text("{ {{k}}: 1 }!".into())
     );
 }
 
@@ -305,6 +430,13 @@ fn testes_logs_e_cortes_utf8() {
 }
 
 #[test]
+fn mensagens_de_erro_no_log_e_no_throw() {
+    let out = before("try { throw Error('falha'); } catch (e) { console.log(e); } throw 'texto';");
+    assert!(out.logs[0].contains("falha"));
+    assert_eq!(out.error.unwrap().message, "texto");
+}
+
+#[test]
 fn estrito_isolado_sem_modulos_ou_apis_externas() {
     for expr in [
         "solta = 1",
@@ -332,10 +464,33 @@ fn assincrono_pendente() {
         "(async () => { await 1; })()",
         "new Promise(() => {}); 42",
         "Promise.resolve().then(() => 1)",
+        "Promise.reject('falha'); 42",
     ] {
         let e = before(&format!("\n{expr}")).error.unwrap();
         assert!(e.message.contains("Promessa"), "{}", e.message);
         assert_eq!(e.line, Some(2));
+    }
+}
+
+#[test]
+fn tempo_limite_em_operacoes_nativas() {
+    let limits = Limits {
+        timeout: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    for script in [
+        "Array.prototype.indexOf.call({length: 1e9}, 1)",
+        "/^(a+)+$/.test('a'.repeat(28) + '!')",
+    ] {
+        let start = Instant::now();
+        let e = run_before(script, &[], &request(), limits).error.unwrap();
+        let elapsed = start.elapsed();
+        eprintln!("{script} levou {elapsed:?}");
+        assert!(e.message.contains("Tempo limite"), "{}", e.message);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{script} levou {elapsed:?}"
+        );
     }
 }
 

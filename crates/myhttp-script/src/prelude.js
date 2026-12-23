@@ -3,6 +3,9 @@
     const readOnly = () => { throw new TypeError("Este campo é somente leitura."); };
     const fixed = {defineProperty: readOnly, setPrototypeOf: readOnly, preventExtensions: readOnly};
     const locked = {...fixed, set: readOnly, deleteProperty: readOnly};
+    function expose(name, value) {
+        Object.defineProperty(globalThis, name, {get: () => value, set: readOnly});
+    }
 
     function protect(value) {
         if (value === null || typeof value !== "object") return value;
@@ -12,7 +15,7 @@
 
     const initial = Object.assign(Object.create(null), Object.fromEntries(variables));
     const values = Object.assign(Object.create(null), initial);
-    globalThis.env = new Proxy(values, {
+    expose("env", new Proxy(values, {
         ...fixed,
         set(target, key, value) {
             if (value == null || typeof value === "function" || typeof value === "symbol" ||
@@ -29,18 +32,18 @@
             if (key in target) change(key, undefined, !(key in initial));
             return delete target[key];
         }
-    });
+    }));
 
-    function headers(original, writable) {
+    function headers(original, writable, replacement) {
         const data = Object.create(null);
         const names = new Map();
-        const touched = new Set();
         const lower = key => typeof key === "string" ? key.toLowerCase() : key;
-        const name = key => names.get(lower(key)) ?? key;
-        for (const [key, value] of original) {
+        const name = key => names.get(lower(key))?.[0] ?? key;
+        for (const pair of original) {
+            const [key, value] = pair;
             if (!names.has(lower(key))) {
-                names.set(lower(key), key);
-                data[key] = value;
+                names.set(lower(key), pair);
+                if (!replacement) data[key] = value;
             }
         }
         const proxy = new Proxy(data, {
@@ -48,50 +51,66 @@
             get: (_, key) => data[name(key)],
             has: (_, key) => name(key) in data,
             set: writable ? (_, key, value) => {
+                if (value == null)
+                    throw new TypeError("O valor do cabeçalho não pode ser null ou undefined.");
                 const str = String(value);
-                touched.add(lower(key));
-                names.set(lower(key), name(key));
+                if (!names.has(lower(key))) names.set(lower(key), [key]);
                 data[name(key)] = str;
                 return true;
             } : readOnly,
-            deleteProperty: writable ? (_, key) => {
-                touched.add(lower(key));
-                return delete data[name(key)];
-            } : readOnly
+            deleteProperty: writable ? (_, key) => delete data[name(key)] : readOnly
         });
+        if (replacement) {
+            for (const [key, value] of replacement) proxy[key] = value;
+        }
         function result() {
             const output = [];
             for (const pair of original) {
-                const key = lower(pair[0]);
-                if (!touched.has(key)) output.push(pair);
-                else if (names.has(key)) {
-                    if (name(key) in data) output.push([name(key), data[name(key)]]);
-                    names.delete(key);
-                }
+                const first = names.get(lower(pair[0]));
+                const current = data[first[0]];
+                if (current === first[1]) output.push(pair);
+                else if (pair === first && current !== undefined) output.push([first[0], current]);
             }
-            for (const key of touched) {
-                if (names.has(key) && name(key) in data) output.push([name(key), data[name(key)]]);
+            for (const [key, initial] of names.values()) {
+                if (initial === undefined && key in data) output.push([key, data[key]]);
             }
             return output;
         }
         return {proxy, result};
     }
 
-    // Marca só referências fora de strings. O escape de "{" nunca sai do stringify comum.
+    // Para o mesmo Number, trocar 1 por 1.0 ou 1e0 não perde algarismos.
+    function significantDigits(literal) {
+        const [mantissa] = literal.split(/[eE]/);
+        return mantissa.replace(".", "").match(/[1-9](?:\d*[1-9])?/)?.[0];
+    }
+
+    // Marca só valores fora de strings. Uma chave sem aspas mantém o corpo como texto.
     function requestBody() {
         if (text === undefined) return {value: undefined};
         const tokens = [];
-        const marked = text.replace(/"(?:[^"\\]|\\.)*"|\{\{[^{}]+\}\}/g, part => {
+        const marked = text.replace(/"(?:[^"\\]|\\.)*"|\{\{[^{}]+\}\}(?!\s*:)/g, part => {
             if (part.startsWith("{{")) return '"\\u007b' + (tokens.push(part) - 1) + '"';
             return part.startsWith('"\\u007b') ? '"{' + part.slice(7) : part;
         });
+        const references = new Set(tokens);
         const originals = new WeakMap();
+        const byValue = new Map();
+        const negativeZero = Symbol();
+        const valueKey = item => Object.is(item, -0) ? negativeZero : item;
         let value;
         try {
             value = parse(marked, function(key, item, {source}) {
                 const token = source?.startsWith('"\\u007b');
                 if (token) item = tokens[Number(item.slice(1))];
-                if (token || (typeof item === "number" && String(item) !== source)) {
+                const number = typeof item === "number";
+                if (token) byValue.set(item, source);
+                if (number) {
+                    const printed = String(item);
+                    if (printed !== source && significantDigits(printed) !== significantDigits(source))
+                        byValue.set(valueKey(item), source);
+                }
+                if (number || references.has(item) || originals.has(item)) {
                     if (!originals.has(this)) originals.set(this, new Map());
                     originals.get(this).set(key, {item, source});
                 }
@@ -102,9 +121,18 @@
             throw error;
         }
         function serialize(body) {
+            const positions = new WeakMap();
             return stringify(body, function(key, item) {
-                const old = originals.get(this === body ? value : this)?.get(key);
-                return old && Object.is(old.item, item) ? rawJSON(old.source) : item;
+                const old = positions.get(this)?.get(key);
+                if (item !== null && typeof item === "object") {
+                    positions.set(item, originals.get(item === body ? value : old?.item));
+                    return item;
+                }
+                // Fora da posição original, valores iguais são indistinguíveis. Prevalece a
+                // referência sem aspas ou o último literal que arredondou para esse número.
+                const source = old && Object.is(old.item, item)
+                    ? old.source : byValue.get(valueKey(item));
+                return source === undefined ? item : rawJSON(source);
             })?.replace(/"\\u007b(\d+)"/g, (_, i) => tokens[i]);
         }
         return {value, serialize, initial: serialize(value)};
@@ -118,7 +146,7 @@
         get headers() { return fields.proxy; },
         set headers(value) {
             if (!before) readOnly();
-            if (value !== fields.proxy) fields = headers(Object.entries(value), true);
+            if (value !== fields.proxy) fields = headers(rows, true, Object.entries(value));
         },
         get body() {
             if (reason !== undefined) throw new TypeError("Corpo indisponível em " + reason + ".");
@@ -132,7 +160,7 @@
             if (!before) readOnly();
             if (reason !== undefined) throw new TypeError("Corpo indisponível em " + reason + ".");
             if (body && Object.is(value, body.value)) return;
-            if (body?.serialize && value !== null && typeof value === "object") body.value = value;
+            if (body?.serialize && typeof value !== "string") body.value = value;
             else body = {value};
         }
     };
@@ -145,28 +173,32 @@
             return true;
         }
     } : locked);
-    Object.defineProperty(globalThis, "req", {get: () => req, set: readOnly});
+    expose("req", req);
     if (!before) {
         const [status, pairs, text, tempo] = response;
         let value;
-        try {
-            value = parse(text);
-        } catch (error) {
-            if (!(error instanceof SyntaxError)) throw error;
-            value = text;
-        }
-        const res = new Proxy({
-            status, headers: headers(pairs, false).proxy, text, tempo, body: protect(value)
-        }, locked);
-        Object.defineProperty(globalThis, "res", {get: () => res, set: readOnly});
+        expose("res", new Proxy({
+            status, headers: headers(pairs, false).proxy, text, tempo,
+            get body() {
+                if (value !== undefined) return value;
+                try {
+                    value = protect(parse(text));
+                } catch (error) {
+                    if (!(error instanceof SyntaxError)) throw error;
+                    value = text;
+                }
+                return value;
+            }
+        }, locked));
     }
-    globalThis.teste = (name, condition) => record(String(name), !!condition);
-    globalThis.faker = faker;
-    globalThis.console = {
+    expose("teste", (name, condition) => record(String(name), !!condition));
+    expose("faker", faker);
+    expose("console", {
         log(...args) {
-            record(args.map(x => typeof x === "object" ? stringify(x) : String(x)).join(" "), undefined);
+            record(args.map(x => typeof x === "object" && !(x instanceof Error)
+                ? stringify(x) : String(x)).join(" "), undefined);
         }
-    };
+    });
 
     return () => {
         let result = text;
