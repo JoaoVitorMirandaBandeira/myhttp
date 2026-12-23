@@ -2158,6 +2158,8 @@ impl Workbench {
                 self.preview_panel(self.current_request().expect("aba de requisição"), cx)
             }
         };
+        // Raw e GraphQL esticam o campo até o fim do painel; as outras abas seguem em bloco.
+        let fills = draft.request_tab == RequestTab::Body && draft.body.fills_height();
         panel().child(strip).child(
             div()
                 .id("request-editor")
@@ -2167,6 +2169,7 @@ impl Workbench {
                 .px_5()
                 .pt_3()
                 .pb_4()
+                .when(fills, |area| area.flex().flex_col())
                 .child(content),
         )
     }
@@ -2234,9 +2237,8 @@ impl Render for Workbench {
         let height =
             (viewport.height - padding.top - padding.bottom - title_height - reserved - extra)
                 .max(panel_floor);
-        let request_floor = if narrow { px(190.) } else { px(110.) };
-        let max_request = (height * 0.46).max(request_floor);
-        let response_floor = if narrow { px(280.) } else { px(110.) };
+        let (max_request, max_divider) = request_limits(height, narrow);
+        let response_floor = response_min(narrow);
         let panels_floor = if narrow { px(470.) } else { px(220.) };
         let panels = self.current_request().map(|id| {
             if side_by_side {
@@ -2283,7 +2285,7 @@ impl Render for Workbench {
                         resizable_panel()
                             .size(initial)
                             .fixed()
-                            .size_range(px(80.)..max_request)
+                            .size_range(px(80.)..max_divider)
                             .child(self.request_panel(window, cx)),
                     )
                     .child(
@@ -2487,6 +2489,21 @@ fn control(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bo
         .child(label)
 }
 
+/// Piso da resposta no empilhado: o divisor nunca a leva abaixo disso.
+fn response_min(narrow: bool) -> Pixels {
+    if narrow { px(280.) } else { px(110.) }
+}
+
+/// Limites do empilhado, sobre a altura da área dos painéis: a altura inicial da requisição
+/// (46%, no mínimo o piso) e o máximo do divisor, que deixa à resposta o seu piso. Na área
+/// baixa o máximo do divisor nunca fica abaixo da altura inicial, para que a inicial caiba.
+fn request_limits(height: Pixels, narrow: bool) -> (Pixels, Pixels) {
+    let request_floor = if narrow { px(190.) } else { px(110.) };
+    let max_initial = (height * 0.46).max(request_floor);
+    let max_divider = (height - response_min(narrow)).max(max_initial);
+    (max_initial, max_divider)
+}
+
 fn panel() -> Div {
     div()
         .size_full()
@@ -2590,13 +2607,35 @@ fn main() {
 mod tests {
     use super::{
         DismissPopup, FocusNextControl, FocusPreviousControl, HttpMethod, InputEscape, Shortcut,
-        adjacent_index, commit_method, try_update_method, workspace_bindings, workspace_shortcut,
+        adjacent_index, commit_method, request_limits, try_update_method, workspace_bindings,
+        workspace_shortcut,
     };
     use crate::tree;
     use gpui_kit::{
-        KeyBinding, KeyContext, Keymap, Keystroke,
+        KeyBinding, KeyContext, Keymap, Keystroke, Pixels,
         component::input::{IndentInline, OutdentInline},
+        px,
     };
+
+    #[test]
+    fn divisor_vai_alem_dos_46_por_cento_e_deixa_a_resposta_no_piso() {
+        let close = |value: Pixels, expected: f32| (f32::from(value) - expected).abs() < 0.01;
+        let (initial, divider) = request_limits(px(1000.), false);
+        assert!(close(initial, 460.), "altura inicial {initial:?}");
+        assert!(close(divider, 890.), "máximo do divisor {divider:?}");
+        let (initial, divider) = request_limits(px(1000.), true);
+        assert!(close(initial, 460.), "altura inicial {initial:?}");
+        assert!(close(divider, 720.), "máximo do divisor {divider:?}");
+    }
+
+    #[test]
+    fn na_janela_baixa_a_inicial_cabe_no_maximo_do_divisor() {
+        // Empilhado estreito a 470 px: 46% (216 px) passa do que sobra à resposta (190 px).
+        for (height, narrow) in [(px(230.), false), (px(470.), true), (px(518.), true)] {
+            let (initial, divider) = request_limits(height, narrow);
+            assert!(initial <= divider, "{height:?} narrow={narrow}");
+        }
+    }
 
     #[test]
     fn atalhos_do_editor_vencem_no_keymap() {
