@@ -14,6 +14,7 @@ use crate::{
     live_http,
     redaction::{Redactor, SentRequest},
     response_model,
+    response_select::selectable,
     response_view::Inspection,
     store::{Dispatch, Prepared, system_vault},
     tab_button,
@@ -246,6 +247,9 @@ impl Workbench {
                 .h(px(0.)),
             );
         if let ResponseState::Complete(exchange, inspection) = &draft.response {
+            // As linhas do corpo que continuam na tela se registram de novo ao serem pintadas.
+            inspection.selection.borrow_mut().clear();
+            let serial = inspection.serial;
             heading = heading
                 .child(
                     tab_button(
@@ -368,7 +372,12 @@ impl Workbench {
                                             .flex_1()
                                             .min_w_0()
                                             .text_color(rgb(TEXT_SECONDARY))
-                                            .child(value.clone()),
+                                            .child(selectable(
+                                                "cabecalho-recebido",
+                                                serial,
+                                                index,
+                                                value.clone(),
+                                            )),
                                     )
                             },
                         ))

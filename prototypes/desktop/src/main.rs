@@ -19,6 +19,7 @@ mod pairs;
 mod redaction;
 mod response;
 mod response_model;
+mod response_select;
 mod response_view;
 mod scope_tab;
 mod session;

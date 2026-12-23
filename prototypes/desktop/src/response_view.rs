@@ -1,6 +1,14 @@
 //! Corpo e detalhes de uma resposta: busca, árvore JSON, hexadecimal e exportação.
 
-use std::{collections::BTreeSet, ops::Range, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    ops::Range,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{base::ToggleGroup, prelude::*, *};
@@ -13,15 +21,18 @@ use crate::{
     demo::Exchange,
     response::{ResponseState, ResponseView},
     response_model::{
-        MAX_HEX_BYTES, MAX_MATCHES, MAX_TREE_ROWS, Mark, Prepared, ROWS_PER_BLOCK, TextRow,
-        repeated_headers, row_highlights, row_of, tree_rows,
+        MAX_HEX_BYTES, MAX_MATCHES, MAX_TREE_ROWS, Prepared, ROWS_PER_BLOCK, TextRow,
+        repeated_headers, row_of, tree_rows,
     },
+    response_select::{BodyContext, BodySelection, line_highlights, selectable, text_line},
     theme::*,
 };
 
-const MATCH_BG: u32 = 0x5c4a1e;
 /// Largura aproximada de um caractere monoespaçado, em relação ao tamanho da fonte.
 const CHAR_WIDTH: f32 = 0.6;
+
+/// Uma resposta nova recebe um número novo: os ids dos textos selecionáveis não se repetem.
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// O estado de inspeção de uma resposta recebida. Some junto com ela.
 pub struct Inspection {
@@ -36,6 +47,10 @@ pub struct Inspection {
     search: Option<Search>,
     scroll: ScrollHandle,
     save_notice: Option<Result<String, String>>,
+    /// Identifica esta resposta nos ids dos textos selecionáveis.
+    pub(crate) serial: u64,
+    /// Intervalos selecionados das linhas do corpo pintadas no último quadro.
+    pub(crate) selection: BodySelection,
 }
 
 struct Search {
@@ -61,6 +76,8 @@ impl Inspection {
             search: None,
             scroll: ScrollHandle::new(),
             save_notice: None,
+            serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
+            selection: Rc::default(),
         }
     }
 
@@ -116,7 +133,7 @@ impl Inspection {
     }
 }
 
-fn shown_text(exchange: &Exchange, view: ResponseView) -> &str {
+pub(crate) fn shown_text(exchange: &Exchange, view: ResponseView) -> &str {
     if view == ResponseView::Original {
         &exchange.original
     } else {
@@ -506,7 +523,6 @@ impl Workbench {
                     ))
                 }
             } else {
-                let text = shown_text(exchange, view);
                 let json = exchange.is_json && view == ResponseView::Pretty;
                 let (matches, current) =
                     inspection.search.as_ref().map_or((&[][..], 0), |search| {
@@ -517,6 +533,13 @@ impl Workbench {
                 } else {
                     &inspection.data.formatted_colors
                 };
+                let context = Rc::new(BodyContext::new(
+                    exchange.clone(),
+                    view,
+                    inspection.serial,
+                    inspection.selection.clone(),
+                    self.focus.clone(),
+                ));
                 content.children(
                     rows.iter()
                         .enumerate()
@@ -526,7 +549,9 @@ impl Workbench {
                             let row_colors = colors
                                 .get(index)
                                 .map_or(&[][..], |colors| colors.as_slice());
-                            text_line(text, row, json, row_colors, wrap, matches, current)
+                            let highlights =
+                                line_highlights(&row.range, row_colors, matches, current);
+                            text_line(index, row, json, highlights, wrap, &context)
                         }),
                 )
             };
@@ -614,32 +639,43 @@ impl Workbench {
     ) -> Stateful<Div> {
         let data = &inspection.data;
         let size = exchange.body_len();
+        // Cada texto selecionável tem id próprio nesta resposta e a posição dele na cópia.
+        let serial = inspection.serial;
+        let mut order = 0;
+        let mut select = |text: String| {
+            order += 1;
+            selectable("detalhe", serial, order, text)
+        };
         let mut lines = vec![
             heading("Resposta"),
-            field("Status", &exchange.status_text),
+            field("Status", select(exchange.status_text.to_string())),
             field(
                 "Tamanho do corpo",
-                &format!("{} ({size} bytes)", size_label(size as u64)),
+                select(format!("{} ({size} bytes)", size_label(size as u64))),
             ),
-            field("Versão HTTP", exchange.http_version),
+            field("Versão HTTP", select(exchange.http_version.to_owned())),
         ];
         lines.push(field(
             "Primeiro byte",
-            &format!("{} ms", exchange.transport.ttfb.as_millis()),
+            select(format!("{} ms", exchange.transport.ttfb.as_millis())),
         ));
         lines.push(field(
             "Tempo total",
-            &format!("{} ms", exchange.duration_ms),
+            select(format!("{} ms", exchange.duration_ms)),
         ));
         if let Some(url) = &data.final_url {
-            lines.push(field("URL final", url));
+            lines.push(field("URL final", select(url.to_owned())));
         }
 
         lines.push(heading("Redirecionamentos"));
         if data.redirects.is_empty() {
             lines.push(note("Nenhum redirecionamento seguido."));
         } else {
-            lines.extend(data.redirects.iter().map(|hop| div().child(hop.clone())));
+            lines.extend(
+                data.redirects
+                    .iter()
+                    .map(|hop| div().child(select(hop.to_owned()))),
+            );
         }
 
         lines.push(heading("Cabeçalhos repetidos"));
@@ -648,11 +684,11 @@ impl Workbench {
             lines.push(note("Nenhum."));
         }
         for (name, values) in repeated {
-            lines.push(field(&name, &format!("{} valores", values.len())));
+            lines.push(field(&name, select(format!("{} valores", values.len()))));
             lines.extend(
                 values
                     .into_iter()
-                    .map(|value| div().pl_4().child(value.to_owned())),
+                    .map(|value| div().pl_4().child(select(value.to_owned()))),
             );
         }
 
@@ -661,7 +697,7 @@ impl Workbench {
         lines.push(note(
             "Segredos mascarados e JSON reformatado. É a requisição preparada: o que o transporte acrescenta no envio (Host, Content-Length, cookies, proxy) não aparece.",
         ));
-        lines.push(div().child(format!("{} {}", sent.method, sent.url)));
+        lines.push(div().child(select(format!("{} {}", sent.method, sent.url))));
         lines.push(
             div().children(
                 sent.headers
@@ -669,7 +705,7 @@ impl Workbench {
                     .enumerate()
                     .map(|(index, (name, value))| {
                         let Some(actual) = sent.revealable_header(index) else {
-                            return field(name, value).into_any_element();
+                            return field(name, select(value.to_owned())).into_any_element();
                         };
                         let revealed = inspection.header_revealed(index);
                         let shown = if revealed { actual } else { value.as_str() };
@@ -678,11 +714,17 @@ impl Workbench {
                         } else {
                             format!("Mostrar {name}")
                         };
+                        // O botão continua não selecionável: o clique revela ou esconde o valor.
                         action(("sent-header", index))
                             .accessibility_label(label)
                             .justify_start()
                             .w_full()
-                            .child(div().flex_1().min_w_0().child(field(name, shown).w_full()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(field(name, shown.to_owned()).w_full()),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let Some(id) = this.current_request() else {
                                     return;
@@ -702,7 +744,7 @@ impl Workbench {
                 if sent.body_clipped {
                     lines.push(note("Corpo enviado cortado nos primeiros 64 KiB."));
                 }
-                lines.push(div().child(body.clone()));
+                lines.push(div().child(select(body.to_owned())));
             }
             None => lines.push(note("Sem corpo.")),
         }
@@ -731,7 +773,7 @@ fn heading(title: &'static str) -> Div {
         .child(title)
 }
 
-fn field(name: &str, value: &str) -> Div {
+fn field(name: &str, value: impl IntoElement) -> Div {
     div()
         .flex()
         .gap_3()
@@ -749,7 +791,7 @@ fn field(name: &str, value: &str) -> Div {
                 .flex_1()
                 .min_w_0()
                 .text_color(rgb(TEXT_SECONDARY))
-                .child(value.to_owned()),
+                .child(value),
         )
 }
 
@@ -882,60 +924,6 @@ fn hex_line(row: &HexRow) -> Div {
             "{:08x}  {:<47}  {}",
             row.offset, row.hex, row.ascii
         ))
-}
-
-fn text_line(
-    text: &str,
-    row: &TextRow,
-    json: bool,
-    colors: &[(Range<usize>, u32)],
-    wrap: bool,
-    matches: &[Range<usize>],
-    current: usize,
-) -> Div {
-    let line = &text[row.range.clone()];
-    let highlights: Vec<(Range<usize>, HighlightStyle)> =
-        row_highlights(&row.range, colors, matches, current)
-            .into_iter()
-            .map(|(range, color, mark)| {
-                let (color, background) = match mark {
-                    Mark::None => (color, None),
-                    Mark::Match => (color, Some(MATCH_BG)),
-                    Mark::Current => (Some(ON_ACCENT), Some(ACCENT)),
-                };
-                (
-                    range,
-                    HighlightStyle {
-                        color: color.map(|color| rgb(color).into()),
-                        background_color: background.map(|color| rgb(color).into()),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect();
-    let content = StyledText::new(line.to_owned()).with_highlights(highlights);
-    div()
-        .flex()
-        .flex_none()
-        .min_h(px(CODE_LINE))
-        .text_color(rgb(TEXT_SECONDARY))
-        .when(wrap, |line| line.w_full())
-        .when(!wrap, |line| line.h(px(CODE_LINE)).whitespace_nowrap())
-        .when(json, |line| {
-            line.child(
-                div()
-                    .w(px(40.))
-                    .flex_none()
-                    .text_color(rgb(TEXT_SUBTLE))
-                    .children(row.number.map(|number| number.to_string())),
-            )
-        })
-        .child(
-            div()
-                .when(wrap, |cell| cell.flex_1().min_w_0())
-                .when(!wrap, |cell| cell.flex_none())
-                .child(content),
-        )
 }
 
 #[cfg(test)]
