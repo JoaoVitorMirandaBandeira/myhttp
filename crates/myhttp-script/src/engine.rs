@@ -11,7 +11,7 @@ use rquickjs::{
     Runtime, context::EvalOptions, convert::List, promise::PromiseHookType,
 };
 
-use crate::{Body, Limits, Outcome, ScriptError, ScriptRequest, ScriptResponse, Test};
+use crate::{Body, Hooks, Limits, Outcome, ScriptError, ScriptRequest, ScriptResponse, Test};
 
 #[derive(Default)]
 struct Output {
@@ -41,15 +41,18 @@ impl Output {
     }
 }
 
-pub(super) fn run(
+/// Executa com cancelamento e validação do aplicativo. A resposta distingue
+/// o script de depois, que conserva as gravações anteriores a um erro.
+pub fn run(
     script: &str,
     env: &[(String, String)],
     req: &ScriptRequest,
     res: Option<&ScriptResponse>,
     limits: Limits,
+    hooks: Hooks,
 ) -> Outcome {
     let output = Rc::new(RefCell::new(Output::default()));
-    let result = execute(script, env, req, res, limits, output.clone());
+    let result = execute(script, env, req, res, limits, hooks, output.clone());
     let Output {
         changes,
         mut outcome,
@@ -71,6 +74,7 @@ fn execute(
     req: &ScriptRequest,
     res: Option<&ScriptResponse>,
     limits: Limits,
+    hooks: Hooks,
     output: Rc<RefCell<Output>>,
 ) -> std::result::Result<Option<ScriptRequest>, ScriptError> {
     let start = Instant::now();
@@ -81,7 +85,9 @@ fn execute(
     let runtime = Runtime::new().map_err(memory_error)?;
     runtime.set_memory_limit(limits.memory_bytes.max(1));
     runtime.set_max_stack_size(limits.stack_bytes.max(1));
-    runtime.set_interrupt_handler(Some(Box::new(move || start.elapsed() >= limits.timeout)));
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        (hooks.cancelled)() || start.elapsed() >= limits.timeout
+    })));
     let context = Context::full(&runtime).map_err(memory_error)?;
 
     // Uma promessa pode ficar pendente sem enfileirar trabalho nem ser o último valor.
@@ -106,7 +112,7 @@ fn execute(
 
     let result = context.with(|ctx| {
         let evaluate = || -> Result<_> {
-            let finish = install(&ctx, env, req, res, limits, output)?;
+            let finish = install(&ctx, env, req, res, limits, hooks.variable_error, output)?;
             let mut options = EvalOptions::default();
             options.filename = Some("script.js".into());
             ctx.eval_with_options::<(), _>(script, options)?;
@@ -175,6 +181,7 @@ fn install<'js>(
     req: &ScriptRequest,
     res: Option<&ScriptResponse>,
     limits: Limits,
+    variable_error: fn(&str) -> Option<String>,
     output: Rc<RefCell<Output>>,
 ) -> Result<Function<'js>> {
     let faker = Object::new(ctx.clone())?;
@@ -199,6 +206,9 @@ fn install<'js>(
     let change = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, key: String, value: Option<String>, restored: bool| {
+            if let Some(message) = variable_error(&key) {
+                return Err(Exception::throw_message(&ctx, &message));
+            }
             if value
                 .as_deref()
                 .is_some_and(|v| v.contains("myhttp-secret://"))
@@ -230,12 +240,20 @@ fn install<'js>(
             Ok(())
         },
     )?;
-    let (body, reason) = match &req.body {
-        Body::Absent => (None, None),
-        Body::Text(text) => (Some(text), None),
-        Body::Unavailable(reason) => (None, Some(reason)),
+    let (body, json, reason) = match &req.body {
+        Body::Absent => (None, false, None),
+        Body::Json(text) => (Some(text), true, None),
+        Body::Text(text) => (Some(text), false, None),
+        Body::Unavailable(reason) => (None, false, Some(reason)),
     };
-    let request = List((&req.method, &req.url, pairs(&req.headers), body, reason));
+    let request = List((
+        &req.method,
+        &req.url,
+        pairs(&req.headers),
+        body,
+        reason,
+        json,
+    ));
     let response = res.map(|r| List((r.status, pairs(&r.headers), &r.text, r.tempo)));
     let init: Function = ctx.eval(include_str!("prelude.js"))?;
     init.call((pairs(env), request, response, faker, record, change))
@@ -259,7 +277,9 @@ fn changed_request(
     }
     let body = match req.body {
         Body::Unavailable(_) => req.body.clone(),
-        _ => body.map_or(Body::Absent, Body::Text),
+        Body::Json(_) => body.map_or(Body::Absent, Body::Json),
+        // Sem corpo antes, o texto vira de texto; a janela decide pelo conteúdo.
+        Body::Absent | Body::Text(_) => body.map_or(Body::Absent, Body::Text),
     };
     let request = ScriptRequest {
         method,

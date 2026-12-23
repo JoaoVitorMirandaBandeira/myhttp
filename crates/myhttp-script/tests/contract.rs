@@ -10,7 +10,7 @@ fn request() -> ScriptRequest {
         headers: [("A", "1"), ("X-Id", "{{id}}"), ("a", "2"), ("x-ID", "3")]
             .map(|(k, v)| (k.into(), v.into()))
             .into(),
-        body: Body::Text(r#"{ "id": 9007199254740993, "n": {{x}}, "s":"{{x}}" }"#.into()),
+        body: Body::Json(r#"{ "id": 9007199254740993, "n": {{x}}, "s":"{{x}}" }"#.into()),
     }
 }
 
@@ -259,10 +259,10 @@ fn edita_json_sem_arredondar_inteiros_nem_confundir_referencias() {
     assert_eq!(copy.request, out.request);
     assert_eq!(
         out.request.unwrap().body,
-        Body::Text(r#"{"id":9007199254740993,"n":{{x}},"s":"{{x}}","extra":[1]}"#.into())
+        Body::Json(r#"{"id":9007199254740993,"n":{{x}},"s":"{{x}}","extra":[1]}"#.into())
     );
     let req = ScriptRequest {
-        body: Body::Text(r#"{"a":[{{ x }},{{faker.nome}}],"b":"\"{{x}}","c":"\u007b0"}"#.into()),
+        body: Body::Json(r#"{"a":[{{ x }},{{faker.nome}}],"b":"\"{{x}}","c":"\u007b0"}"#.into()),
         ..request()
     };
     let out = success(run_before(
@@ -273,7 +273,7 @@ fn edita_json_sem_arredondar_inteiros_nem_confundir_referencias() {
     ));
     assert_eq!(
         out.request.unwrap().body,
-        Body::Text(r#"{"a":[4,{{faker.nome}}],"b":"\"{{x}}","c":"{0"}"#.into())
+        Body::Json(r#"{"a":[4,{{faker.nome}}],"b":"\"{{x}}","c":"{0"}"#.into())
     );
 }
 
@@ -343,13 +343,13 @@ fn preserva_literais_em_copias_e_deslocamentos() {
         ),
     ] {
         let req = ScriptRequest {
-            body: Body::Text(text.into()),
+            body: Body::Json(text.into()),
             ..request()
         };
         let out = success(run_before(script, &[], &req, Limits::default()));
         assert_eq!(
             out.request.unwrap().body,
-            Body::Text(expected.into()),
+            Body::Json(expected.into()),
             "{script}"
         );
     }
@@ -358,13 +358,13 @@ fn preserva_literais_em_copias_e_deslocamentos() {
 #[test]
 fn referencia_como_chave_mantem_corpo_textual() {
     let req = ScriptRequest {
-        body: Body::Text("{ {{k}}: 1 }".into()),
+        body: Body::Json("{ {{k}}: 1 }".into()),
         ..request()
     };
     let out = success(run_before("req.body += '!';", &[], &req, Limits::default()));
     assert_eq!(
         out.request.unwrap().body,
-        Body::Text("{ {{k}}: 1 }!".into())
+        Body::Json("{ {{k}}: 1 }!".into())
     );
 }
 
@@ -582,4 +582,39 @@ fn limites_insuficientes_para_inicializacao() {
                 .is_some()
         );
     }
+}
+
+#[test]
+fn corpo_de_texto_nunca_vira_objeto_mesmo_com_json() {
+    let script = "env.tipo = typeof req.body;";
+    let json = ScriptRequest {
+        body: Body::Json(r#"{"a":1}"#.into()),
+        ..request()
+    };
+    let out = success(run_before(script, &[], &json, Limits::default()));
+    assert_eq!(out.env, [("tipo".to_owned(), Some("object".to_owned()))]);
+    let text = ScriptRequest {
+        body: Body::Text(r#"{"a":1}"#.into()),
+        ..request()
+    };
+    let out = success(run_before(script, &[], &text, Limits::default()));
+    assert_eq!(out.env, [("tipo".to_owned(), Some("string".to_owned()))]);
+    assert!(out.request.is_none());
+}
+
+#[test]
+fn cancelamento_interrompe_o_antes_sem_aplicar_mudancas() {
+    let out = myhttp_script::run(
+        "env.x = 1; while (true) {}",
+        &[],
+        &request(),
+        None,
+        Limits::default(),
+        myhttp_script::Hooks {
+            cancelled: Box::new(|| true),
+            ..Default::default()
+        },
+    );
+    assert!(out.env.is_empty());
+    assert!(!out.error.unwrap().message.contains("Tempo limite"));
 }
