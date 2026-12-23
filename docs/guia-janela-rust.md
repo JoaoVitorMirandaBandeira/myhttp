@@ -222,6 +222,23 @@ Ao importar do Postman, coleções, pastas e requisições entram, mas os **scri
 - Com o mouse, selecione um trecho do texto em **Formatado** ou **Original**, dos cabeçalhos recebidos ou de **Detalhes** e copie com Ctrl+C. A cópia de um trecho que atravessa linhas leva as quebras reais do corpo. A **Árvore** e o hexadecimal não têm seleção.
 - **Detalhes** mostra status, tamanho, versão HTTP e tempos. Mostra também a URL final. Os cabeçalhos repetidos aparecem sempre. A **Requisição enviada** vem com segredos mascarados e JSON formatado. O que o transporte acrescenta (Host, Content-Length, cookies, proxy) não aparece.
 
+## Executar coleções
+
+- No menu de uma **coleção** ou **pasta** (na árvore, pelo botão direito ou **Menu**), escolha **Executar…**. Ela abre a aba **Executar** da coleção ou pasta. Só uma aba de execução existe por vez: se já houver uma rodando, a janela pede para cancelá-la antes de abrir outra.
+- **Requisições**: a lista segue a ordem da árvore, com uma caixa por requisição. **Marcar todas** e **Desmarcar todas** atalham. Só as marcadas são executadas; as demais não são enviadas.
+- **Ambiente**: começa com o ambiente ativo, com os valores que aparecem na tela. **Executar sem ambiente** roda sem ambiente. Os valores que os scripts gravam em `env` valem só nesta execução; o ambiente salvo não muda.
+- **Dados**: **Escolher…** abre um arquivo CSV (uma iteração por linha, com cabeçalho) ou JSON (uma lista de objetos, um por iteração). A tela mostra quantas iterações serão feitas. Sem arquivo, é uma iteração. **Remover** volta a uma iteração.
+- **Se der erro**: **Parar** encerra na primeira falha. **Continuar** segue com as iterações e etapas seguintes.
+- As requisições, pastas e a coleção são executadas como estão **salvas** no arquivo. Se houver alterações não salvas nelas, a tela avisa, mas não bloqueia a execução. O ambiente usa os valores que estão na tela.
+- Requisições com corpo **Arquivo** ou **Multipart** não são enviadas pela execução nesta versão: a etapa falha com aviso de preparo, e a tela avisa antes de rodar. O envio normal da janela não muda.
+- Os cookies recebidos numa etapa valem nas seguintes, como nos envios da janela, se **Usar cookies** estiver ligado na aba **Rede**.
+- **Executar** inicia a execução, e a janela continua respondendo. O progresso aparece por iteração e requisição: estado (aguardando, enviando, status HTTP), duração e testes (por exemplo, `2/3`). A tela não mostra textos de erro durante a execução.
+- **Cancelar** interrompe o envio em curso e não envia as etapas que faltavam. Fechar a aba ou a janela também cancela, sem perguntar.
+- Ao terminar, o **Resultado** mostra enviadas, falharam, não executadas e o tempo. Clicar numa linha abre os detalhes: erro, verificações, testes e registros de script. Erros, segredos e registros aparecem já mascarados.
+- **Salvar relatório JSON…** e **Salvar relatório JUnit…** gravam o relatório, com os mesmos valores mascarados. **Voltar à preparação** prepara outra execução.
+- A tabela mostra até 200 linhas, com aviso quando há mais. O relatório salvo traz todas.
+- Execuções feitas pela janela **não entram no Histórico** nesta versão.
+
 ## Rede
 
 - Na barra lateral, **Rede** abre a aba **Rede** (item **Proxy e cookies**). Ela vale para os envios deste workspace.

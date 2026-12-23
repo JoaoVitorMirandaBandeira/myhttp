@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Repassa a escolha de runtime do `myhttp-secrets`; a janela a desliga, como faz no `myhttp-history`.
+default = ["runtime-tokio"]
+runtime-tokio = ["myhttp-secrets/runtime-tokio"]
+
 [dependencies]
 myhttp-core = { path = "../myhttp-core" }
 myhttp-script = { path = "../myhttp-script" }
-myhttp-secrets = { path = "../myhttp-secrets" }
+myhttp-secrets = { path = "../myhttp-secrets", default-features = false }
 myhttp-transport = { path = "../myhttp-transport" }
 base64.workspace = true
 serde.workspace = true

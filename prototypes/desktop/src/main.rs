@@ -22,6 +22,8 @@ mod response;
 mod response_model;
 mod response_select;
 mod response_view;
+mod run_model;
+mod run_tab;
 mod scope_tab;
 mod script_results;
 mod script_tab;
@@ -61,6 +63,7 @@ use network::Network;
 use network_tab::NetworkPanel;
 use pairs::{PairEditor, PairKind};
 use response::{ResponseState, ResponseTab, ResponseView};
+use run_tab::RunTab;
 use scope_tab::ScopeTab;
 use session::CloseWarning;
 use store::{Active, Form, Store, auth_label};
@@ -595,6 +598,8 @@ enum TabKey {
     Environment(usize),
     Scope(usize),
     Network,
+    /// A execução de coleção ou pasta. Só uma aba existe.
+    Run,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -699,6 +704,8 @@ struct Workbench {
     stacked_panels: [StackedPanel; RequestTab::ALL.len()],
     history: HistoryPanel,
     network: NetworkPanel,
+    /// A execução aberta, se houver aba de execução.
+    run_tab: Option<RunTab>,
     oauth: oauth::OAuthPanel,
     completion: completion::CompletionState,
     _filter_subscription: Subscription,
@@ -809,6 +816,7 @@ impl Workbench {
             }),
             history,
             network: NetworkPanel::new(network, window, cx),
+            run_tab: None,
             oauth: oauth::OAuthPanel::default(),
             completion: completion::CompletionState::default(),
             _filter_subscription: filter_subscription,
@@ -932,6 +940,10 @@ impl Workbench {
         }
         self.completion.dismiss();
         self.active = Some(key);
+        // Ao voltar à aba, a prévia reflete o que está salvo e o ambiente da tela.
+        if key == TabKey::Run {
+            self.run_refresh(cx);
+        }
         self.oauth.visible = false;
         self.tab_scroll.scroll_to_item(position);
         self.narrow_sidebar = false;
@@ -944,6 +956,10 @@ impl Workbench {
             return;
         };
         self.open_tabs.remove(position);
+        // Fechar a aba no meio de uma execução a cancela, pelo `Drop` da execução.
+        if closed == TabKey::Run {
+            self.run_tab = None;
+        }
         if let TabKey::Scope(id) = closed {
             self.scopes[id].removed = true;
         }
@@ -1317,6 +1333,15 @@ impl Workbench {
                                     .child("NET"),
                                 self.network_dirty(cx),
                             ),
+                            TabKey::Run => (
+                                self.run_tab_name().into(),
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(10.))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("RUN"),
+                                false,
+                            ),
                         };
                         let active = self.active == Some(key);
                         div()
@@ -1486,6 +1511,8 @@ impl Workbench {
                 self.save_network(cx);
                 self.save_active_environment(cx);
             }
+            // A execução não tem nada para salvar na aba; o relatório sai pelo botão dela.
+            Some(TabKey::Run) => {}
             None => self.save_active_environment(cx),
         }
     }
@@ -2463,6 +2490,7 @@ impl Render for Workbench {
                                     self.scope_editor(id, window, cx).into_any_element()
                                 }
                                 Some(TabKey::Network) => self.network_editor(cx).into_any_element(),
+                                Some(TabKey::Run) => self.run_editor(cx).into_any_element(),
                                 Some(TabKey::Request(_)) => div()
                                     .id("workbench")
                                     .flex()

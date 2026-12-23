@@ -349,6 +349,7 @@ impl Workbench {
                     TabKey::Scope(id) => self.scope_name(id),
                     TabKey::Environment(id) => self.environments[id].label(cx).to_string(),
                     TabKey::Network => "Rede".to_owned(),
+                    TabKey::Run => "Executar".to_owned(),
                 };
                 (
                     format!("\"{name}\" tem alterações não salvas."),

@@ -485,7 +485,7 @@ pub fn auth_source(target: TabKey) -> Option<CompletionSource> {
     match target {
         TabKey::Request(id) => Some(CompletionSource::Variables(VariableTarget::Request(id))),
         TabKey::Scope(id) => Some(CompletionSource::Variables(VariableTarget::Scope(id))),
-        TabKey::Environment(_) | TabKey::Network => None,
+        TabKey::Environment(_) | TabKey::Network | TabKey::Run => None,
     }
 }
 

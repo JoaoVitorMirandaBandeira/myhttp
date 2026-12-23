@@ -248,6 +248,8 @@ impl Workbench {
             TabKey::Environment(id) => self.environment_dirty(id, cx),
             // A tela de rede guarda o formulário.
             TabKey::Network => false,
+            // A execução não guarda nada no arquivo; fechá-la cancela o que roda.
+            TabKey::Run => false,
         };
         if unsaved {
             self.open_dialog(
@@ -290,7 +292,7 @@ impl Workbench {
             TabKey::Request(id) => self.save_request(id, window, cx),
             TabKey::Scope(id) => self.save_scope(id, cx),
             TabKey::Environment(id) => self.save_environment(id, cx),
-            TabKey::Network => false,
+            TabKey::Network | TabKey::Run => false,
         };
         if saved {
             self.close_tab(tab, cx);
@@ -303,7 +305,7 @@ impl Workbench {
             TabKey::Network => return,
             TabKey::Request(id) => id,
             // Fechada, a aba de pasta ou coleção é recriada do arquivo na próxima abertura.
-            TabKey::Scope(_) => {
+            TabKey::Scope(_) | TabKey::Run => {
                 self.close_tab(tab, cx);
                 return;
             }
@@ -391,6 +393,7 @@ impl Workbench {
         if let Change::Rename(NodeRef::Request(renamed), _) = &change {
             self.show_saved_name(renamed, window, cx);
         }
+        self.run_follow_change(outcome.moved.as_ref());
         if let Some(moved) = &outcome.moved {
             self.tree.folder_moved(moved);
         }
