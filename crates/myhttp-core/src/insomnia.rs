@@ -8,8 +8,8 @@ use thiserror::Error;
 
 use crate::import::{
     Auth, FieldKind, FolderSlot, ImportIssue, ImportNote, ImportedItem, MAX_FOLDER_DEPTH,
-    NoteScope, UNKNOWN, Walk, add_content_type, is_disabled, is_truthy, join_path, non_empty_str,
-    pair_lines, replace_path_variable, safe_label, value_text,
+    NoteScope, UNKNOWN, Walk, add_content_type, commented_script, is_disabled, is_truthy,
+    join_path, non_empty_str, pair_lines, replace_path_variable, safe_label, value_text,
 };
 use crate::secret_refs::neutralize_items;
 use crate::template::{BRACES, outside_tags};
@@ -377,8 +377,10 @@ impl Tree<'_> {
         mut issues: Vec<ImportIssue>,
     ) {
         let request = resource.map;
-        if has_scripts(request) {
-            issues.push(ImportIssue::Scripts);
+        let script_before = script_text(request, "preRequestScript");
+        let script_after = script_text(request, "afterResponseScript");
+        if !script_before.is_empty() || !script_after.is_empty() {
+            issues.push(ImportIssue::DisabledScripts);
         }
         let mut template = Template::default();
         let mut url = template.rewrite(request.get("url").and_then(Value::as_str).unwrap_or(""));
@@ -434,6 +436,8 @@ impl Tree<'_> {
             auth_value,
             folder: folder.to_owned(),
             variables: Variables::new(),
+            script_before: commented_script(&script_before),
+            script_after: commented_script(&script_after),
             extra: Default::default(),
         });
     }
@@ -442,11 +446,16 @@ impl Tree<'_> {
 fn has_scripts(map: &Map<String, Value>) -> bool {
     ["preRequestScript", "afterResponseScript"]
         .into_iter()
-        .any(|key| {
-            map.get(key)
-                .and_then(Value::as_str)
-                .is_some_and(|script| !script.trim().is_empty())
-        })
+        .any(|key| !script_text(map, key).is_empty())
+}
+
+/// Código de um script do Insomnia; só espaços contam como vazio.
+fn script_text(map: &Map<String, Value>, key: &str) -> String {
+    map.get(key)
+        .and_then(Value::as_str)
+        .filter(|script| !script.trim().is_empty())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// O que um item usa de modelo e o myhttp não interpreta.

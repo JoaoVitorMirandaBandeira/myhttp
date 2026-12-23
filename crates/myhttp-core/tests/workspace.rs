@@ -13,6 +13,28 @@ use tempfile::tempdir;
 const V1: &[u8] = include_bytes!("fixtures/workspace-v1.json");
 
 #[test]
+fn scripts_are_written_only_when_present_and_survive_reopening() {
+    // Arquivo sem os campos de script abre e é gravado sem eles.
+    let workspace = Workspace::from_json(V1).unwrap();
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("workspace.json");
+    workspace.save(&path).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("script_"), "{saved}");
+    assert_eq!(Workspace::load(&path).unwrap(), workspace);
+
+    let mut with_scripts = workspace.clone();
+    let request = &mut with_scripts.collections[0].requests[0];
+    request.script_before = "// antes".to_owned();
+    request.script_after = "// depois".to_owned();
+    with_scripts.save(&path).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("\"script_before\": \"// antes\""), "{saved}");
+    assert!(saved.contains("\"script_after\": \"// depois\""), "{saved}");
+    assert_eq!(Workspace::load(&path).unwrap(), with_scripts);
+}
+
+#[test]
 fn prepares_legacy_request_using_environment_overrides() {
     let workspace = Workspace::from_json(V1).unwrap();
     assert_eq!(
@@ -169,6 +191,8 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         auth_type: AuthType::None,
                         auth_name: String::new(),
                         auth_value: String::new(),
+                        script_before: String::new(),
+                        script_after: String::new(),
                         folder: String::new(),
                         extra: Default::default(),
                     },
@@ -186,6 +210,8 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         auth_type: AuthType::Bearer,
                         auth_name: String::new(),
                         auth_value: "{{token}}".into(),
+                        script_before: String::new(),
+                        script_after: String::new(),
                         folder: "API / Itens".into(),
                         extra: Default::default(),
                     },
@@ -203,6 +229,8 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         auth_type: AuthType::Basic,
                         auth_name: "user".into(),
                         auth_value: "pass".into(),
+                        script_before: String::new(),
+                        script_after: String::new(),
                         folder: "API / Auth".into(),
                         extra: Default::default(),
                     },
@@ -220,6 +248,8 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         auth_type: AuthType::ApiHeader,
                         auth_name: "X-API-Key".into(),
                         auth_value: "{{apiKey}}".into(),
+                        script_before: String::new(),
+                        script_after: String::new(),
                         folder: "API / Auth".into(),
                         extra: Default::default(),
                     },
@@ -237,6 +267,8 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         auth_type: AuthType::ApiQuery,
                         auth_name: "api_key".into(),
                         auth_value: "{{apiKey}}".into(),
+                        script_before: String::new(),
+                        script_after: String::new(),
                         folder: "API / Auth".into(),
                         extra: Default::default(),
                     },
@@ -344,6 +376,8 @@ fn matches_python_core_preparation_equivalence() {
                     auth_type: AuthType::Basic,
                     auth_name: "user".into(),
                     auth_value: "pass".into(),
+                    script_before: String::new(),
+                    script_after: String::new(),
                     folder: String::new(),
                     extra: Default::default(),
                 },
@@ -361,6 +395,8 @@ fn matches_python_core_preparation_equivalence() {
                     auth_type: AuthType::ApiQuery,
                     auth_name: String::new(),
                     auth_value: "secret".into(),
+                    script_before: String::new(),
+                    script_after: String::new(),
                     folder: String::new(),
                     extra: Default::default(),
                 },
@@ -429,6 +465,8 @@ fn upload_round_trips_without_reading_disk_and_resolves_variables() {
                     auth_type: AuthType::None,
                     auth_name: String::new(),
                     auth_value: String::new(),
+                    script_before: String::new(),
+                    script_after: String::new(),
                     folder: String::new(),
                     variables: BTreeMap::from([("arquivo".into(), "inexistente.bin".into())]),
                     extra: BTreeMap::new(),
@@ -469,6 +507,8 @@ fn upload_round_trips_without_reading_disk_and_resolves_variables() {
                     auth_type: AuthType::None,
                     auth_name: String::new(),
                     auth_value: String::new(),
+                    script_before: String::new(),
+                    script_after: String::new(),
                     folder: String::new(),
                     variables: BTreeMap::from([("sufixo".into(), "final".into())]),
                     extra: BTreeMap::new(),
@@ -620,6 +660,8 @@ fn upload_validation_rejects_head_conflicts_and_missing_variables() {
                 auth_type: AuthType::None,
                 auth_name: String::new(),
                 auth_value: String::new(),
+                script_before: String::new(),
+                script_after: String::new(),
                 folder: String::new(),
                 variables: BTreeMap::new(),
                 extra: BTreeMap::new(),

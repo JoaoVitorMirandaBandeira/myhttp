@@ -45,11 +45,15 @@ pub enum FieldKind {
     Auth,
     Url,
     Body,
+    Scripts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportIssue {
+    /// Pasta ou coleção com script: não há onde guardá-lo.
     Scripts,
+    /// Scripts da requisição foram guardados comentados, sem execução.
+    DisabledScripts,
     /// O tipo vem de uma lista fixa; o texto do arquivo nunca é repetido.
     UnsupportedAuth(&'static str),
     UnsupportedBody(&'static str),
@@ -93,6 +97,7 @@ impl fmt::Display for FieldKind {
             Self::Auth => "autenticação",
             Self::Url => "URL",
             Self::Body => "corpo",
+            Self::Scripts => "scripts",
         })
     }
 }
@@ -101,6 +106,9 @@ impl fmt::Display for ImportIssue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Scripts => formatter.write_str("Scripts não são importados nem executados."),
+            Self::DisabledScripts => formatter.write_str(
+                "Scripts importados desativados, como comentário: reescreva no formato do myhttp.",
+            ),
             Self::UnsupportedAuth(kind) => write!(
                 formatter,
                 "Autenticação incompatível ({kind}): definida como Nenhuma, sem herdar outra credencial."
@@ -272,7 +280,8 @@ struct GroupScope {
 }
 
 fn read_group_scope(group: &Map<String, Value>, issues: &mut Vec<ImportIssue>) -> GroupScope {
-    if is_truthy(group.get("event"), false) {
+    let scripts = postman_scripts(group.get("event"));
+    if !scripts.before.is_empty() || !scripts.after.is_empty() || scripts.other {
         issues.push(ImportIssue::Scripts);
     }
     GroupScope {
@@ -435,7 +444,11 @@ impl Walk {
         };
 
         let mut issues = Vec::new();
-        if is_truthy(item.get("event"), false) {
+        let scripts = postman_scripts(item.get("event"));
+        if !scripts.before.is_empty() || !scripts.after.is_empty() {
+            issues.push(ImportIssue::DisabledScripts);
+        }
+        if scripts.other {
             issues.push(ImportIssue::Scripts);
         }
         let variables = read_variables(item.get("variable"), &mut issues);
@@ -474,9 +487,80 @@ impl Walk {
             auth_name,
             auth_value,
             folder: folder.to_owned(),
+            script_before: commented_script(&scripts.before),
+            script_after: commented_script(&scripts.after),
             extra: Default::default(),
         });
     }
+}
+
+/// Scripts de um `event` do Postman. `other` indica código de um `listen` que o myhttp não lê.
+pub(crate) struct PostmanScripts {
+    pub(crate) before: String,
+    pub(crate) after: String,
+    pub(crate) other: bool,
+}
+
+/// Junta o código de cada `event` ativo, por `listen`. Evento desativado ou sem código não conta.
+pub(crate) fn postman_scripts(event: Option<&Value>) -> PostmanScripts {
+    let mut scripts = PostmanScripts {
+        before: String::new(),
+        after: String::new(),
+        other: false,
+    };
+    let entries = event.and_then(Value::as_array).into_iter().flatten();
+    for entry in entries.filter_map(Value::as_object) {
+        if is_truthy(entry.get("disabled"), false) {
+            continue;
+        }
+        let code = match entry.get("script").and_then(Value::as_object) {
+            Some(script) => match script.get("exec") {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Array(lines)) => lines
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            },
+            None => String::new(),
+        };
+        if code.trim().is_empty() {
+            continue;
+        }
+        let target = match non_empty_str(entry.get("listen")) {
+            Some("prerequest") => &mut scripts.before,
+            Some("test") => &mut scripts.after,
+            _ => {
+                scripts.other = true;
+                continue;
+            }
+        };
+        if !target.is_empty() {
+            target.push('\n');
+        }
+        target.push_str(&code);
+    }
+    scripts
+}
+
+/// Comenta cada linha de um script importado, para que não seja executado. Vazio continua vazio.
+/// Além de `\n`, separam linhas `\r`, U+2028 e U+2029, que o JavaScript também reconhece.
+pub(crate) fn commented_script(text: &str) -> String {
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    text.replace("\r\n", "\n")
+        .split(['\n', '\r', '\u{2028}', '\u{2029}'])
+        .map(|line| {
+            if line.is_empty() {
+                "//".to_owned()
+            } else {
+                format!("// {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Acrescenta o `Content-Type`, a menos que a requisição já defina um.

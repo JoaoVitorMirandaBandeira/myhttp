@@ -17,6 +17,8 @@ fn workspace(edit: impl FnOnce(&mut Request)) -> Workspace {
         auth_type: AuthType::None,
         auth_name: String::new(),
         auth_value: String::new(),
+        script_before: String::new(),
+        script_after: String::new(),
         folder: String::new(),
         variables: Default::default(),
         extra: Default::default(),

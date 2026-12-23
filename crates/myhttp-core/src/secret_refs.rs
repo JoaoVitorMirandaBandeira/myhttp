@@ -122,6 +122,10 @@ pub(crate) fn strip_request(request: &mut Request) -> Removed {
         strip_references(&mut request.auth_name) + strip_references(&mut request.auth_value),
     );
     removed.add(FieldKind::Url, strip_references(&mut request.url));
+    removed.add(
+        FieldKind::Scripts,
+        strip_references(&mut request.script_before) + strip_references(&mut request.script_after),
+    );
     removed.add(FieldKind::Headers, strip_pairs(&mut request.headers, ':'));
     removed.add(FieldKind::Params, strip_pairs(&mut request.params, '='));
     if request.body_type == BodyType::Form {

@@ -89,7 +89,11 @@ fn nested_collection_migrates_request_details_and_notes() {
     assert_eq!(
         imported.notes,
         [
-            note(NoteScope::Request, "Pasta / Editar", ImportIssue::Scripts),
+            note(
+                NoteScope::Request,
+                "Pasta / Editar",
+                ImportIssue::DisabledScripts
+            ),
             note(
                 NoteScope::Request,
                 "Pasta / Upload",
@@ -148,14 +152,14 @@ fn nested_collection_migrates_request_details_and_notes() {
 fn imports_all_auth_modes_body_modes_and_nested_folders() {
     let data = json!({
         "info": {"name": "API"},
-        "event": [{"listen": "prerequest"}],
+        "event": [{"listen": "prerequest", "script": {"exec": ["console.log('colecao')"]}}],
         "auth": {
             "type": "basic",
             "basic": {"username": "alice", "password": "secret"}
         },
         "item": [{
             "name": "V1",
-            "event": [{"listen": "test"}],
+            "event": [{"listen": "test", "script": {"exec": ["console.log('pasta')"]}}],
             "item": [{
                 "name": "Admin",
                 "item": [{
@@ -354,7 +358,7 @@ fn handles_structured_urls_path_variables_string_requests_and_defaults() {
 fn report_label_cuts_query_before_removing_url_user() {
     let data = json!({"item": [{
         "name": "https://ana:SEGREDO@api.example/a?email=ana@example.com&token=SEGREDO",
-        "event": [{"listen": "test"}],
+        "event": [{"listen": "test", "script": {"exec": ["throw Error()"]}}],
         "request": "https://example.com"
     }]});
     let imported = import_postman_value(&data).unwrap();
@@ -363,7 +367,7 @@ fn report_label_cuts_query_before_removing_url_user() {
         [note(
             NoteScope::Request,
             "https://api.example/a",
-            ImportIssue::Scripts
+            ImportIssue::DisabledScripts
         )]
     );
 }
@@ -537,7 +541,7 @@ fn fixture_keeps_scopes_common_bodies_and_reports_each_item() {
             note(
                 NoteScope::Request,
                 "Pedidos / Público",
-                ImportIssue::Scripts
+                ImportIssue::DisabledScripts
             ),
             note(
                 NoteScope::Folder,
@@ -593,7 +597,7 @@ fn fixture_keeps_scopes_common_bodies_and_reports_each_item() {
     );
     assert_eq!(request("Formulário").body, "a=1\n# senha=SEGREDO-campo");
 
-    // Nem script, nem exemplo, nem variável ou corpo desativado chegam ao workspace.
+    // Scripts de coleção e pasta não chegam ao workspace. O da requisição chega comentado.
     let workspace = Workspace {
         collections: vec![collection.clone()],
         ..Workspace::default()
@@ -602,8 +606,10 @@ fn fixture_keeps_scopes_common_bodies_and_reports_each_item() {
     let path = directory.path().join("workspace.json");
     workspace.save(&path).unwrap();
     let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("// SCRIPT-requisicao()"), "script comentado");
     for absent in [
-        "SCRIPT-",
+        "SCRIPT-colecao",
+        "SCRIPT-pasta",
         "EXEMPLO-",
         "SEGREDO-variavel-desativada",
         "SEGREDO-oauth",
@@ -702,7 +708,7 @@ fn reports_ignored_items_and_keeps_text_headers_enabled() {
         {
             "name": "texto\u{1b}[31m",
             "variable": [{"key": "local", "value": "1"}],
-            "event": [{"listen": "test"}],
+            "event": [{"listen": "test", "script": {"exec": ["throw Error()"]}}],
             "request": {"url": "https://example.com", "header": "X-A: 1\n//X-B: 2"}
         },
         folder
@@ -714,7 +720,7 @@ fn reports_ignored_items_and_keeps_text_headers_enabled() {
         [
             ImportIssue::InvalidItem,
             ImportIssue::InvalidItem,
-            ImportIssue::Scripts,
+            ImportIssue::DisabledScripts,
             ImportIssue::TooDeep,
         ]
     );
@@ -725,6 +731,91 @@ fn reports_ignored_items_and_keeps_text_headers_enabled() {
     assert_eq!(collection.requests.len(), 1);
     assert_eq!(collection.requests[0].headers, "X-A: 1\n# X-B: 2");
     assert_eq!(collection.requests[0].variables["local"], "1");
+}
+
+#[test]
+fn request_scripts_are_kept_commented_and_never_run() {
+    let data = json!({"item": [{
+        "name": "Pedido",
+        "event": [
+            {"listen": "prerequest", "script": {"exec": ["const a = 1;", "", "b()"]}},
+            {"listen": "test", "script": {"exec": "pm.test('ok', () => {})\r\nc();\u{2028}d();"}},
+            {"listen": "test", "disabled": true, "script": {"exec": ["nao_entra()"]}}
+        ],
+        "request": "https://example.com"
+    }]});
+    let imported = import_postman_value(&data).unwrap();
+    assert_eq!(
+        imported.notes,
+        [note(
+            NoteScope::Request,
+            "Pedido",
+            ImportIssue::DisabledScripts
+        )]
+    );
+    let ImportedItem::Collection(collection) = imported.item else {
+        panic!("coleção esperada");
+    };
+    let request = &collection.requests[0];
+    assert_eq!(request.script_before, "// const a = 1;\n//\n// b()");
+    assert_eq!(
+        request.script_after,
+        "// pm.test('ok', () => {})\n// c();\n// d();"
+    );
+    assert!(!request.script_before.contains("nao_entra"));
+}
+
+#[test]
+fn empty_postman_scripts_do_not_warn_at_any_level() {
+    let data = json!({
+        "event": [{"listen": "prerequest", "script": {"exec": [""]}}, {"listen": "test"}],
+        "item": [{
+            "name": "Pasta",
+            "event": [{"listen": "test", "script": {"exec": ["  "]}}],
+            "item": [{
+                "name": "Pedido",
+                "event": [
+                    {"listen": "test", "script": {"exec": []}},
+                    {"listen": "prerequest", "script": {"exec": "\n"}}
+                ],
+                "request": "https://example.com"
+            }]
+        }]
+    });
+    let imported = import_postman_value(&data).unwrap();
+    assert!(imported.notes.is_empty(), "{:?}", imported.notes);
+    let ImportedItem::Collection(collection) = imported.item else {
+        panic!("coleção esperada");
+    };
+    assert!(collection.requests[0].script_before.is_empty());
+    assert!(collection.requests[0].script_after.is_empty());
+}
+
+#[test]
+fn script_secret_references_are_removed_like_other_fields() {
+    let data = json!({"item": [{
+        "name": "Pedido",
+        "event": [{"listen": "test", "script": {"exec": [
+            "const t = \"myhttp-secret://sessao/token\";"
+        ]}}],
+        "request": "https://example.com"
+    }]});
+    let imported = import_postman_value(&data).unwrap();
+    assert_eq!(
+        imported.notes,
+        [
+            note(NoteScope::Request, "Pedido", ImportIssue::DisabledScripts),
+            note(
+                NoteScope::Request,
+                "Pedido",
+                ImportIssue::SecretReference(FieldKind::Scripts, 1)
+            ),
+        ]
+    );
+    let ImportedItem::Collection(collection) = imported.item else {
+        panic!("coleção esperada");
+    };
+    assert_eq!(collection.requests[0].script_after, "// const t = \"\";");
 }
 
 #[test]

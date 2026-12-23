@@ -1377,6 +1377,8 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
         auth_value,
         folder: String::new(),
         variables: Default::default(),
+        script_before: String::new(),
+        script_after: String::new(),
         extra: Default::default(),
     };
     let mut fields: Vec<_> = strip_request(&mut request).fields().collect();

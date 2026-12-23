@@ -346,6 +346,9 @@ struct Draft {
     parameters: PairEditor,
     headers: PairEditor,
     body: BodyDraft,
+    /// Scripts carregados do arquivo. Ainda não há editor: voltam em `form` sem mudança.
+    script_before: String,
+    script_after: String,
     request_tab: RequestTab,
     response_tab: ResponseTab,
     response_view: ResponseView,
@@ -489,6 +492,8 @@ impl Draft {
             parameters,
             headers: PairEditor::new(index, PairKind::Headers, &form.headers, window, cx),
             body,
+            script_before: form.script_before.clone(),
+            script_after: form.script_after.clone(),
             request_tab: RequestTab::Params,
             response_tab: ResponseTab::Body,
             response_view: ResponseView::Pretty,
@@ -533,6 +538,8 @@ impl Draft {
             token: auth.token,
             auth_name: auth.name,
             auth_value: auth.value,
+            script_before: self.script_before.clone(),
+            script_after: self.script_after.clone(),
         })
     }
 }

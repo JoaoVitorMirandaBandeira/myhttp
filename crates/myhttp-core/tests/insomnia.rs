@@ -103,6 +103,46 @@ fn reimport(workspace: &Workspace) -> InsomniaImport {
 }
 
 #[test]
+fn request_scripts_are_kept_commented_and_blank_ones_do_not_warn() {
+    let data = json!({
+        "_type": "export",
+        "__export_format": 4,
+        "resources": [
+            {"_id": "wrk", "_type": "workspace", "name": "Loja"},
+            {
+                "_id": "req_a", "_type": "request", "parentId": "wrk", "name": "Com script",
+                "method": "GET", "url": "https://example.com",
+                "preRequestScript": "const a = 1;\nb();", "afterResponseScript": "  \n"
+            },
+            {
+                "_id": "req_b", "_type": "request", "parentId": "wrk", "name": "Vazio",
+                "method": "GET", "url": "https://example.com",
+                "preRequestScript": " ", "afterResponseScript": ""
+            }
+        ]
+    });
+    let imported = import_insomnia(&serde_json::to_vec(&data).unwrap()).unwrap();
+    assert_eq!(
+        imported.notes,
+        [note(
+            NoteScope::Request,
+            "Com script",
+            ImportIssue::DisabledScripts
+        )]
+    );
+    let ImportedItem::Collection(collection) = &imported.items[0] else {
+        panic!("coleção esperada");
+    };
+    let with_script = &collection.requests[0];
+    assert_eq!(with_script.name, "Com script");
+    assert_eq!(with_script.script_before, "// const a = 1;\n// b();");
+    assert!(with_script.script_after.is_empty());
+    let blank = &collection.requests[1];
+    assert!(blank.script_before.is_empty());
+    assert!(blank.script_after.is_empty());
+}
+
+#[test]
 fn fixture_keeps_tree_environments_and_basic_auth_related() {
     let imported = import_insomnia(FIXTURE).unwrap();
     assert_eq!(
@@ -117,7 +157,7 @@ fn fixture_keeps_tree_environments_and_basic_auth_related() {
             note(
                 NoteScope::Request,
                 "Pedidos / Admin / Criar",
-                ImportIssue::Scripts
+                ImportIssue::DisabledScripts
             ),
             note(
                 NoteScope::Request,
@@ -196,7 +236,9 @@ fn fixture_keeps_tree_environments_and_basic_auth_related() {
     );
     assert_eq!(collection.requests[3].body, "a=1\n# b=SEGREDO-campo");
     let saved = serde_json::to_string(&workspace.collections).unwrap();
-    for absent in ["SCRIPT-", "SEGREDO-oauth", "SEGREDO-arquivo"] {
+    // O script de pasta não é guardado; o da requisição fica comentado.
+    assert!(saved.contains("// SCRIPT-depois"), "script comentado");
+    for absent in ["SCRIPT-pasta", "SEGREDO-oauth", "SEGREDO-arquivo"] {
         assert!(!saved.contains(absent), "{absent}");
     }
 
@@ -243,7 +285,10 @@ fn fixture_keeps_tree_environments_and_basic_auth_related() {
 fn import_export_import_keeps_collection_folders_environments_and_auth() {
     let first = workspace_of(&import_insomnia(FIXTURE).unwrap());
     let export = export_insomnia(&first);
-    assert_eq!(export.losses, [ExportLoss::TemplateTags]);
+    assert_eq!(
+        export.losses,
+        [ExportLoss::TemplateTags, ExportLoss::Scripts]
+    );
     assert_eq!(export.document["_type"], "export");
     assert_eq!(export.document["__export_format"], 4);
 
@@ -272,8 +317,18 @@ fn import_export_import_keeps_collection_folders_environments_and_auth() {
         find("Loja sintética")["_id"]
     );
 
+    // A exportação não leva scripts: a volta é comparada sem eles.
+    let mut expected = first.clone();
+    for request in expected
+        .collections
+        .iter_mut()
+        .flat_map(|collection| collection.requests.iter_mut())
+    {
+        request.script_before.clear();
+        request.script_after.clear();
+    }
     let second = reimport(&first);
-    assert_eq!(comparable(workspace_of(&second)), comparable(first));
+    assert_eq!(comparable(workspace_of(&second)), comparable(expected));
 }
 
 #[test]
@@ -512,6 +567,8 @@ fn request(name: &str, folder: &str) -> Request {
         auth_value: String::new(),
         folder: folder.into(),
         variables: Default::default(),
+        script_before: String::new(),
+        script_after: String::new(),
         extra: Default::default(),
     }
 }

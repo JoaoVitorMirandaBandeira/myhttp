@@ -52,6 +52,7 @@ pub enum ExportLoss {
     VariableNames,
     VariablePrecedence,
     TemplateTags,
+    Scripts,
 }
 
 impl fmt::Display for ExportLoss {
@@ -85,6 +86,7 @@ impl fmt::Display for ExportLoss {
             Self::TemplateTags => {
                 "Há tags {% %}: o Insomnia as executa, ao contrário do myhttp. Revise antes de usar."
             }
+            Self::Scripts => "Scripts de requisição não são exportados: ficaram de fora.",
         })
     }
 }
@@ -344,6 +346,9 @@ impl Export {
         self.check_extra(&request.extra);
         if !request.variables.is_empty() {
             self.lose(ExportLoss::RequestVariables);
+        }
+        if !request.script_before.is_empty() || !request.script_after.is_empty() {
+            self.lose(ExportLoss::Scripts);
         }
         if request.upload.is_some() {
             self.lose(ExportLoss::Upload);

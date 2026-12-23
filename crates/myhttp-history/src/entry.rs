@@ -88,6 +88,9 @@ impl Entry {
         let mut original = request.clone();
         original.id = String::new();
         original.body = String::new();
+        // Scripts não vão ao histórico: o texto pode trazer credenciais e não é preciso para repetir o envio.
+        original.script_before = String::new();
+        original.script_after = String::new();
         // Campos desconhecidos não têm regra de limpeza.
         original.extra.clear();
 
