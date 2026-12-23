@@ -2,7 +2,6 @@
 
 mod check;
 mod data;
-mod json_path;
 mod mask;
 mod plan;
 mod report;
