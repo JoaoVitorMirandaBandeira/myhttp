@@ -125,7 +125,7 @@
             return stringify(body, function(key, item) {
                 const old = positions.get(this)?.get(key);
                 if (item !== null && typeof item === "object") {
-                    positions.set(item, originals.get(item === body ? value : old?.item));
+                    positions.set(item, originals.get(item) ?? originals.get(item === body ? value : old?.item));
                     return item;
                 }
                 // Fora da posição original, valores iguais são indistinguíveis. Prevalece a

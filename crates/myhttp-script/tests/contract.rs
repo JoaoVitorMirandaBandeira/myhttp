@@ -292,6 +292,31 @@ fn preserva_literais_em_copias_e_deslocamentos() {
         ),
         ("[{{a}},{{b}}]", "req.body.shift();", "[{{b}}]"),
         (
+            r#"[{"conta":9007199254740992},{"conta":9007199254740993}]"#,
+            "req.body.shift();",
+            r#"[{"conta":9007199254740993}]"#,
+        ),
+        (
+            r#"[{"id":"{{id}}"},{"id":{{id}}}]"#,
+            "req.body.shift();",
+            r#"[{"id":{{id}}}]"#,
+        ),
+        (
+            r#"[{"x":1},{"a":"{{id}}","b":{{id}}}]"#,
+            "req.body.shift();",
+            r#"[{"a":"{{id}}","b":{{id}}}]"#,
+        ),
+        (
+            r#"[["{{id}}"],[{{id}}]]"#,
+            "req.body.reverse();",
+            r#"[[{{id}}],["{{id}}"]]"#,
+        ),
+        (
+            r#"[{"id":{{id}}},{"id":"{{id}}","ativo":true}]"#,
+            "req.body = req.body.filter(x => x.ativo);",
+            r#"[{"id":"{{id}}","ativo":true}]"#,
+        ),
+        (
             "[9007199254740993]",
             "req.body = req.body[0];",
             "9007199254740993",
