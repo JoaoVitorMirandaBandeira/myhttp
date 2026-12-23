@@ -214,8 +214,16 @@ fn warnings_cover_only_bodies_that_stay_out_of_the_command() {
     form.url = "https://exemplo.test".into();
     for kind in [BodyKind::FormData, BodyKind::Binary, BodyKind::GraphQl] {
         form.body_kind = kind;
+        form.file_path = SECRET.into();
         let copied = copy(&store, form.clone());
         assert!(!copied.command.contains("--data-raw"), "{}", copied.command);
+        assert!(!copied.command.contains(SECRET));
+        let imported = import_curl(&copied.command).unwrap();
+        assert_eq!(imported.request.method, "POST");
+        assert!(imported.request.upload.is_none());
+        if kind == BodyKind::FormData {
+            assert!(has(&copied.warnings, "Multipart sem campos"));
+        }
         assert_eq!(copied.warnings.len(), 1, "{:?}", copied.warnings);
         assert!(
             has(&copied.warnings, "ficou fora do comando"),
@@ -227,7 +235,7 @@ fn warnings_cover_only_bodies_that_stay_out_of_the_command() {
 }
 
 #[test]
-fn an_upload_saved_in_the_file_is_reported_as_omitted() {
+fn multipart_salvo_entra_no_comando_sem_aviso() {
     let (_dir, store) = plain();
     let mut request = store.workspace().collections[0].requests[0].clone();
     request.method = "POST".into();
@@ -239,17 +247,51 @@ fn an_upload_saved_in_the_file_is_reported_as_omitted() {
             value: SECRET.into(),
         }],
     });
+    let expected = request.upload.clone();
     let mut edit = edit(Some((0, 0)), form_from_request(&request));
     edit.base = Some(request);
     let copied = copy_with(&store, edit, &screen(&store), |_| {
         Ok(SecretValue::new("valor-do-cofre"))
     })
     .expect("cópia");
-    assert!(!copied.command.contains(SECRET), "{}", copied.command);
+    assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
     assert!(
-        has(&copied.warnings, "ficou fora do comando"),
-        "{:?}",
-        copied.warnings
+        copied
+            .command
+            .contains(&format!("--form-string 'senha={SECRET}'"))
+    );
+    assert!(!format!("{copied:?}").contains(SECRET));
+    assert_eq!(
+        import_curl(&copied.command).unwrap().request.upload,
+        expected
+    );
+}
+
+#[test]
+fn multipart_da_tela_resolve_variaveis_e_valida_o_arquivo() {
+    let (dir, store) = plain();
+    let mut form = form_at(&store, 0, 0);
+    form.body_kind = BodyKind::FormData;
+    let path = dir.0.join("d'água;,.png");
+    form.multipart = vec![
+        MultipartRow::text("item", "{{host}}"),
+        MultipartRow::file("item", path.to_str().unwrap(), "", ""),
+    ];
+    let error = store
+        .copy_curl(&edit(Some((0, 0)), form.clone()), &screen(&store))
+        .unwrap_err();
+    assert!(error.contains("Caminho ausente"), "{error}");
+    fs::write(&path, SECRET).unwrap();
+    let copied = copy(&store, form.clone());
+    assert!(!copied.command.contains(SECRET));
+    assert!(copied.warnings.is_empty());
+    let imported = import_curl(&copied.command).unwrap();
+    assert!(imported.warnings.is_empty());
+    form.multipart[0].value = "exemplo.test".into();
+    form.multipart[1].content_type = "application/octet-stream".into();
+    assert_eq!(
+        form_from_request(&imported.request).multipart,
+        form.multipart
     );
 }
 
