@@ -424,7 +424,15 @@ impl Workbench {
                     ))
                 }),
         };
-        let card = card.child(div().flex().justify_end().gap_2().children(buttons));
+        // Quebra a linha quando os botões não cabem no cartão, em vez de estourar a largura.
+        let card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap_2()
+                .children(buttons),
+        );
         let card = if matches!(dialog, Dialog::Name { .. }) {
             card
         } else {

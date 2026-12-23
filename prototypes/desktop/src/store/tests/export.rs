@@ -1,8 +1,11 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use super::super::{
     export::{FOLDER_NAME, Kind, prepare},
-    import::parse_import,
+    import::{parse_import, read_import_folder},
 };
 use super::*;
 
@@ -203,6 +206,58 @@ fn only_the_references_that_leave_the_export_are_counted() {
     write(&dir.file(), &value);
     let prepared = prepare(&dir.file(), Kind::Folder, &repository(&dir)).unwrap();
     assert_eq!(prepared.preserved, 1);
+}
+
+#[test]
+fn a_folder_with_the_engine_manifest_is_updated_in_place_and_read_back() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    // A pasta como o `myhttp-engine` deixa: o `myhttp.json` na raiz, sem a subpasta.
+    let chosen = dir.0.join("repositorio");
+    Workspace::load(&dir.file())
+        .unwrap()
+        .export_files(&chosen)
+        .unwrap();
+    assert!(chosen.join("myhttp.json").exists());
+
+    // Uma alteração depois da primeira gravação: ela tem que chegar à pasta que já existe.
+    let mut value = document();
+    value["collections"][0]["name"] = "Renomeada".into();
+    write(&dir.file(), &value);
+    let prepared = prepare(&dir.file(), Kind::Folder, &chosen).unwrap();
+    assert_eq!(prepared.target, chosen);
+    assert!(prepared.updates);
+    prepared.write().unwrap();
+    assert!(!chosen.join(FOLDER_NAME).exists());
+
+    // A importação lê a própria pasta escolhida, não a subpasta.
+    let target = TempDir::new();
+    write(
+        &target.file(),
+        &json!({
+            "version": 2,
+            "active_environment": "outro",
+            "collections": [{
+                "id": "c9", "name": "Existente", "variables": {},
+                "requests": [request_json("x1", "")]
+            }],
+            "environments": [{ "id": "outro", "name": "Outro", "variables": {} }]
+        }),
+    );
+    let mut store = open(&target.file());
+    let import = read_import_folder(&chosen).unwrap();
+    let summary = store.preview_import(&import).unwrap();
+    assert_eq!(summary.collections, [("Renomeada".to_owned(), 2)]);
+    assert!(summary.duplicates.is_empty());
+    store.import(&import, &BTreeSet::new()).unwrap();
+
+    let names: Vec<String> = open(&target.file())
+        .workspace()
+        .collections
+        .iter()
+        .map(|collection| collection.name.clone())
+        .collect();
+    assert_eq!(names, ["Existente", "Renomeada"]);
 }
 
 #[test]
