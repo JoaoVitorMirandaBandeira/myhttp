@@ -1090,6 +1090,37 @@ fn review_ends_on_a_variable_chain_deeper_than_the_core_allows() {
 
     let problem = summary.steps[0].problem.as_deref().unwrap();
     assert!(problem.contains("circular ou profunda"), "{problem}");
+    // Referência circular não é variável indefinida: nenhum script a resolve.
+    assert_eq!(summary.steps[0].issues[0].variable, None);
+}
+
+#[test]
+fn review_issues_name_only_the_undefined_variables() {
+    let requests = || vec![request("r", "http://127.0.0.1:1/{{token}}", json!({}))];
+    let summary = review(&plan(vec![step("r")]), &workspace(json!({}), requests())).unwrap();
+    let reviewed = &summary.steps[0];
+    assert_eq!(reviewed.issues.len(), 1);
+    assert_eq!(reviewed.issues[0].variable.as_deref(), Some("token"));
+    // `problem` continua com o mesmo texto, para o engine e o relatório.
+    assert_eq!(
+        reviewed.problem.as_deref(),
+        Some(reviewed.issues[0].message.as_str())
+    );
+    assert!(reviewed.issues[0].message.contains("token"), "{reviewed:?}");
+    // O JSON da revisão continua igual: a lista de problemas não sai nele.
+    let exported = serde_json::to_value(reviewed).unwrap();
+    assert!(exported.get("issues").is_none(), "{exported}");
+    assert!(exported.get("problem").is_some(), "{exported}");
+
+    // Chave de faker desconhecida não é variável que um script poderia definir.
+    let fake = vec![request(
+        "r",
+        "http://127.0.0.1:1/{{faker.nao_existe}}",
+        json!({}),
+    )];
+    let summary = review(&plan(vec![step("r")]), &workspace(json!({}), fake)).unwrap();
+    assert!(summary.steps[0].problem.is_some());
+    assert_eq!(summary.steps[0].issues[0].variable, None);
 }
 
 #[test]

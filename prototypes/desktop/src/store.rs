@@ -65,7 +65,7 @@ const SECRETS: &str = "desktop_secret_variables";
 /// não tinha. Só é mantido em rascunhos que já o têm, até a requisição ser salva; nunca
 /// chega a ela.
 const REDACTED_DRAFT: &str = "desktop_redacted_draft";
-const FOLDER_SEP: &str = " / ";
+pub(crate) const FOLDER_SEP: &str = " / ";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {

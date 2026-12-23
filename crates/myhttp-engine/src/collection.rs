@@ -11,14 +11,13 @@ use clap::ArgMatches;
 use myhttp_core::Workspace;
 use myhttp_runner::{
     DataError, DataSet, ErrorPolicy, HttpSender, Plan, Report, Review, StepStatus, VariableOrigin,
-    review, run,
+    review, run, to_junit,
 };
 use myhttp_secrets::SecretResolver;
 use myhttp_transport::CancelHandle;
 use serde_json::Value;
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::junit::to_junit;
 use crate::{
     build_transport_options, find_environment, format_transport_error, one_line,
     require_workspace_path,

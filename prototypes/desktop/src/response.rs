@@ -8,8 +8,9 @@ use std::{
 
 use gpui_kit::component::{Sizable, window_paddings};
 use gpui_kit::{component::spinner::Spinner, prelude::*, *};
+use myhttp_history::Outcome;
 use myhttp_script::ScriptResponse;
-use myhttp_transport::CancelHandle;
+use myhttp_transport::{CancelHandle, HttpResponse, ResponseTiming, StreamEnd};
 
 use crate::{
     Workbench,
@@ -19,6 +20,7 @@ use crate::{
     redaction::{Redactor, SentRequest},
     response_model,
     response_select::selectable,
+    response_stream::{LiveStream, REDRAW_EVERY, recorder},
     response_view::Inspection,
     script_results::{failure_text, message_with_scripts, scripts_label, scripts_view},
     store::{
@@ -47,7 +49,7 @@ pub enum ResponseView {
 
 pub enum ResponseState {
     Idle,
-    Sending(PendingSend),
+    Sending(Box<PendingSend>),
     Complete(Arc<Exchange>, Box<Inspection>),
     Error(SendError),
     Cancelled,
@@ -55,9 +57,21 @@ pub enum ResponseState {
 
 pub struct PendingSend {
     _task: Task<()>,
+    /// Redesenha a tela enquanto o stream chega. Para quando o envio sai da tela.
+    _redraw: Task<()>,
     cancel: CancelHandle,
     /// A resposta já chegou: daí em diante, cancelar só para o script de depois.
     answered: Arc<AtomicBool>,
+    /// Os eventos do stream, quando a resposta é `text/event-stream`.
+    pub(crate) live: LiveStream,
+}
+
+/// O que a tarefa devolve à tela: a resposta montada, e no caso de stream, como ele acabou
+/// (`None` no fim normal; `Some` com o motivo, se caiu ou foi cancelado).
+struct Done {
+    exchange: Arc<Exchange>,
+    prepared: response_model::Prepared,
+    stream: Option<Option<String>>,
 }
 
 /// O que vem antes do envio: pronto, ou à espera do script de antes.
@@ -113,6 +127,10 @@ impl Workbench {
         let after_cancel = cancel.clone();
         let answered = Arc::new(AtomicBool::new(false));
         let answered_flag = answered.clone();
+        let live = LiveStream::new();
+        let log = Arc::clone(&live.log);
+        let streaming = Arc::clone(&live.streaming);
+        let alive = Arc::downgrade(&live.alive);
         let before = match edit {
             Err(error) => Before::Ready(Box::new(Err(error))),
             Ok(edit) if is_blank_script(&edit.form.script_before) => Before::Ready(Box::new(
@@ -205,24 +223,94 @@ impl Workbench {
                     };
                     Workbench::record_dispatch(snapshot, dispatch, view.clone(), cx)
                 });
-                let (outcome, result) = cx
+                let opened = cx
                     .background_executor()
-                    .spawn(live_http::send(request, upload, request_cancel, network))
+                    .spawn(live_http::open(
+                        request,
+                        upload,
+                        request_cancel,
+                        network,
+                        recorder(Arc::clone(&log)),
+                    ))
                     .await;
-                if let Some(recording) = recording {
-                    let duration = result
-                        .as_ref()
-                        .ok()
-                        .map(|exchange| Duration::from_millis(exchange.duration_ms as u64));
-                    recording.finish(outcome, duration);
-                }
-                let exchange = result.map_err(|mut error| {
-                    error.detail = redactor.redact_text(&error.detail);
-                    error
-                })?;
+                // `streamed` é o número de eventos descartados, quando a resposta foi stream.
+                let (exchange, ended, streamed) = match opened {
+                    live_http::Opened::Complete(outcome, result) => {
+                        if let Some(recording) = recording {
+                            let duration = result
+                                .as_ref()
+                                .ok()
+                                .map(|exchange| Duration::from_millis(exchange.duration_ms as u64));
+                            recording.finish(outcome, duration);
+                        }
+                        let exchange = result.map_err(|mut error| {
+                            error.detail = redactor.redact_text(&error.detail);
+                            error
+                        })?;
+                        (exchange, None, None)
+                    }
+                    live_http::Opened::Stream(opened) => {
+                        // A lista aparece já; o fim chega quando o stream termina, cai ou é cancelado.
+                        streaming.store(true, Ordering::Release);
+                        // Sem evento ainda, a tela também precisa trocar "Enviando…" pela lista.
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                        let head = opened.head().clone();
+                        let StreamEnd {
+                            received_bytes,
+                            total,
+                            error,
+                            rest,
+                        } = cx.background_executor().spawn(opened.finish()).await;
+                        // O texto recebido é o dos eventos guardados mais o bloco que não chegou
+                        // ao fim (sem linha em branco): o que o transporte devolveu como resto.
+                        let read = Arc::clone(&log);
+                        let (dropped, wire) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                read.lock().map_or((0, String::new()), |mut log| {
+                                    log.set_rest(rest);
+                                    (log.dropped(), log.received_text())
+                                })
+                            })
+                            .await;
+                        let ended = error.map(|error| redactor.redact_text(error.message()));
+                        // Os bytes do histórico são os da rede; a duração conta do envio ao fim.
+                        if let Some(recording) = recording {
+                            recording.finish(
+                                Outcome::Response {
+                                    status: head.status,
+                                    version: head.version,
+                                    size: received_bytes,
+                                },
+                                Some(total),
+                            );
+                        }
+                        let exchange = cx
+                            .background_executor()
+                            .spawn(async move {
+                                Exchange::from_http(HttpResponse {
+                                    status: head.status,
+                                    reason: head.reason,
+                                    version: head.version,
+                                    final_url: head.final_url,
+                                    redirects: head.redirects,
+                                    headers: head.headers,
+                                    body: wire.into_bytes(),
+                                    content_type: head.content_type,
+                                    timing: ResponseTiming {
+                                        ttfb: head.timing.ttfb,
+                                        total,
+                                    },
+                                })
+                            })
+                            .await;
+                        (exchange, ended, Some(dropped))
+                    }
+                };
                 answered_flag.store(true, Ordering::Release);
                 // Depois da resposta: o script roda em segundo plano, e a resposta aparece mesmo se ele falhar.
-                if !is_blank_script(&edit.form.script_after) {
+                // Num stream que caiu ou foi cancelado, a resposta é parcial e o script não roda.
+                if ended.is_none() && !is_blank_script(&edit.form.script_after) {
                     let job = view.update_in(cx, |this, _window, cx| {
                         let plan = this.after_plan(id, environment, &edit, cx)?;
                         Some(
@@ -237,45 +325,86 @@ impl Workbench {
                         )
                     });
                     if let Ok(Some(job)) = job {
-                        let run = cx
+                        let mut run = cx
                             .background_executor()
                             .spawn(async move { run_script(job) })
                             .await;
+                        if let Some(dropped) = streamed.filter(|dropped| *dropped > 0) {
+                            run.report.notes.push(format!(
+                                "O stream teve {dropped} evento(s) antigos descartados: res.text traz só os guardados."
+                            ));
+                        }
                         let _ = view.update_in(cx, |this, window, cx| {
                             this.finish_after(id, environment, &edit, run, window, cx)
                         });
                     }
                 }
                 let graphql = edit.form.body_kind == BodyKind::GraphQl;
-                let response = cx
+                let stream = streamed.map(|_| ended);
+                let done = cx
                     .background_executor()
                     .spawn(async move {
-                        let prepared =
-                            response_model::Prepared::new(&exchange, sent, &masker, graphql);
-                        (Arc::new(exchange), prepared)
+                        let prepared = response_model::Prepared::new(&exchange, sent, &masker, graphql);
+                        Done {
+                            exchange: Arc::new(exchange),
+                            prepared,
+                            stream,
+                        }
                     })
                     .await;
-                Ok::<_, SendError>(response)
+                Ok::<_, SendError>(done)
             }
             .await;
             let _ = view.update(cx, |this, cx| {
                 let draft = &mut this.drafts[id];
+                // O estado de stream (rolagem e evento aberto) passa para a resposta final.
+                let carried = match &mut draft.response {
+                    ResponseState::Sending(pending) => Some(pending.live.body.take()),
+                    _ => None,
+                };
                 draft.response_tab = ResponseTab::Body;
                 draft.response_view = ResponseView::Pretty;
                 draft.response = match outcome {
-                    Ok((exchange, prepared)) => {
-                        ResponseState::Complete(exchange, Box::new(Inspection::new(prepared)))
+                    Ok(done) => {
+                        let inspection = match (done.stream, carried) {
+                            (Some(ended), Some(mut body)) => {
+                                // Último passo com o registro já fechado: a lista mostra tudo o que ficou.
+                                body.ended = ended;
+                                if body.settle() {
+                                    body.to_end();
+                                }
+                                Inspection::streamed(done.prepared, body)
+                            }
+                            _ => Inspection::new(done.prepared),
+                        };
+                        ResponseState::Complete(done.exchange, Box::new(inspection))
                     }
                     Err(error) => ResponseState::Error(error),
                 };
                 cx.notify();
             });
         });
-        self.drafts[id].response = ResponseState::Sending(PendingSend {
+        let redraw = cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor().timer(REDRAW_EVERY).await;
+                if alive.upgrade().is_none() {
+                    break;
+                }
+                if view
+                    .update(cx, |this, cx| this.stream_tick(id, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.drafts[id].response = ResponseState::Sending(Box::new(PendingSend {
             _task: task,
+            _redraw: redraw,
             cancel,
             answered,
-        });
+            live,
+        }));
         self.reveal_response_in_narrow_window(window);
         cx.notify();
     }
@@ -309,10 +438,11 @@ impl Workbench {
         };
         let response = &mut self.drafts[id].response;
         if let ResponseState::Sending(pending) = &*response
-            && pending.answered.load(Ordering::Acquire)
+            && (pending.answered.load(Ordering::Acquire) || pending.live.is_streaming())
         {
             // Com a resposta na mão, só o script de depois pode estar rodando: ele para sozinho,
-            // e a resposta continua na tela com o erro dele.
+            // e a resposta continua na tela com o erro dele. Com um stream chegando, o cancelamento
+            // encerra a conexão; o que já chegou fica na tela, e a tarefa monta a resposta parcial.
             pending.cancel.cancel();
             cx.notify();
             return;
@@ -536,6 +666,20 @@ impl Workbench {
                         .into_any_element()
                 }
             });
+        }
+        // Com o stream chegando, a tela mostra os eventos já recebidos, sem esperar o fim.
+        if let ResponseState::Sending(pending) = &draft.response
+            && pending.live.is_streaming()
+            && let Some(id) = self.current_request()
+        {
+            return panel.child(heading).child(self.stream_panel(
+                &pending.live.body,
+                id,
+                false,
+                true,
+                None,
+                cx,
+            ));
         }
         panel.child(heading).child(match &draft.response {
             ResponseState::Idle => response_message(None, "Clique em Enviar para ver a resposta."),
