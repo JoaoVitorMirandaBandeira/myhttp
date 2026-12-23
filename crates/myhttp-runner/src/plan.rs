@@ -298,6 +298,7 @@ pub(crate) fn compile<'a>(
                 auth_type: collection.auth_type,
                 auth_name: collection.auth_name.clone(),
                 auth_value: collection.auth_value.clone(),
+                headers: collection.headers.clone(),
                 extra: Default::default(),
             };
             Ok(Compiled {

@@ -494,6 +494,7 @@ impl<'a> Importer<'a> {
             .root_auth
             .unwrap_or_else(|| Auth::plain(AuthType::Inherit));
         let mut collection = Collection {
+            headers: String::new(),
             id: new_id(),
             name: title,
             folders: self.folders,
@@ -981,6 +982,7 @@ impl<'a> Importer<'a> {
 
         let (params, headers) = self.build_pairs(&parameters, &active, &mut reasons)?;
         let mut request = Request {
+            disabled_inherited_headers: Vec::new(),
             id: new_id(),
             name: String::new(),
             method: method_name,
@@ -1559,6 +1561,7 @@ impl<'a> Importer<'a> {
             self.charge(folder.len())?;
             self.folder_paths.insert(folder.clone());
             self.folders.push(Folder {
+                headers: String::new(),
                 id: new_id(),
                 path: folder.clone(),
                 variables: Default::default(),

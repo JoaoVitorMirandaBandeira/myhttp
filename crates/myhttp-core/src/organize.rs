@@ -56,6 +56,7 @@ impl Workspace {
         let name = normalize_name(name)?;
         let id = new_id();
         self.collections.push(Collection {
+            headers: String::new(),
             auth_type: AuthType::Inherit,
             auth_name: String::new(),
             auth_value: String::new(),
@@ -126,6 +127,7 @@ impl Workspace {
         // Caminho implícito (só em Request.folder) passa a ser declarado.
         let id = new_id();
         self.collections[col].folders.push(Folder {
+            headers: String::new(),
             variables: Default::default(),
             auth_type: AuthType::Inherit,
             auth_name: String::new(),
@@ -600,6 +602,7 @@ impl Workspace {
                 }
                 if seen.insert(current.clone()) {
                     out.push(Folder {
+                        headers: String::new(),
                         variables: Default::default(),
                         auth_type: AuthType::Inherit,
                         auth_name: String::new(),

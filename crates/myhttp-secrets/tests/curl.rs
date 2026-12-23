@@ -10,6 +10,7 @@ const SECRET: &str = "s3ntinela";
 
 fn request() -> Request {
     Request {
+        disabled_inherited_headers: Vec::new(),
         id: "r".into(),
         name: "teste".into(),
         method: "GET".into(),
@@ -43,6 +44,7 @@ fn workspace(mut request: Request) -> Workspace {
     );
     Workspace {
         collections: vec![Collection {
+            headers: String::new(),
             id: "c".into(),
             name: "c".into(),
             folders: Vec::new(),

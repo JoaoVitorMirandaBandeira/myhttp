@@ -36,10 +36,11 @@ mod theme;
 mod tree;
 mod upload;
 
-use std::{borrow::Cow, fmt, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
 use auth::AuthInputs;
 use body::{BodyDraft, BodyKind};
+use completion::VariableTarget;
 use dialog::{Dialog, NameTarget};
 use environments::{Environment, EnvironmentPopup, pending_message, resolve};
 use gpui_kit::{
@@ -360,6 +361,8 @@ struct Draft {
     url: Entity<InputState>,
     parameters: PairEditor,
     headers: PairEditor,
+    /// Cabeçalhos herdados que esta requisição desativa, como o formulário os leva ao arquivo.
+    inherited_off: Vec<String>,
     body: BodyDraft,
     /// Um editor por fase do script. O texto deles é o que `form` leva ao rascunho e ao arquivo.
     script_before: Entity<EditorState>,
@@ -445,7 +448,13 @@ impl Draft {
             window,
             cx,
         );
-        let parameters = PairEditor::new(index, PairKind::Params, &form.params, window, cx);
+        let parameters = PairEditor::new(
+            VariableTarget::Request(index),
+            PairKind::Params,
+            &form.params,
+            window,
+            cx,
+        );
         let body = BodyDraft::new(index, &form, window, cx);
         let script_before =
             script_tab::editor(&form.script_before, script_tab::BEFORE_HINT, window, cx);
@@ -518,7 +527,14 @@ impl Draft {
             _edit_subscriptions: edit_subscriptions,
             url,
             parameters,
-            headers: PairEditor::new(index, PairKind::Headers, &form.headers, window, cx),
+            headers: PairEditor::new(
+                VariableTarget::Request(index),
+                PairKind::Headers,
+                &form.headers,
+                window,
+                cx,
+            ),
+            inherited_off: form.inherited_off.clone(),
             body,
             script_before,
             script_after,
@@ -549,6 +565,7 @@ impl Draft {
             url: self.url.read(cx).value().to_string(),
             params: rows(&self.parameters, "parâmetros")?,
             headers: rows(&self.headers, "cabeçalhos")?,
+            inherited_off: self.inherited_off.clone(),
             body_kind: self.body.kind,
             raw_format: self.body.raw_format,
             raw: self.body.raw.read(cx).value().to_string(),
@@ -1580,7 +1597,16 @@ impl Workbench {
             window,
             cx,
         );
-        self.drafts[id].headers = PairEditor::new(id, PairKind::Headers, &form.headers, window, cx);
+        self.drafts[id].headers = PairEditor::new(
+            VariableTarget::Request(id),
+            PairKind::Headers,
+            &form.headers,
+            window,
+            cx,
+        );
+        self.drafts[id]
+            .inherited_off
+            .clone_from(&form.inherited_off);
     }
 
     /// Salva o ambiente e devolve se deu certo.
@@ -2132,34 +2158,51 @@ impl Workbench {
             })
     }
 
-    fn pair_editor(&self, id: usize, kind: PairKind) -> &PairEditor {
-        let draft = &self.drafts[id];
-        match kind {
-            PairKind::Params => &draft.parameters,
-            PairKind::Headers => &draft.headers,
-            PairKind::UrlEncoded => &draft.body.urlencoded,
+    /// Tabela de pares do dono. Escopos só têm a de cabeçalhos.
+    fn pair_editor(&self, owner: VariableTarget, kind: PairKind) -> &PairEditor {
+        match owner {
+            VariableTarget::Request(id) => {
+                let draft = &self.drafts[id];
+                match kind {
+                    PairKind::Params => &draft.parameters,
+                    PairKind::Headers => &draft.headers,
+                    PairKind::UrlEncoded => &draft.body.urlencoded,
+                }
+            }
+            VariableTarget::Scope(id) => &self.scopes[id].headers,
         }
     }
 
-    fn pair_editor_mut(&mut self, id: usize, kind: PairKind) -> &mut PairEditor {
-        let draft = &mut self.drafts[id];
-        match kind {
-            PairKind::Params => &mut draft.parameters,
-            PairKind::Headers => &mut draft.headers,
-            PairKind::UrlEncoded => &mut draft.body.urlencoded,
+    fn pair_editor_mut(&mut self, owner: VariableTarget, kind: PairKind) -> &mut PairEditor {
+        match owner {
+            VariableTarget::Request(id) => {
+                let draft = &mut self.drafts[id];
+                match kind {
+                    PairKind::Params => &mut draft.parameters,
+                    PairKind::Headers => &mut draft.headers,
+                    PairKind::UrlEncoded => &mut draft.body.urlencoded,
+                }
+            }
+            VariableTarget::Scope(id) => &mut self.scopes[id].headers,
         }
     }
 
     fn pairs_changed(
         &mut self,
-        id: usize,
+        owner: VariableTarget,
         kind: PairKind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let VariableTarget::Request(id) = owner else {
+            // A aba do escopo compara o formulário com o arquivo ao desenhar.
+            self.close_warning.edited();
+            cx.notify();
+            return;
+        };
         self.touch(id, cx);
         if kind == PairKind::Params
-            && let Some(query) = self.pair_editor(id, kind).url_query(cx)
+            && let Some(query) = self.pair_editor(owner, kind).url_query(cx)
         {
             let url = &self.drafts[id].url;
             let current = url.read(cx).value();
@@ -2174,6 +2217,12 @@ impl Workbench {
     /// O nome de um cabeçalho pode vir de uma variável, que muda fora do editor: as
     /// máscaras são refeitas a cada desenho.
     fn sync_header_masks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A aba de escopo não tem valores de variáveis: nomes com `{{…}}` continuam ocultos.
+        if let Some(TabKey::Scope(scope)) = self.active {
+            self.scopes[scope]
+                .headers
+                .sync_masks(&HashMap::new(), window, cx);
+        }
         let Some(id) = self.current_request() else {
             return;
         };
@@ -2249,7 +2298,14 @@ impl Workbench {
             }));
         let content = match draft.request_tab {
             RequestTab::Params => draft.parameters.render(window, cx),
-            RequestTab::Headers => draft.headers.render(window, cx),
+            RequestTab::Headers => div()
+                .flex()
+                .flex_col()
+                .children(self.inherited_headers_panel(
+                    self.current_request().expect("aba de requisição"),
+                    cx,
+                ))
+                .child(draft.headers.render(window, cx)),
             RequestTab::Auth => self.authorization(cx),
             RequestTab::Body => self.body_editor(window, cx),
             RequestTab::Scripts => {
@@ -2360,7 +2416,18 @@ impl Render for Workbench {
                 let tab = self.drafts[id].request_tab;
                 let desired = match tab {
                     RequestTab::Params => self.drafts[id].parameters.preferred_height(),
-                    RequestTab::Headers => self.drafts[id].headers.preferred_height(),
+                    RequestTab::Headers => {
+                        // Cada herdado é uma linha, com o título do bloco acima da tabela.
+                        let inherited = self
+                            .inspection(id, cx)
+                            .map_or(0, |inspected| inspected.headers.len());
+                        let block = if inherited == 0 {
+                            0.
+                        } else {
+                            60. + 34. * inherited as f32
+                        };
+                        self.drafts[id].headers.preferred_height() + block
+                    }
                     RequestTab::Auth => 230.,
                     RequestTab::Body => self.drafts[id].body.preferred_height(),
                     RequestTab::Scripts => 250.,

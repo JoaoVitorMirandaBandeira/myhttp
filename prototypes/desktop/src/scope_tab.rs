@@ -13,10 +13,16 @@ use gpui_kit::{
 use crate::{
     TabKey, Workbench, action,
     auth::AuthInputs,
-    pairs::{fixed_cell, header_cell, input_cell, table, table_header, table_row},
-    store::{NodeRef, ScopeForm, sensitive_name, variable_name_error},
+    completion::VariableTarget,
+    pairs::{
+        PairEditor, PairKind, fixed_cell, header_cell, input_cell, table, table_header, table_row,
+    },
+    store::{NodeRef, ScopeForm, scope_unsaved, sensitive_name, variable_name_error},
     theme::*,
 };
+
+/// Texto da edição em lote de cabeçalhos que não cabe na tabela.
+const BATCH_INVALID: &str = "Corrija a edição em lote dos cabeçalhos";
 
 pub struct ScopeTab {
     pub node: NodeRef,
@@ -24,6 +30,8 @@ pub struct ScopeTab {
     pub removed: bool,
     variables: Vec<ScopeRow>,
     pub auth: AuthInputs,
+    /// Cabeçalhos que as requisições herdam; a mesma tabela da requisição, sem descrição.
+    pub headers: PairEditor,
 }
 
 struct ScopeRow {
@@ -78,8 +86,14 @@ impl ScopeRow {
 }
 
 impl ScopeTab {
-    pub fn form(&self, cx: &App) -> ScopeForm {
-        ScopeForm {
+    /// O que a aba mostra. Uma edição em lote inválida é erro, nunca uma lista vazia: sem ele, os
+    /// cabeçalhos sumiriam do envio, da prévia e do cURL sem aviso.
+    pub fn form(&self, cx: &App) -> Result<ScopeForm, String> {
+        let headers = self
+            .headers
+            .snapshot(cx)
+            .ok_or_else(|| format!("{BATCH_INVALID}."))?;
+        Ok(ScopeForm {
             variables: self
                 .variables
                 .iter()
@@ -92,7 +106,8 @@ impl ScopeTab {
                 .collect(),
             auth: self.auth.kind,
             auth_fields: self.auth.fields(cx),
-        }
+            headers,
+        })
     }
 
     /// Mascara o valor assim que o nome passa a ser de credencial.
@@ -136,11 +151,20 @@ impl Workbench {
                     window,
                     cx,
                 );
+                let headers = PairEditor::new(
+                    VariableTarget::Scope(index),
+                    PairKind::Headers,
+                    &form.headers,
+                    window,
+                    cx,
+                )
+                .without_description();
                 self.scopes.push(ScopeTab {
                     node,
                     removed: false,
                     variables,
                     auth,
+                    headers,
                 });
                 index
             }
@@ -154,7 +178,23 @@ impl Workbench {
             && self
                 .store
                 .scope_form(&tab.node)
-                .is_some_and(|saved| saved.normalized() != tab.form(cx).normalized())
+                .is_some_and(|saved| scope_unsaved(&saved, &tab.form(cx)))
+    }
+
+    /// Primeira aba de escopo aberta com edição em lote inválida. Enquanto ela existir, envio,
+    /// cópia e prévia param com este motivo, pois o que está digitado não entraria neles.
+    pub fn scope_batch_error(&self, cx: &App) -> Option<String> {
+        let id = (0..self.scopes.len())
+            .find(|&id| !self.scopes[id].removed && self.scopes[id].form(cx).is_err())?;
+        let of = if self.scope_kind(id) == "Pasta" {
+            "da pasta"
+        } else {
+            "da coleção"
+        };
+        Some(format!(
+            "{BATCH_INVALID} {of} \"{}\" antes de continuar.",
+            self.scope_name(id)
+        ))
     }
 
     pub fn scope_name(&self, id: usize) -> String {
@@ -175,7 +215,14 @@ impl Workbench {
     pub fn save_scope(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
         let active = self.active_environment_change();
         let saves_active = active != crate::store::Active::Keep;
-        let form = self.scopes[id].form(cx);
+        let form = match self.scopes[id].form(cx) {
+            Ok(form) => form,
+            Err(_) => {
+                self.save_error = Some(format!("{BATCH_INVALID} antes de salvar."));
+                cx.notify();
+                return false;
+            }
+        };
         let name = self.scope_name(id);
         let result = self
             .store
@@ -325,7 +372,12 @@ impl Workbench {
                                 this.scopes[id].variables.push(row);
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .child(div().text_color(rgb(TEXT_MUTED)).child(
+                        "Cabeçalhos que as requisições deste escopo herdam. Uma requisição \
+                         com o mesmo nome substitui o valor daqui.",
+                    ))
+                    .child(tab.headers.render(window, cx)),
             )
     }
 }

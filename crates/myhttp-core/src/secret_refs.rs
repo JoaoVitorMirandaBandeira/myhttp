@@ -127,6 +127,13 @@ pub(crate) fn strip_request(request: &mut Request) -> Removed {
         strip_references(&mut request.script_before) + strip_references(&mut request.script_after),
     );
     removed.add(FieldKind::Headers, strip_pairs(&mut request.headers, ':'));
+    // Um nome com referência não pode dizer qual herdado desativar: sai, e o herdado volta.
+    let mut disabled = 0;
+    request.disabled_inherited_headers.retain_mut(|name| {
+        disabled += strip_references(name);
+        !name.trim().is_empty()
+    });
+    removed.add(FieldKind::Headers, disabled);
     removed.add(FieldKind::Params, strip_pairs(&mut request.params, '='));
     if request.body_type == BodyType::Form {
         removed.add(FieldKind::FormFields, strip_pairs(&mut request.body, '='));
@@ -203,6 +210,10 @@ pub(crate) fn neutralize_collection(collection: &mut Collection, notes: &mut Vec
         FieldKind::Variables,
         strip_variables(&mut collection.variables),
     );
+    removed.add(
+        FieldKind::Headers,
+        strip_pairs(&mut collection.headers, ':'),
+    );
     removed.report(NoteScope::Collection, &safe_label(&collection.name), notes);
 
     for folder in &mut collection.folders {
@@ -212,6 +223,7 @@ pub(crate) fn neutralize_collection(collection: &mut Collection, notes: &mut Vec
             strip_references(&mut folder.auth_name) + strip_references(&mut folder.auth_value),
         );
         removed.add(FieldKind::Variables, strip_variables(&mut folder.variables));
+        removed.add(FieldKind::Headers, strip_pairs(&mut folder.headers, ':'));
         removed.report(NoteScope::Folder, &shown_path(&folder.path), notes);
     }
 

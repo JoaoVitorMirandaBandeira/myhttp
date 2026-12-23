@@ -750,6 +750,38 @@ fn parametro_com_nome_vindo_de_variavel_sensivel_e_limpo() {
 }
 
 #[test]
+fn cabecalho_herdado_com_variavel_ausente_nao_torna_parametro_sensivel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.json");
+    let history = History::new(&path);
+    // O cabeçalho herdado tem uma variável ausente, mas a requisição o substitui.
+    let collection = collection(
+        "c",
+        json!({"variables": {"nome": "pagina"}, "headers": "X-A: {{sumiu}}"}),
+    );
+    let request = request(json!({"params": "{{nome}}=1", "headers": "X-A: ok"}));
+    history
+        .record(
+            Execution {
+                collection: &collection,
+                request: &request,
+                environment: None,
+                url: "https://example.invalid/a?pagina=1",
+                sent_at: at(1),
+                outcome: response(200),
+                duration: Duration::ZERO,
+            },
+            &Redactor::default(),
+            at(1),
+        )
+        .unwrap();
+
+    let entry = entries(&history).remove(0);
+    // `nome` vale `pagina`, um nome comum: o parâmetro fica como foi escrito.
+    assert_eq!(entry.draft().params, "{{nome}}=1");
+}
+
+#[test]
 fn entrada_guarda_o_ambiente_do_envio() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("h.json");

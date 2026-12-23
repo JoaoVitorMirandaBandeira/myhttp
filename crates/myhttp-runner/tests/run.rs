@@ -424,6 +424,44 @@ fn authentication_credentials_are_masked_when_echoed() {
 }
 
 #[test]
+fn inherited_credential_headers_are_sent_and_masked_when_echoed() {
+    let server = Server::new(|_| reply(200, r#"{"a":"chave-herdada-77"}"#));
+    // A chave vem da coleção, sem nada na própria requisição.
+    let collection = json!({
+        "version": 2,
+        "collections": [{
+            "id": "c", "name": "c", "variables": {},
+            "headers": "X-Api-Key: chave-herdada-77",
+            "requests": [request("herdado", &format!("{}/a", server.url), json!({}))]
+        }],
+        "environments": [{"id": "e", "name": "Teste", "variables": {}}]
+    });
+    let ws = Workspace::from_json(&serde_json::to_vec(&collection).unwrap()).unwrap();
+    let mut current = step("herdado");
+    current.assertions = vec![json_equals("$.a", json!("x"))];
+    let mut plan = plan(vec![current]);
+    plan.on_error = ErrorPolicy::Continue;
+
+    let report = execute(&plan, &ws, &CancelHandle::new());
+
+    assert!(server.received()[0].contains("chave-herdada-77"));
+    let step = &report.iterations[0].steps[0];
+    assert_eq!(step.http_status, Some(200));
+    assert!(
+        step.assertions[0]
+            .message
+            .ends_with("recebido \"[REDACTED]\""),
+        "{}",
+        step.assertions[0].message
+    );
+    assert!(
+        !serde_json::to_string(&report)
+            .unwrap()
+            .contains("chave-herdada-77")
+    );
+}
+
+#[test]
 fn existence_checks_do_not_copy_the_response() {
     let passing = check(
         &fake(r#"{"conteudo":"do-corpo"}"#),

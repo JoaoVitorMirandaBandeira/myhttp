@@ -188,12 +188,15 @@ fn credential_variables(mut probe: Workspace, request_id: &str) -> Vec<String> {
         &mut collection.auth_name,
         &mut collection.auth_value,
     );
+    // Cabeçalhos herdados também saem: só a credencial de autenticação interessa aqui.
+    collection.headers.clear();
     for folder in &mut collection.folders {
         keep_credential(
             folder.auth_type,
             &mut folder.auth_name,
             &mut folder.auth_value,
         );
+        folder.headers.clear();
     }
     let request = &mut collection.requests[0];
     keep_credential(
@@ -203,6 +206,7 @@ fn credential_variables(mut probe: Workspace, request_id: &str) -> Vec<String> {
     );
     request.url.clear();
     request.headers.clear();
+    request.disabled_inherited_headers.clear();
     request.params.clear();
     request.body_type = BodyType::None;
     request.graphql = None;

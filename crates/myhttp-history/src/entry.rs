@@ -247,6 +247,12 @@ fn resolves_to_sensitive(execution: Execution<'_>, original: &Request, name: &st
 
     let mut collection = execution.collection.clone();
     collection.requests = vec![probe];
+    // Os cabeçalhos herdados também saem: um deles com variável ausente não pode fazer o nome
+    // parecer sensível sem motivo.
+    collection.headers.clear();
+    for folder in &mut collection.folders {
+        folder.headers.clear();
+    }
     let environments: Vec<Environment> = execution
         .environment
         .cloned()
