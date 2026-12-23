@@ -754,6 +754,90 @@ fn after(store: &Store, edit: &Edit, screen: &Screen, script: &str) -> ScriptRes
     )
 }
 
+/// Os exemplos do guia (seção Scripts) e os textos do editor vazio rodam como escritos.
+#[test]
+fn exemplos_do_guia_e_do_editor_rodam_como_escritos() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document_with_token());
+    let store = open(&dir.file());
+    let login = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let screen = screen_of(&store, 0);
+
+    // Antes de enviar: id e data. `new Date()` é o do motor, com a hora de agora.
+    let result = before(
+        &store,
+        &login,
+        &screen,
+        "req.headers[\"X-Correlation-Id\"] = faker.uuid();\nreq.headers[\"X-Enviado-Em\"] = new Date().toISOString();",
+    );
+    assert!(
+        result.report.failure.is_none(),
+        "{:?}",
+        result.report.failure
+    );
+    let request = result.request.expect("o script mudou os cabeçalhos");
+    let sent = request
+        .headers
+        .iter()
+        .find(|(name, _)| name == "X-Enviado-Em")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    assert!(sent.len() >= 20 && sent.ends_with('Z'), "{sent}");
+
+    // Depois da resposta: login que grava o token, com a resposta de um login.
+    let response = ScriptResponse {
+        status: 200,
+        headers: Vec::new(),
+        text: "{\"token\":\"novo\"}".to_owned(),
+        tempo: 3,
+    };
+    let plan = store.script_plan(&login, &screen).unwrap();
+    let login_result = run_script(
+        ScriptJob::new(
+            Phase::After,
+            "teste(\"login deu 200\", res.status === 200);\nif (res.body && res.body.token) env.token = res.body.token;".to_owned(),
+            plan,
+            true,
+            CancelHandle::new(),
+        )
+        .after_response(response, Redactor::new(Vec::<String>::new())),
+    );
+    assert!(login_result.report.failure.is_none());
+    assert_eq!(login_result.report.passed(), 1);
+    assert_eq!(
+        login_result.changes,
+        [("token".to_owned(), Some("novo".to_owned()))]
+    );
+
+    // Depois da resposta: teste de status e de tempo, e uma linha de console.
+    let result = after(
+        &store,
+        &login,
+        &screen,
+        "teste(\"status 2xx\", res.status >= 200 && res.status < 300);\nteste(\"responde em menos de 1 s\", res.tempo < 1000);\nconsole.log(\"tempo:\", res.tempo, \"ms\");",
+    );
+    assert!(
+        result.report.failure.is_none(),
+        "{:?}",
+        result.report.failure
+    );
+    assert_eq!(result.report.passed(), 2);
+    assert_eq!(result.report.logs, ["tempo: 1 ms"]);
+
+    // Os dois textos de exemplo do editor são comentários: não gravam nem enviam nada.
+    for hint in [
+        crate::script_tab::BEFORE_HINT,
+        crate::script_tab::AFTER_HINT,
+    ] {
+        let result = after(&store, &login, &screen, hint);
+        assert!(result.report.failure.is_none(), "{hint}");
+        assert!(
+            result.changes.is_empty() && result.request.is_none(),
+            "{hint}"
+        );
+    }
+}
+
 #[test]
 fn o_depois_que_falha_mantem_o_que_gravou_antes_do_erro() {
     let dir = TempDir::new();

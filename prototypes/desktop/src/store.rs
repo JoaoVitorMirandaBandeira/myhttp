@@ -39,6 +39,8 @@ pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
     scope_target, uses_name,
 };
+#[cfg(test)]
+pub use scripts::ScriptTest;
 pub use scripts::{
     EnvChange, Phase, ScriptFailure, ScriptJob, ScriptPlan, ScriptReport, ScriptResult, ScriptRun,
     apply_script_request, has_scripts, run_script, script_request,
