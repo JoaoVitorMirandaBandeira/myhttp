@@ -11,7 +11,7 @@ use url::form_urlencoded;
 use crate::import::FieldKind;
 use crate::pairs::write_pair_line;
 use crate::secret_refs::{strip_references, strip_request};
-use crate::workspace::{AuthType, BodyType, Request, new_id};
+use crate::workspace::{AuthType, BodyType, Request, Upload, UploadField, new_id};
 
 /// Mesma sintaxe de variável usada na preparação da requisição.
 static VARIABLE: LazyLock<Regex> =
@@ -675,6 +675,31 @@ fn ansi_c(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<String
     })
 }
 
+/// Outros pontos e vírgulas podem fazer parte do texto ou dos parâmetros do tipo MIME.
+static FORM_MODIFIER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i);\s*(type|filename|headers|encoder)=")
+        .expect("expressão de modificador multipart válida")
+});
+
+/// As aspas do próprio `-F` sobrevivem à separação das palavras do shell.
+fn form_part(input: &str) -> Option<(String, &str)> {
+    let input = input.trim_start();
+    let Some(quoted) = input.strip_prefix('"') else {
+        let end = input.find([';', ',']).unwrap_or(input.len());
+        return Some((input[..end].trim_end().into(), &input[end..]));
+    };
+    let mut chars = quoted.chars();
+    let mut part = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some((part, chars.as_str().trim_start())),
+            '\\' if chars.as_str().starts_with(['"', '\\']) => part.push(chars.next()?),
+            _ => part.push(ch),
+        }
+    }
+    None
+}
+
 enum HeaderArg {
     Set(String),
     Empty,
@@ -687,6 +712,7 @@ struct Options {
     urls: Vec<String>,
     headers: Vec<(String, HeaderArg)>,
     data: Option<String>,
+    multipart: Vec<UploadField>,
     json: bool,
     get: bool,
     head: bool,
@@ -729,6 +755,93 @@ impl Options {
             data.push('&');
         }
         data.push_str(piece);
+    }
+
+    fn add_form(&mut self, flag: &str, field: &str, literal: bool) {
+        let Some((name, value)) = field.split_once('=').filter(|(n, _)| !n.trim().is_empty())
+        else {
+            return self.warn(format!(
+                "{flag}: campo multipart sem nome ou sem `=` ignorado."
+            ));
+        };
+        let name = name.to_owned();
+        let (value, rest) = if literal {
+            (value.to_owned(), "")
+        } else if value.starts_with('<') {
+            return self.file_warning(flag);
+        } else if let Some(file) = value.strip_prefix('@') {
+            return self.add_form_file(flag, name, file);
+        } else if value.starts_with('"') {
+            let Some(part) = form_part(value) else {
+                return self.warn(format!(
+                    "{flag}: campo de texto com aspas abertas ignorado."
+                ));
+            };
+            part
+        } else {
+            let end = FORM_MODIFIER.find(value).map_or(value.len(), |m| m.start());
+            (value[..end].into(), &value[end..])
+        };
+        if !rest.is_empty() {
+            self.warn(format!(
+                "{flag}: modificadores como `;type=` foram ignorados no campo de texto."
+            ));
+        }
+        self.multipart.push(UploadField::Text { name, value });
+    }
+
+    fn add_form_file(&mut self, flag: &str, name: String, file: &str) {
+        let invalid = || format!("{flag}: campo de arquivo multipart malformado ignorado.");
+        let Some((path, mut rest)) = form_part(file) else {
+            return self.warn(invalid());
+        };
+        if path.is_empty() || path == "-" {
+            return self.warn(format!(
+                "{flag}: campo sem caminho de arquivo ou com entrada padrão ignorado."
+            ));
+        }
+        let mut file_name = None;
+        let mut content_type = None;
+        while let Some(modifier) = rest.strip_prefix(';') {
+            let Some((key, value)) = modifier
+                .split_once('=')
+                .filter(|(k, _)| !k.contains([';', ',']))
+            else {
+                return self.warn(invalid());
+            };
+            let key = key.trim();
+            let (value, tail) = if key.eq_ignore_ascii_case("type") && !value.starts_with('"') {
+                let end = FORM_MODIFIER.find(value).map_or(value.len(), |m| m.start());
+                let end = value[..end].find(',').unwrap_or(end);
+                (value[..end].trim().into(), &value[end..])
+            } else if let Some(part) = form_part(value) {
+                part
+            } else {
+                return self.warn(invalid());
+            };
+            rest = tail;
+            match key.to_ascii_lowercase().as_str() {
+                "filename" if !value.is_empty() => file_name = Some(value),
+                "type" if !value.is_empty() => content_type = Some(value),
+                _ => self.warn(format!(
+                    "{flag}: modificador de arquivo vazio ou não suportado ignorado."
+                )),
+            }
+        }
+        if rest.starts_with(',') {
+            return self.warn(format!(
+                "{flag}: campo com vários arquivos ignorado. Use um `-F` por arquivo."
+            ));
+        }
+        if !rest.is_empty() {
+            return self.warn(invalid());
+        }
+        self.multipart.push(UploadField::File {
+            name,
+            path,
+            file_name,
+            content_type,
+        });
     }
 
     fn add_header(&mut self, flag: &str, text: &str) {
@@ -809,9 +922,7 @@ impl Options {
             }
             "form" | "form-string" => {
                 self.implied_method = Some("POST");
-                self.warn(format!(
-                    "{flag}: multipart não é suportado; o campo foi ignorado."
-                ));
+                self.add_form(flag, &value, name == "form-string");
             }
             "upload-file" => {
                 self.implied_method = Some("PUT");
@@ -1007,18 +1118,28 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
     if !options.globoff && URL_GLOB.is_match(&URL_ESCAPE.replace_all(&address, "_")) {
         options.warn("O padrão de curinga na URL não foi expandido.".into());
     }
-    if options.head && !options.get && options.data.is_some() {
-        return Err(CurlError::HeadBody);
-    }
-
+    let multipart = !options.multipart.is_empty();
     let body = if options.get {
         if let Some(data) = options.data.take() {
+            if multipart {
+                options.warn("Com -G e multipart, os dados de -d/--data foram para a URL.".into());
+            }
             append_query(&mut url, &data);
         }
+        None
+    } else if multipart && options.data.is_some() {
+        options.warn(
+            "O corpo multipart prevalece. Os dados de -d/--data ou equivalentes foram ignorados."
+                .into(),
+        );
         None
     } else {
         options.data.take()
     };
+    let has_body = body.is_some() || multipart;
+    if options.head && has_body {
+        return Err(CurlError::HeadBody);
+    }
 
     let mut params = Vec::new();
     let query = std::mem::take(&mut options.url_query);
@@ -1058,10 +1179,10 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
             .map_err(|_| CurlError::Method)?
             .to_string(),
         None if options.head => "HEAD".into(),
-        None if body.is_some() => "POST".into(),
+        None if has_body => "POST".into(),
         None => options.implied_method.unwrap_or("GET").into(),
     };
-    if method == "HEAD" && body.is_some() {
+    if method == "HEAD" && has_body {
         return Err(CurlError::HeadBody);
     }
 
@@ -1069,7 +1190,7 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
         let generated = ["accept", "host", "user-agent"]
             .iter()
             .any(|default| name.eq_ignore_ascii_case(default))
-            || (body.is_some() && name.eq_ignore_ascii_case("content-type"));
+            || (has_body && name.eq_ignore_ascii_case("content-type"));
         let replaced = options.headers.iter().any(|(other, argument)| {
             other.eq_ignore_ascii_case(name) && !matches!(argument, HeaderArg::Remove)
         });
@@ -1082,7 +1203,7 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
     }
 
     let explicit_auth = options.has_header("authorization");
-    if options.json {
+    if options.json && !multipart {
         if !options.has_header("content-type") {
             options
                 .headers
@@ -1178,7 +1299,20 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
 
     let mut body_type = BodyType::None;
     let mut content = String::new();
-    if let Some(data) = body {
+    if multipart {
+        headers.retain(|(name, value)| {
+            if !name.eq_ignore_ascii_case("content-type") {
+                return true;
+            }
+            let media = value.split(';').next().unwrap_or_default().trim();
+            if !media.eq_ignore_ascii_case("multipart/form-data") {
+                options.warn(
+                    "Content-Type ignorado. O envio multipart gera o próprio cabeçalho.".into(),
+                );
+            }
+            false
+        });
+    } else if let Some(data) = body {
         let types: Vec<usize> = headers
             .iter()
             .enumerate()
@@ -1235,7 +1369,9 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
         params: params.join("\n"),
         body_type,
         body: content,
-        upload: None,
+        upload: multipart.then_some(Upload::Multipart {
+            fields: std::mem::take(&mut options.multipart),
+        }),
         auth_type,
         auth_name,
         auth_value,
