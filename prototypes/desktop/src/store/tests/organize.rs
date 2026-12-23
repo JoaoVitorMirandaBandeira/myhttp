@@ -405,6 +405,53 @@ fn soltar_no_proprio_lugar_nao_declara_pastas_nem_grava() {
 }
 
 #[test]
+fn trecho_vazio_no_arquivo_e_a_pasta_que_a_arvore_mostra() {
+    // `"A / "` foi escrito à mão: a árvore põe as três requisições em `A`.
+    let (dir, mut store) = workspace_with(&[], &["A / ", "A", "A / "]);
+    assert_eq!(folder_names(&store.tree()[0]), ["A"]);
+    // Mover para `A` não oferece `A` para quem já está nela.
+    assert!(
+        !store
+            .destinations(&request("r0"))
+            .iter()
+            .any(|destination| destination.folder == "A")
+    );
+
+    // Soltar r0 sobre si mesma ou logo antes da irmã seguinte não reescreve o `"A / "` do arquivo.
+    for before in ["r0", "r1"] {
+        let outcome = store
+            .change(&move_request("r0", "c1", "A", Some(before)))
+            .unwrap();
+        assert!(!outcome.changed, "{before}");
+    }
+
+    // Soltar r2 antes de r0 move só r2, e ela passa a `A`; r0 continua como estava no arquivo.
+    let outcome = store
+        .change(&move_request("r2", "c1", "A", Some("r0")))
+        .unwrap();
+    assert!(outcome.changed);
+    assert_eq!(request_ids(&store, 0), ["r2", "r0", "r1"]);
+    let saved = |store: &Store| -> Vec<String> {
+        store.workspace().collections[0]
+            .requests
+            .iter()
+            .map(|request| request.folder.clone())
+            .collect()
+    };
+    assert_eq!(saved(&store), ["A", "A / ", "A"]);
+    assert_eq!(saved(&open(&dir.file())), ["A", "A / ", "A"]);
+
+    // Soltar r2 de novo antes de r0, onde ela já está, não grava nada.
+    let outcome = store
+        .change(&move_request("r2", "c1", "A", Some("r0")))
+        .unwrap();
+    assert!(!outcome.changed);
+
+    // Espaços extras continuam recusados, como antes.
+    assert!(store.change(&move_request("r1", "c1", " A", None)).is_err());
+}
+
+#[test]
 fn recusa_referencia_ausente_ou_de_outra_pasta() {
     let (dir, mut store) = workspace_with(&[], &["A", "B", "A"]);
     let bytes = fs::read(dir.file()).unwrap();
