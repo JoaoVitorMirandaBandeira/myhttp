@@ -4,13 +4,15 @@ O pacote `myhttp-desktop` instala a janela Rust do myhttp, que ainda é um prot�
 
 ## Obter o pacote
 
-No GitHub, abra **Actions**, escolha **Pacote Linux**, acione **Run workflow** e baixe o artefato `myhttp-desktop-deb` da execução. Ele contém:
+Na página da [última versão](https://github.com/JoaoVitorMirandaBandeira/myhttp/releases/latest), baixe:
 
 - `myhttp-desktop_<versão>_amd64.deb`
 - `myhttp-desktop_<versão>_amd64.dependencias.md`, o inventário de dependências
 - `SHA256SUMS`
 
-Descompacte em uma pasta nova e confira a integridade antes de instalar.
+Para testar uma versão ainda não publicada, use o workflow **Pacote Linux** no GitHub Actions.
+
+Salve os arquivos em uma pasta nova e confira a integridade antes de instalar.
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -39,7 +41,7 @@ A janela precisa de um driver Vulkan e, para abrir e salvar arquivos, do portal 
 
 ## Atualizar
 
-Baixe o artefato da versão nova em outra pasta, confira o checksum, feche o myhttp e repita o comando de instalação. O apt substitui a versão anterior.
+Baixe os arquivos da versão nova em outra pasta, confira o checksum, feche o myhttp e repita o comando de instalação. O apt substitui a versão anterior.
 
 Para reinstalar um pacote com a mesma versão, acrescente `--reinstall`. Para voltar a uma versão anterior, acrescente `--allow-downgrades`. A versão instalada aparece em `dpkg -s myhttp-desktop`.
 
@@ -89,13 +91,13 @@ Requer Cargo, as bibliotecas de desenvolvimento listadas no workflow, Python 3.1
 python3 tools/package_deb.py
 ```
 
-A saída fica em `target/package/`. Um pacote gerado em um Ubuntu mais novo pode exigir uma glibc que o 24.04 não tem; nesse caso o apt recusa a instalação. Use o artefato do workflow para distribuir.
+A saída fica em `target/package/`. Um pacote gerado em um Ubuntu mais novo pode exigir uma glibc que o 24.04 não tem; nesse caso o apt recusa a instalação. Use o pacote publicado na página de versões para distribuir.
 
 Com o mesmo binário, o mesmo repositório, as mesmas ferramentas e o mesmo `SOURCE_DATE_EPOCH` (por padrão, a data do último commit), o pacote sai com os mesmos bytes. Isso não garante que duas compilações do Cargo gerem o mesmo binário. Para reempacotar sem compilar, use `--binary caminho/do/executável`.
 
 ## Distribuição
 
-- **Versão:** vem de `prototypes/desktop/Cargo.toml`. Para lançar uma nova, altere o campo `version`, atualize o `Cargo.lock` do protótipo e acione o workflow. O workflow não publica lançamentos.
+- **Versão:** vem de `prototypes/desktop/Cargo.toml`. Para lançar uma nova, altere o campo `version`, atualize o `Cargo.lock` do protótipo e acione o workflow **Pacote Linux**, que gera e testa o pacote. A publicação da versão no GitHub é manual, feita pelo mantenedor.
 - **Inventário:** gerado a cada pacote a partir do `cargo metadata`, com versão e licença declarada de cada crate. Os textos das licenças ficam em `licencas.md` no pacote, agrupados sem repetição, e os crates sem arquivo de texto aparecem com a licença declarada.
 - **Licença do projeto:** MIT, declarada nos crates e em `LICENSE` na raiz; o texto da MIT também acompanha o `copyright` do pacote.
 - **Responsável por lançamentos:** JoaoVitorMirandaBandeira, também no campo `Maintainer` do pacote (`JoaoVitorMirandaBandeira <JoaoVitorMirandaBandeira@users.noreply.github.com>`).
