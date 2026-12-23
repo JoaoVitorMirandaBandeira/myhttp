@@ -59,6 +59,9 @@ pub struct Limits {
     pub max_tests: usize,
     /// Tamanho máximo de cada linha de log e de cada nome de teste em UTF-8.
     pub max_entry_bytes: usize,
+    /// Quantos valores intermediários o motor guarda para a máscara. Passando disso, o script
+    /// falha: um valor que não ficou guardado não poderia ser mascarado.
+    pub max_discarded: usize,
 }
 
 impl Default for Limits {
@@ -70,6 +73,7 @@ impl Default for Limits {
             max_logs: 100,
             max_tests: 100,
             max_entry_bytes: 4096,
+            max_discarded: 1000,
         }
     }
 }
@@ -90,8 +94,10 @@ pub struct ScriptError {
 pub struct Outcome {
     /// Mudanças finais por nome, em ordem alfabética. None indica remoção.
     pub env: Vec<(String, Option<String>)>,
-    /// Valores que um "antes" escreveu antes de falhar. Não são mudanças: o envio não os grava.
-    /// Só servem para mascarar o que o script registrou ou deixou na mensagem de erro.
+    /// Valores que não são mudanças: o envio não os grava. Só servem para mascarar o que o script
+    /// registrou ou deixou na mensagem de erro. Entram aqui os valores que um "antes" escreveu
+    /// antes de falhar, e os que foram sobrescritos, restaurados ou apagados depois de gravados,
+    /// em qualquer fase.
     pub discarded: Vec<(String, String)>,
     pub request: Option<ScriptRequest>,
     pub logs: Vec<String>,

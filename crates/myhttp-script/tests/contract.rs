@@ -220,6 +220,108 @@ fn antes_que_falha_guarda_o_que_gravou_so_para_a_mascara() {
 }
 
 #[test]
+fn intermediarios_sobrescritos_restaurados_e_apagados_so_para_a_mascara() {
+    let env = [("x".into(), "orig".into())];
+    let out = success(run_before(
+        "env.x = 'segredo-1'; env.x = 'segredo-2'; env.x = 'orig'; env.y = 'segredo-3'; delete env.y; env.z = 'final';",
+        &env,
+        &request(),
+        Limits::default(),
+    ));
+    assert_eq!(out.env, [("z".into(), Some("final".into()))]);
+    assert_eq!(
+        out.discarded,
+        [("x", "segredo-1"), ("x", "segredo-2"), ("y", "segredo-3")]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    );
+
+    // Apagar a variável que o ambiente já tinha também descarta o valor que o script escreveu.
+    let env = [("x".into(), "orig".into())];
+    let out = success(run_before(
+        "env.x = 'segredo-4'; delete env.x;",
+        &env,
+        &request(),
+        Limits::default(),
+    ));
+    assert_eq!(out.env, [("x".into(), None)]);
+    assert_eq!(out.discarded, [("x".to_owned(), "segredo-4".to_owned())]);
+}
+
+#[test]
+fn regravar_o_mesmo_valor_nao_descarta() {
+    let out = success(before("env.x = 'a'; env.x = 'a';"));
+    assert_eq!(out.env, [("x".into(), Some("a".into()))]);
+    assert!(out.discarded.is_empty());
+}
+
+#[test]
+fn intermediarios_antes_e_depois_de_falha() {
+    // No "antes" que falha, o valor anterior e o final vão para a máscara, e nada vira mudança.
+    let out = before("env.t = 't1'; env.t = 't2';\nthrow new Error('falhou');");
+    assert!(out.env.is_empty());
+    assert_eq!(
+        out.discarded,
+        [
+            ("t".to_owned(), "t1".to_owned()),
+            ("t".to_owned(), "t2".to_owned())
+        ]
+    );
+
+    // No "depois", a gravação final vale e só o que foi sobrescrito é descartado.
+    let out = after("env.s = 's1'; env.s = 's2';\nthrow new Error('falhou');");
+    assert_eq!(out.env, [("s".into(), Some("s2".into()))]);
+    assert_eq!(out.discarded, [("s".to_owned(), "s1".to_owned())]);
+}
+
+#[test]
+fn limite_de_intermediarios_falha_sem_trocar_o_valor_anterior() {
+    let limits = Limits {
+        max_discarded: 2,
+        ..Limits::default()
+    };
+    let script = "env.a = '1'; env.a = '2'; env.a = '3'; env.a = '4';";
+
+    let out = run_after(script, &[], &request(), &response(), limits);
+    let e = out.error.expect("passou do limite de intermediários");
+    assert_eq!(e.line, Some(1));
+    assert!(e.message.contains("intermediários"), "{}", e.message);
+    assert_eq!(out.env, [("a".into(), Some("3".into()))]);
+    assert_eq!(
+        out.discarded,
+        [
+            ("a".to_owned(), "1".to_owned()),
+            ("a".to_owned(), "2".to_owned())
+        ]
+    );
+
+    // No "antes", o valor pendente também vai para a máscara, porque não será gravado.
+    let out = run_before(script, &[], &request(), limits);
+    assert!(out.env.is_empty());
+    assert_eq!(out.discarded.len(), 3);
+}
+
+#[test]
+fn limite_de_memoria_conta_os_intermediarios() {
+    // O mesmo limite vale para o heap do QuickJS, então ele precisa caber o texto de 300 KB uma
+    // vez. Cada `v` apagado continua guardado para a máscara: três cabem em 1 MiB e o quarto
+    // estoura a conta, antes da gravação dele.
+    let limits = Limits {
+        memory_bytes: 1024 * 1024,
+        ..Limits::default()
+    };
+    let out = run_before(
+        "const v = 'x'.repeat(300000); for (let i = 0; i < 5; i++) { env['k' + i] = v; delete env['k' + i]; }",
+        &[],
+        &request(),
+        limits,
+    );
+    let e = out.error.expect("estourou a memória");
+    assert!(e.message.contains("memória"), "{}", e.message);
+    assert!(out.env.is_empty());
+    assert_eq!(out.discarded.len(), 3);
+}
+
+#[test]
 fn resposta_so_interpreta_o_corpo_no_primeiro_acesso() {
     let res = ScriptResponse {
         text: format!("[{}0]", "0,".repeat(100_000)),
@@ -401,6 +503,13 @@ fn preserva_literais_em_copias_e_deslocamentos() {
             r#"{"x":{"a":"{{id}}","b":{{id}}}}"#,
             "req.body.x = {...req.body.x, c: req.body.x.b};",
             r#"{"x":{"a":"{{id}}","b":{{id}},"c":{{id}}}}"#,
+        ),
+        // Limite conhecido: copiar e mover um item que tem `{{id}}` sem aspas e outro com aspas
+        // pode trocar o literal. Editar o objeto no lugar mantém a origem de cada item.
+        (
+            r#"[{"id":"{{id}}"},{"id":{{id}}}]"#,
+            "req.body = req.body.slice(1).map(x => { x.n = 1; return x; });",
+            r#"[{"id":{{id}},"n":1}]"#,
         ),
     ] {
         let req = ScriptRequest {

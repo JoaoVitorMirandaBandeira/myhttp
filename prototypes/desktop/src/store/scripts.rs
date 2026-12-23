@@ -145,7 +145,9 @@ pub struct ScriptResult {
     pub request: Option<ScriptRequest>,
     /// Valores que este envio não pode mostrar sem máscara: os sensíveis lidos pelo script e os
     /// que ele gravou em variável oculta (secreta, de nome sensível ou do cofre), com ou sem
-    /// sucesso na gravação. O envio os passa ao histórico e à tela Detalhes.
+    /// sucesso na gravação. Inclui os que o script sobrescreveu, restaurou ou apagou antes do
+    /// fim, porque o `req` pode já ter copiado algum deles. O envio os passa ao histórico e à
+    /// tela Detalhes.
     pub secrets: Vec<String>,
 }
 
@@ -350,8 +352,10 @@ pub fn run_script_with(
     report.logs_truncated = outcome.logs_truncated;
 
     // Valores gravados em variável oculta. Entram na máscara antes da gravação, para que uma
-    // falha do cofre não deixe o valor aparecer nos registros; e também os que um "antes" que
-    // falhou escreveu, porque a mensagem de erro pode citá-los.
+    // falha do cofre não deixe o valor aparecer nos registros. Também entram os descartados do
+    // motor: os que um "antes" que falhou escreveu, porque a mensagem de erro pode citá-los, e
+    // os que foram sobrescritos, restaurados ou apagados no script, em qualquer fase. Nenhum
+    // deles vai para `changes`, então nunca chega ao cofre nem ao arquivo.
     let mut hidden_values: Vec<String> = outcome
         .discarded
         .iter()

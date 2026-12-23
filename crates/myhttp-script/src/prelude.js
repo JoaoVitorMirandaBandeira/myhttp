@@ -134,6 +134,12 @@
             return stringify(body, function(key, item) {
                 const old = positions.get(this)?.get(key);
                 if (item !== null && typeof item === "object") {
+                    // Limite: um objeto copiado e movido na mesma operação, como em
+                    // `slice(1).map(x => ({...x}))`, não tem identidade nem posição original, e o
+                    // mapa da posição pode ser o de outro item. Se os itens misturam `{{id}}` com
+                    // e sem aspas, ou inteiros grandes que arredondam para o mesmo número, a cópia
+                    // pode levar o literal do outro. Para manter o literal, edite o objeto no
+                    // lugar em vez de copiá-lo e movê-lo.
                     positions.set(item, originals.get(item) ?? originals.get(item === body ? value : old?.item));
                     return item;
                 }
