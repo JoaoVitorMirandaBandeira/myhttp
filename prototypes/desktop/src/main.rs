@@ -1970,6 +1970,9 @@ impl Workbench {
                                     })
                                     .child(completion::input_with_completion(
                                         &draft.url,
+                                        Some(completion::CompletionSource::Variables(
+                                            completion::VariableTarget::Request(request_id),
+                                        )),
                                         cx,
                                         Input::new(&draft.url)
                                             .appearance(false)
@@ -2376,6 +2379,8 @@ impl Render for Workbench {
             }))
             .on_action(|_: &FocusNextControl, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPreviousControl, window, cx| window.focus_prev(cx))
+            // Ctrl+Espaço sem lista (campos sem sugestões): consome a tecla, para não digitar espaço.
+            .on_action(|_: &completion::OpenSuggestions, _, cx| cx.stop_propagation())
             .size_full()
             .relative()
             .flex()
@@ -2609,6 +2614,7 @@ fn main() {
         gpui_kit::init(cx);
         theme::apply(cx);
         cx.bind_keys(workspace_bindings());
+        cx.bind_keys(completion::bindings());
         tree::bind_keys(cx);
         dialog::bind_keys(cx);
         let reference = size(px(1440.), px(900.));
@@ -2659,7 +2665,10 @@ mod tests {
         adjacent_index, commit_method, request_limits, try_update_method, workspace_bindings,
         workspace_shortcut,
     };
-    use crate::tree;
+    use crate::{
+        completion::{self, OpenSuggestions},
+        tree,
+    };
     use gpui_kit::{
         KeyBinding, KeyContext, Keymap, Keystroke, Pixels,
         component::input::{IndentInline, OutdentInline},
@@ -2695,6 +2704,7 @@ mod tests {
         ]);
         keymap.add_bindings(workspace_bindings());
         keymap.add_bindings(tree::bindings());
+        keymap.add_bindings(completion::bindings());
 
         for editor in ["Input", "Input mode=editor"] {
             let ctx = [
@@ -2714,6 +2724,10 @@ mod tests {
             assert!(esc[0].action().as_any().is::<InputEscape>());
             assert!(esc[1].action().as_any().is::<DismissPopup>());
             assert!(lookup("delete").is_empty());
+            // Ctrl+Espaço abre a lista nos campos de texto, e só nele.
+            let ctrl_space = lookup("ctrl-space");
+            assert_eq!(ctrl_space.len(), 1, "{editor}");
+            assert!(ctrl_space[0].action().as_any().is::<OpenSuggestions>());
         }
     }
 
@@ -2743,6 +2757,7 @@ mod tests {
             "ctrl-[",
             "ctrl-]",
             "ctrl-shift-s",
+            "ctrl-space",
         ];
         for key in editor_keys {
             assert_eq!(route(key, false, false), None, "{key}");

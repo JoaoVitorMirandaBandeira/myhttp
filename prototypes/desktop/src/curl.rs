@@ -69,8 +69,16 @@ fn is_blank(form: &Form) -> bool {
         && form.token == start.token
         && form.auth_name.is_empty()
         && form.auth_value.is_empty()
-        && form.script_before.is_empty()
-        && form.script_after.is_empty()
+        && store::is_blank_script(&form.script_before)
+        && store::is_blank_script(&form.script_after)
+}
+
+/// Os scripts são os da tela, não os da base: o comando não os traz, e um texto só de espaços
+/// que está na tela não pode sumir ao colar.
+fn keep_screen_scripts(mut request: Request, screen: &Form) -> Request {
+    request.script_before.clone_from(&screen.script_before);
+    request.script_after.clone_from(&screen.script_after);
+    request
 }
 
 /// O que o comando traz, sobre a identidade da requisição que o recebe. Um nome escolhido
@@ -114,8 +122,8 @@ impl Workbench {
         true
     }
 
-    /// O nome na tela, se a aba pode receber o comando sem apagar nada.
-    fn name_if_blank(&self, id: usize, cx: &App) -> Option<String> {
+    /// O formulário na tela, se a aba pode receber o comando sem apagar nada.
+    fn blank_form(&self, id: usize, cx: &App) -> Option<Form> {
         let draft = &self.drafts[id];
         if !matches!(draft.response, ResponseState::Idle)
             || draft.editing_custom_method
@@ -131,7 +139,7 @@ impl Workbench {
             }
         }
         let form = draft.form(cx).ok()?;
-        is_blank(&form).then_some(form.name)
+        is_blank(&form).then_some(form)
     }
 
     /// Preenche a aba, ou uma nova se ela já tiver conteúdo. Nada é enviado nem salvo.
@@ -142,8 +150,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (target, slot, request) = match self.name_if_blank(id, cx) {
-            Some(name) => {
+        let (target, slot, request) = match self.blank_form(id, cx) {
+            Some(screen) => {
                 let draft = &self.drafts[id];
                 let current = draft
                     .base
@@ -157,7 +165,8 @@ impl Workbench {
                         id: draft.request_id.clone(),
                         ..new_request()
                     });
-                (id, draft.slot, fill(current, &name, imported.request))
+                let filled = fill(current, &screen.name, imported.request);
+                (id, draft.slot, keep_screen_scripts(filled, &screen))
             }
             None => {
                 let current = Request {
@@ -280,7 +289,7 @@ impl Workbench {
 mod tests {
     use myhttp_core::{AuthType, BodyType, CurlError, Request, Upload, UploadField};
 
-    use super::{fill, is_blank, read};
+    use super::{fill, is_blank, keep_screen_scripts, read};
     use crate::body::BodyKind;
     use crate::store::{Form, MultipartRow, Row, apply_form, form_from_request, new_request};
 
@@ -490,6 +499,26 @@ mod tests {
         assert_eq!(form.auth, AuthType::Basic);
         assert_eq!(form.auth_name, "ana");
         assert_eq!(form.auth_value, "senha");
+    }
+
+    #[test]
+    fn script_so_com_espacos_nao_conta_como_conteudo_e_nao_some_ao_colar() {
+        let start = form_from_request(&new_request());
+        let blank = Form {
+            script_before: " \n\t".to_owned(),
+            script_after: "\n".to_owned(),
+            ..start.clone()
+        };
+        assert!(is_blank(&blank));
+
+        // Colar um cURL mantém os scripts da tela, e não os da base, que podem estar antigos.
+        let mut screen = start.clone();
+        screen.script_before = " \n\t".to_owned();
+        let mut current = new_request();
+        current.script_before = "// antigo".to_owned();
+        let filled = keep_screen_scripts(fill(current, "", new_request()), &screen);
+        assert_eq!(filled.script_before, " \n\t");
+        assert_eq!(filled.script_after, "");
     }
 
     #[test]

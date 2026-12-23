@@ -55,16 +55,18 @@ pub fn starts_with_ignore_case(label: &str, query: &str) -> bool {
 /// Os itens que a lista mostra para o trecho. O item exato vai primeiro, porque Enter aceita o
 /// primeiro. Com o nome inteiro digitado, a lista fecha e Enter quebra a linha, como nos nomes de
 /// cabeçalho. Em `faker`, ela só fecha se o item não acrescentaria `()` e se nenhuma outra chave
-/// começa igual: `faker.nome` continua aberta para completar os parênteses.
+/// começa igual: `faker.nome` continua aberta para completar os parênteses. A pedido (Ctrl+Espaço),
+/// a lista não fecha por nome exato.
 pub fn listed<T>(
     items: Vec<T>,
     text: &str,
     fragment: &ScriptFragment,
+    on_demand: bool,
     label: impl Fn(&T) -> &str,
 ) -> Vec<T> {
     let query = fragment.query.as_str();
     let is_exact = |item: &T| label(item).trim_end_matches("()") == query;
-    if items.iter().any(&is_exact) {
+    if !on_demand && items.iter().any(&is_exact) {
         let adds_parens = !text[fragment.word.end..].starts_with('(');
         let shares_start = items
             .iter()
@@ -222,8 +224,9 @@ fn in_text(text: &str, cursor: usize) -> bool {
 }
 
 /// O trecho de sugestão em volta do cursor, ou `None` se nada deve ser sugerido. Em `after`, `res`
-/// também é um objeto; antes do envio ele não existe.
-pub fn fragment(text: &str, cursor: usize, after: bool) -> Option<ScriptFragment> {
+/// também é um objeto; antes do envio ele não existe. A pedido (Ctrl+Espaço), o começo de um nome
+/// de topo sem letras também vale, como no editor vazio. Dentro de texto e comentário, nada vale.
+pub fn fragment(text: &str, cursor: usize, after: bool, on_demand: bool) -> Option<ScriptFragment> {
     if cursor > text.len() || !text.is_char_boundary(cursor) || in_text(text, cursor) {
         return None;
     }
@@ -245,7 +248,8 @@ pub fn fragment(text: &str, cursor: usize, after: bool) -> Option<ScriptFragment
     let word = word_start..word_end;
     if !text[..word_start].ends_with('.') {
         // Nome de topo: precisa de pelo menos uma letra, para não abrir a lista em cada linha.
-        return (!query.is_empty()).then_some(ScriptFragment {
+        // A pedido, a lista abre mesmo sem letra nenhuma.
+        return (on_demand || !query.is_empty()).then_some(ScriptFragment {
             scope: ScriptScope::Top,
             query,
             word,
@@ -359,7 +363,7 @@ mod tests {
 
     /// O fragmento para o cursor no fim do texto, ou `None`.
     fn at_end(text: &str, after: bool) -> Option<ScriptFragment> {
-        fragment(text, text.len(), after)
+        fragment(text, text.len(), after, false)
     }
 
     #[test]
@@ -471,7 +475,7 @@ mod tests {
     #[test]
     fn cursor_no_meio_da_palavra_guarda_o_que_vem_depois() {
         let text = "env.token = 1";
-        let found = fragment(text, "env.to".len(), true).unwrap();
+        let found = fragment(text, "env.to".len(), true, false).unwrap();
         assert_eq!(found.query, "to");
         assert_eq!(found.word, 4..9);
     }
@@ -520,7 +524,7 @@ mod tests {
     }
 
     fn fragment_at(text: &str, cursor: usize) -> ScriptFragment {
-        fragment(text, cursor, true).unwrap()
+        fragment(text, cursor, true, false).unwrap()
     }
 
     #[test]
@@ -566,16 +570,17 @@ mod tests {
     fn shown(text: &str, items: &[&str]) -> Vec<String> {
         let fragment = at_end(text, true).unwrap();
         let items = items.iter().map(|item| (*item).to_owned()).collect();
-        super::listed(items, text, &fragment, |item| item.as_str())
+        super::listed(items, text, &fragment, false, |item| item.as_str())
     }
 
     /// Os rótulos que a lista de `faker` mostra para o cursor dado.
     fn faker_labels(text: &str, cursor: usize) -> Vec<String> {
-        let fragment = fragment(text, cursor, true).unwrap();
+        let fragment = fragment(text, cursor, true, false).unwrap();
         super::listed(
             static_items(ScriptScope::Faker, true),
             text,
             &fragment,
+            false,
             |item| item.label.as_str(),
         )
         .into_iter()
@@ -618,5 +623,93 @@ mod tests {
             let labels = faker_labels(&text, text.len());
             assert_eq!(labels.first(), Some(&format!("{}()", key.name)), "{text}");
         }
+    }
+
+    /// O trecho a pedido (Ctrl+Espaço) para o cursor no fim do texto, ou `None`.
+    fn asked_at_end(text: &str, after: bool) -> Option<ScriptFragment> {
+        fragment(text, text.len(), after, true)
+    }
+
+    /// Os itens que a lista a pedido mostra para os itens dados, com o cursor no fim do texto.
+    fn asked_shown(text: &str, items: &[&str]) -> Vec<String> {
+        let fragment = asked_at_end(text, true).unwrap();
+        let items = items.iter().map(|item| (*item).to_owned()).collect();
+        super::listed(items, text, &fragment, true, |item| item.as_str())
+    }
+
+    #[test]
+    fn a_pedido_abre_o_topo_vazio_e_a_automatica_continua_fechada() {
+        for text in ["", "linha = ", "x;\n  "] {
+            let found = asked_at_end(text, true).unwrap_or_else(|| panic!("{text:?}"));
+            assert_eq!(found.scope, ScriptScope::Top, "{text:?}");
+            assert_eq!(found.query, "", "{text:?}");
+            assert_eq!(found.word, text.len()..text.len(), "{text:?}");
+            assert!(at_end(text, true).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_pedido_no_topo_vazio_insere_o_nome_sem_apagar_nada() {
+        let text = "";
+        let fragment = asked_at_end(text, true).unwrap();
+        assert_eq!(replacement(text, &fragment, "env"), (0..0, "env".into()));
+        let text = "x = ";
+        let fragment = asked_at_end(text, true).unwrap();
+        assert_eq!(replacement(text, &fragment, "req"), (4..4, "req".into()));
+    }
+
+    #[test]
+    fn a_pedido_no_topo_vazio_lista_os_nomes_de_topo_em_ordem() {
+        let fragment = asked_at_end("", true).unwrap();
+        let labels: Vec<String> = super::listed(
+            static_items(ScriptScope::Top, true),
+            "",
+            &fragment,
+            true,
+            |item| item.label.as_str(),
+        )
+        .into_iter()
+        .map(|item| item.label)
+        .collect();
+        assert_eq!(
+            labels,
+            ["env", "req", "res", "teste", "faker", "console.log"]
+        );
+    }
+
+    #[test]
+    fn a_pedido_nao_fecha_pelo_nome_exato() {
+        // Automática: `token` inteiro fecha a lista. A pedido, ela continua, com o exato primeiro.
+        assert!(shown("env.token", &["token", "token2"]).is_empty());
+        assert_eq!(
+            asked_shown("env.token", &["token", "token2"]),
+            ["token", "token2"]
+        );
+        assert_eq!(asked_shown("env.", &["token", "outro"]), ["token", "outro"]);
+    }
+
+    #[test]
+    fn a_pedido_nao_sugere_dentro_de_texto_comentario_ou_objeto_desconhecido() {
+        for text in ["x = \"", "x = 'env.", "// ", "/* ", "meuenv.", "1ab"] {
+            assert!(asked_at_end(text, true).is_none(), "{text:?}");
+        }
+        assert!(asked_at_end("res.", false).is_none());
+        assert_eq!(asked_at_end("res.", true).unwrap().scope, ScriptScope::Res);
+    }
+
+    #[test]
+    fn a_pedido_no_objeto_mostra_os_itens_inteiros() {
+        assert_eq!(asked_shown("req.", &["method", "url"]), ["method", "url"]);
+        let labels = {
+            let fragment = fragment("faker.", 6, true, true).unwrap();
+            super::listed(
+                static_items(ScriptScope::Faker, true),
+                "faker.",
+                &fragment,
+                true,
+                |item| item.label.as_str(),
+            )
+        };
+        assert_eq!(labels.len(), myhttp_core::FAKE_KEYS.len());
     }
 }

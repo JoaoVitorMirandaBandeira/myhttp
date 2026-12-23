@@ -43,7 +43,7 @@ pub use scopes::{
 pub use scripts::ScriptTest;
 pub use scripts::{
     EnvChange, Phase, ScriptFailure, ScriptJob, ScriptPlan, ScriptReport, ScriptResult, ScriptRun,
-    apply_script_request, has_scripts, run_script, script_request,
+    apply_script_request, has_scripts, is_blank_script, run_script, script_request,
 };
 pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef, tree_path};
 pub use upload::{

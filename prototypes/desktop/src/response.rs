@@ -24,7 +24,7 @@ use crate::{
     store::{
         Dispatch, Edit, EnvChange, Outgoing, Phase, Prepared, Screen, ScriptFailure, ScriptJob,
         ScriptPlan, ScriptReport, ScriptResult, ScriptRun, Snapshot, apply_script_request,
-        run_script, script_request, system_vault,
+        is_blank_script, run_script, script_request, system_vault,
     },
     tab_button,
     theme::*,
@@ -109,7 +109,7 @@ impl Workbench {
         let answered_flag = answered.clone();
         let before = match edit {
             Err(error) => Before::Ready(Box::new(Err(error))),
-            Ok(edit) if edit.form.script_before.is_empty() => Before::Ready(Box::new(
+            Ok(edit) if is_blank_script(&edit.form.script_before) => Before::Ready(Box::new(
                 self.prepared_send(&edit, &screen, environment, cx)
                     .map(|(outgoing, snapshot)| (edit, outgoing, snapshot)),
             )),
@@ -216,7 +216,7 @@ impl Workbench {
                 })?;
                 answered_flag.store(true, Ordering::Release);
                 // Depois da resposta: o script roda em segundo plano, e a resposta aparece mesmo se ele falhar.
-                if !edit.form.script_after.is_empty() {
+                if !is_blank_script(&edit.form.script_after) {
                     let job = view.update_in(cx, |this, _window, cx| {
                         let plan = this.after_plan(id, environment, &edit, cx)?;
                         Some(

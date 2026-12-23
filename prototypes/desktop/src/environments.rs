@@ -232,11 +232,7 @@ impl Workbench {
     /// ativo, onde ele grava. Sem ambiente, a falta de valor continua sendo erro.
     pub fn script_may_define(&self, request: usize, cx: &App) -> bool {
         self.active_environment.is_some()
-            && !self.drafts[request]
-                .script_before
-                .read(cx)
-                .value()
-                .is_empty()
+            && !store::is_blank_script(&self.drafts[request].script_before.read(cx).value())
     }
 
     pub fn new_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {

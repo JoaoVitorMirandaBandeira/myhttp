@@ -17,6 +17,17 @@ use crate::{
 
 mod script;
 
+actions!(completion, [OpenSuggestions]);
+
+/// Ctrl+Espaço nos campos de texto: abre as sugestões do campo com foco, mesmo sem texto novo.
+pub fn bindings() -> [KeyBinding; 1] {
+    [KeyBinding::new(
+        "ctrl-space",
+        OpenSuggestions,
+        Some("Input"),
+    )]
+}
+
 pub const HEADER_NAMES: [&str; 16] = [
     "Accept",
     "Content-Type",
@@ -275,12 +286,15 @@ pub fn header_options(name: &str) -> &'static [&'static str] {
     }
 }
 
-fn header_suggestions(options: &[&str], query: &str) -> Vec<Suggestion> {
+/// Sem pedido, a lista some com o texto vazio ou com um nome já completo. A pedido, mostra o que
+/// combina com o texto, inclusive o nome completo.
+fn header_suggestions(options: &[&str], query: &str, on_demand: bool) -> Vec<Suggestion> {
     let query = query.trim();
-    if query.is_empty()
-        || options
-            .iter()
-            .any(|option| option.eq_ignore_ascii_case(query))
+    if !on_demand
+        && (query.is_empty()
+            || options
+                .iter()
+                .any(|option| option.eq_ignore_ascii_case(query)))
     {
         return Vec::new();
     }
@@ -305,9 +319,11 @@ pub struct Suggestion {
 enum CompletionKind {
     Variable,
     Text,
-    /// Editor de scripts; `after` diz se é o script de depois da resposta.
+    /// Editor de scripts; `after` diz se é o script de depois da resposta, e `on_demand` se a lista
+    /// foi pedida com Ctrl+Espaço, o que a aceitação também precisa saber.
     Script {
         after: bool,
+        on_demand: bool,
     },
 }
 
@@ -336,6 +352,14 @@ impl CompletionTarget {
         match self {
             Self::Input(input) => input.read(cx).cursor(),
             Self::Editor(editor) => editor.read(cx).cursor(),
+        }
+    }
+
+    /// Se o campo tem o foco; Ctrl+Espaço só abre a lista dele.
+    fn focused(&self, window: &Window, cx: &App) -> bool {
+        match self {
+            Self::Input(input) => input.read(cx).focus_handle(cx).is_focused(window),
+            Self::Editor(editor) => editor.read(cx).focus_handle(cx).is_focused(window),
         }
     }
 
@@ -433,33 +457,66 @@ impl CompletionState {
 }
 
 #[derive(Clone, Copy)]
-enum VariableTarget {
+pub enum VariableTarget {
     Request(usize),
     Scope(usize),
 }
 
+/// De onde vêm as sugestões de um campo. A assinatura de `Change` e Ctrl+Espaço usam a mesma fonte,
+/// e só a mudança de texto altera a aba: Ctrl+Espaço não marca nada.
+#[derive(Clone)]
+pub enum CompletionSource {
+    Variables(VariableTarget),
+    HeaderKey {
+        request: usize,
+    },
+    HeaderValue {
+        request: usize,
+        key: Entity<InputState>,
+    },
+    Script {
+        request: usize,
+        after: bool,
+    },
+}
+
+/// A fonte de variáveis da autenticação; abas sem variáveis não têm sugestões.
+pub fn auth_source(target: TabKey) -> Option<CompletionSource> {
+    match target {
+        TabKey::Request(id) => Some(CompletionSource::Variables(VariableTarget::Request(id))),
+        TabKey::Scope(id) => Some(CompletionSource::Variables(VariableTarget::Scope(id))),
+        TabKey::Environment(_) | TabKey::Network => None,
+    }
+}
+
+/// Envolve um campo de uma linha com os atalhos da lista. `source` é `None` para campos sem
+/// sugestões, que ainda assim consomem Ctrl+Espaço para não digitar espaço.
 pub fn input_with_completion<E: IntoElement + 'static>(
     state: &Entity<InputState>,
+    source: Option<CompletionSource>,
     cx: &Context<Workbench>,
     child: E,
 ) -> Div {
-    with_completion_actions(state.entity_id(), cx, child)
+    with_completion_actions(CompletionTarget::Input(state.clone()), source, cx, child)
 }
 
 /// Envolve um editor de várias linhas com os atalhos da lista de variáveis.
 pub fn editor_with_completion<E: IntoElement + 'static>(
     state: &Entity<EditorState>,
+    source: Option<CompletionSource>,
     cx: &Context<Workbench>,
     child: E,
 ) -> Div {
-    with_completion_actions(state.entity_id(), cx, child)
+    with_completion_actions(CompletionTarget::Editor(state.clone()), source, cx, child)
 }
 
 fn with_completion_actions<E: IntoElement + 'static>(
-    id: EntityId,
+    target: CompletionTarget,
+    source: Option<CompletionSource>,
     cx: &Context<Workbench>,
     child: E,
 ) -> Div {
+    let id = target.entity_id();
     div()
         .relative()
         .w_full()
@@ -490,6 +547,14 @@ fn with_completion_actions<E: IntoElement + 'static>(
             if this.completion_accept_input(id, window, cx) {
                 cx.stop_propagation();
             }
+        }))
+        .capture_action(cx.listener(move |this, _: &OpenSuggestions, window, cx| {
+            // Só abre a lista do campo que tem o foco, por exemplo não a do editor quando o foco
+            // está na busca dentro dele. Sempre consome a tecla: Ctrl+Espaço não digita espaço.
+            if target.focused(window, cx) {
+                this.completion_open_requested(source.as_ref(), &target, cx);
+            }
+            cx.stop_propagation();
         }))
         .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
             this.completion_close_for(id, cx);
@@ -681,10 +746,10 @@ impl Workbench {
         }
         let text = target.value(cx);
         let cursor = target.cursor(cx);
-        if let CompletionKind::Script { after } = kind {
+        if let CompletionKind::Script { after, on_demand } = kind {
             self.completion.open = None;
             let (CompletionTarget::Editor(editor), Some(fragment)) =
-                (&target, script::fragment(&text, cursor, after))
+                (&target, script::fragment(&text, cursor, after, on_demand))
             else {
                 cx.notify();
                 return false;
@@ -835,39 +900,20 @@ impl Workbench {
         editor: &Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        let (text, cursor) = {
-            let state = editor.read(cx);
-            (state.value().to_string(), state.cursor())
-        };
-        if is_echo(
-            &mut self.completion.accepted,
-            editor.entity_id(),
-            &text,
-            cursor,
-        ) {
-            self.completion.dismiss();
-            return;
-        }
-        let suggestions = script::fragment(&text, cursor, after)
-            .map(|fragment| self.script_suggestions(request, &text, &fragment, after, cx))
-            .unwrap_or_default();
-        self.set_completion(
-            CompletionTarget::Editor(editor.clone()),
-            CompletionKind::Script { after },
-            suggestions,
-            cx,
-        );
+        let source = CompletionSource::Script { request, after };
+        self.completion_refresh(&source, CompletionTarget::Editor(editor.clone()), false, cx);
     }
 
     /// Itens do trecho, filtrados pelo que foi digitado. Se o texto já é um item inteiro, a lista
-    /// fecha, como nos nomes de cabeçalho: Enter então quebra a linha. Em `faker`, o item exato
-    /// só fecha se não acrescentaria `()` e não houver outra chave com o mesmo começo.
+    /// fecha, como nos nomes de cabeçalho: Enter então quebra a linha, salvo a pedido. Em `faker`,
+    /// o item exato só fecha se não acrescentaria `()` e não houver outra chave com o mesmo começo.
     fn script_suggestions(
         &self,
         request: usize,
         text: &str,
         fragment: &script::ScriptFragment,
         after: bool,
+        on_demand: bool,
         cx: &App,
     ) -> Vec<Suggestion> {
         let items: Vec<Suggestion> = if fragment.scope == script::ScriptScope::Env {
@@ -882,7 +928,7 @@ impl Workbench {
                 })
                 .collect()
         };
-        script::listed(items, text, fragment, |item| item.label.as_str())
+        script::listed(items, text, fragment, on_demand, |item| item.label.as_str())
     }
 
     pub fn completion_auth_changed(
@@ -891,75 +937,115 @@ impl Workbench {
         input: &Entity<InputState>,
         cx: &mut Context<Self>,
     ) {
-        let scope = match target {
-            TabKey::Request(id) => VariableTarget::Request(id),
-            TabKey::Scope(id) => VariableTarget::Scope(id),
-            TabKey::Environment(_) | TabKey::Network => return,
-        };
-        self.completion_variables_from(scope, CompletionTarget::Input(input.clone()), cx);
+        if let Some(source) = auth_source(target) {
+            self.completion_input_changed(&source, input, cx);
+        }
     }
 
-    pub fn completion_header_key_changed(
+    /// Campo de uma linha que muda: refaz a lista da fonte dele. Os campos das linhas de pares
+    /// usam esta função, com a fonte que a coluna tem.
+    pub fn completion_input_changed(
         &mut self,
-        request: usize,
+        source: &CompletionSource,
         input: &Entity<InputState>,
         cx: &mut Context<Self>,
     ) {
-        let (text, cursor) = {
-            let state = input.read(cx);
-            (state.value().to_string(), state.cursor())
-        };
-        if let Some(fragment) = variable_fragment(&text, cursor) {
-            let suggestions =
-                self.variable_suggestions(VariableTarget::Request(request), &fragment.query, cx);
-            self.set_completion(
-                CompletionTarget::Input(input.clone()),
-                CompletionKind::Variable,
-                suggestions,
-                cx,
-            );
-            return;
-        }
-        let suggestions = header_suggestions(&HEADER_NAMES, &text);
-        self.set_completion(
-            CompletionTarget::Input(input.clone()),
-            CompletionKind::Text,
-            suggestions,
-            cx,
-        );
+        self.completion_refresh(source, CompletionTarget::Input(input.clone()), false, cx);
     }
 
-    pub fn completion_header_value_changed(
+    /// Ctrl+Espaço: refaz a lista do campo com foco, como uma mudança faria, sem alterar o texto.
+    /// Com seleção a lista ficaria escondida, então nesse caso só consome a tecla.
+    fn completion_open_requested(
         &mut self,
-        request: usize,
-        input: &Entity<InputState>,
-        key: &Entity<InputState>,
+        source: Option<&CompletionSource>,
+        target: &CompletionTarget,
         cx: &mut Context<Self>,
     ) {
-        let (text, cursor) = {
-            let state = input.read(cx);
-            (state.value().to_string(), state.cursor())
+        let Some(source) = source else {
+            return;
         };
+        if !target.selected_range(cx).is_empty() {
+            return;
+        }
+        self.completion_refresh(source, target.clone(), true, cx);
+    }
+
+    /// O único caminho que calcula as sugestões de um campo. A mudança de texto chama com
+    /// `on_demand` falso; Ctrl+Espaço, com verdadeiro, que dispensa as regras de fechar a lista.
+    fn completion_refresh(
+        &mut self,
+        source: &CompletionSource,
+        target: CompletionTarget,
+        on_demand: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match source {
+            CompletionSource::Variables(scope) => {
+                self.completion_variables_from(*scope, target, cx)
+            }
+            CompletionSource::HeaderKey { request } => {
+                self.completion_header_from(*request, target, None, on_demand, cx);
+            }
+            CompletionSource::HeaderValue { request, key } => {
+                self.completion_header_from(*request, target, Some(key), on_demand, cx);
+            }
+            CompletionSource::Script { request, after } => {
+                let (text, cursor) = (target.value(cx), target.cursor(cx));
+                // A escolha anterior não vale para um pedido: o eco dela não deve impedir a lista.
+                if on_demand {
+                    self.completion.accepted = None;
+                } else if is_echo(
+                    &mut self.completion.accepted,
+                    target.entity_id(),
+                    &text,
+                    cursor,
+                ) {
+                    self.completion.dismiss();
+                    return;
+                }
+                let suggestions = script::fragment(&text, cursor, *after, on_demand)
+                    .map(|fragment| {
+                        self.script_suggestions(*request, &text, &fragment, *after, on_demand, cx)
+                    })
+                    .unwrap_or_default();
+                self.set_completion(
+                    target,
+                    CompletionKind::Script {
+                        after: *after,
+                        on_demand,
+                    },
+                    suggestions,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Cabeçalho: `{{` abre as variáveis; sem ele, a chave mostra os nomes e o valor, os valores
+    /// que o nome da chave tem.
+    fn completion_header_from(
+        &mut self,
+        request: usize,
+        target: CompletionTarget,
+        key: Option<&Entity<InputState>>,
+        on_demand: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, cursor) = (target.value(cx), target.cursor(cx));
         if let Some(fragment) = variable_fragment(&text, cursor) {
             let suggestions =
                 self.variable_suggestions(VariableTarget::Request(request), &fragment.query, cx);
-            self.set_completion(
-                CompletionTarget::Input(input.clone()),
-                CompletionKind::Variable,
-                suggestions,
-                cx,
-            );
+            self.set_completion(target, CompletionKind::Variable, suggestions, cx);
             return;
         }
-        let key_text = key.read(cx).value().to_string();
-        let options = header_options(&key_text);
-        let suggestions = header_suggestions(options, &text);
-        self.set_completion(
-            CompletionTarget::Input(input.clone()),
-            CompletionKind::Text,
-            suggestions,
-            cx,
-        );
+        let suggestions = match key {
+            None => header_suggestions(&HEADER_NAMES, &text, on_demand),
+            Some(key) => {
+                let key_text = key.read(cx).value().to_string();
+                header_suggestions(header_options(&key_text), &text, on_demand)
+            }
+        };
+        self.set_completion(target, CompletionKind::Text, suggestions, cx);
     }
 
     pub fn completion_view(&self, window: &Window, cx: &Context<Self>) -> Option<Deferred> {
@@ -1090,9 +1176,31 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCEPT_VALUES, apply_variable, apply_variable_in_editor, filter_items, filter_strs,
-        header_options, is_echo, matches_query, variable_fragment, variable_fragment_in_editor,
+        ACCEPT_VALUES, HEADER_NAMES, Suggestion, apply_variable, apply_variable_in_editor,
+        filter_items, filter_strs, header_options, header_suggestions, is_echo, matches_query,
+        variable_fragment, variable_fragment_in_editor,
     };
+
+    fn labels(items: Vec<Suggestion>) -> Vec<String> {
+        items.into_iter().map(|item| item.label).collect()
+    }
+
+    #[test]
+    fn cabecalho_a_pedido_mostra_nomes_mesmo_com_texto_vazio_ou_completo() {
+        // Sem pedido, a lista some com o texto vazio ou com o nome completo.
+        assert!(header_suggestions(&HEADER_NAMES, "", false).is_empty());
+        assert!(header_suggestions(&HEADER_NAMES, "Accept", false).is_empty());
+        // A pedido, vazio mostra todos e o nome completo mostra os que combinam, sem diferenciar
+        // maiúsculas.
+        assert_eq!(
+            labels(header_suggestions(&HEADER_NAMES, "", true)).len(),
+            HEADER_NAMES.len()
+        );
+        assert_eq!(
+            labels(header_suggestions(&HEADER_NAMES, "accept", true)),
+            ["Accept", "Accept-Encoding", "Accept-Language"]
+        );
+    }
 
     #[test]
     fn eco_da_escolha_so_vale_para_o_mesmo_alvo_texto_e_cursor() {

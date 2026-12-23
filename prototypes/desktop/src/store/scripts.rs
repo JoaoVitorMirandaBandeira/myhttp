@@ -158,9 +158,15 @@ pub struct ScriptRun {
     pub after: Option<ScriptReport>,
 }
 
+/// Script só com espaços ou quebras de linha é vazio: não conta, não roda e não avisa. O texto não
+/// é apagado; esta é a única regra, para a aba, o envio, o cURL e o ambiente.
+pub fn is_blank_script(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
 /// Se a requisição tem algum script para rodar.
 pub fn has_scripts(form: &Form) -> bool {
-    !form.script_before.is_empty() || !form.script_after.is_empty()
+    !is_blank_script(&form.script_before) || !is_blank_script(&form.script_after)
 }
 
 /// `req` como o script o vê: a URL com a consulta, só os cabeçalhos ativos e o corpo como a

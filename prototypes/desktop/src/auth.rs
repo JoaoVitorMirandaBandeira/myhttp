@@ -163,12 +163,14 @@ pub fn labeled(label: &'static str, state: &Entity<InputState>) -> Div {
 fn completion_labeled(
     label: &'static str,
     state: &Entity<InputState>,
+    source: Option<completion::CompletionSource>,
     cx: &Context<Workbench>,
 ) -> Div {
     labeled_input(
         label,
         completion::input_with_completion(
             state,
+            source,
             cx,
             Input::new(state)
                 .appearance(false)
@@ -246,11 +248,26 @@ impl Workbench {
                     ),
             )
             .when(kind == AuthType::Bearer, |row| {
-                row.child(completion_labeled("Token", &inputs.token, cx))
+                row.child(completion_labeled(
+                    "Token",
+                    &inputs.token,
+                    completion::auth_source(target),
+                    cx,
+                ))
             })
             .when(uses_name(kind), |row| {
-                row.child(completion_labeled(name_label, &inputs.name, cx))
-                    .child(completion_labeled(value_label, &inputs.value, cx))
+                row.child(completion_labeled(
+                    name_label,
+                    &inputs.name,
+                    completion::auth_source(target),
+                    cx,
+                ))
+                .child(completion_labeled(
+                    value_label,
+                    &inputs.value,
+                    completion::auth_source(target),
+                    cx,
+                ))
             })
             .when(kind == AuthType::Bearer || uses_name(kind), |row| {
                 row.child(
