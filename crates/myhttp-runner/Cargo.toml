@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 myhttp-core = { path = "../myhttp-core" }
+myhttp-script = { path = "../myhttp-script" }
 myhttp-secrets = { path = "../myhttp-secrets" }
 myhttp-transport = { path = "../myhttp-transport" }
 base64.workspace = true
