@@ -6,7 +6,7 @@ use std::{
 
 use myhttp_history::{History, HttpVersion, Outcome};
 use myhttp_script::{Body, ScriptRequest, ScriptResponse};
-use myhttp_secrets::{MapEnv, Redactor, SecretResolver, UnavailableStore};
+use myhttp_secrets::{MapEnv, Redactor, SecretRef, SecretResolver, UnavailableStore};
 use myhttp_transport::CancelHandle;
 
 use super::*;
@@ -372,20 +372,348 @@ fn corpo_multipart_nao_fica_disponivel_para_o_script() {
 
 #[test]
 fn o_resultado_do_script_nao_mostra_o_valor_gravado_no_cofre_em_registros() {
+    const NEW: &str = "valor-gravado-no-cofre-77";
+    let dir = TempDir::new();
+    let resolver = session_resolver();
+    let (document, reference) = document_with_session_token(&resolver);
+    write(&dir.file(), &document);
+    let store = open(&dir.file());
+    let login = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let plan = store.script_plan(&login, &screen_of(&store, 0)).unwrap();
+
+    // Grava no cofre de sessão, registra o valor em log e em nome de teste.
+    let script = format!(
+        "console.log('pronto'); env.token = '{NEW}'; console.log('gravou ' + env.token);\n\
+         teste('ok', 1 === 1); teste('com ' + env.token, env.token === '{NEW}');"
+    );
+    let writes = Cell::new(0);
+    let result = run_script_with(
+        ScriptJob::new(Phase::Before, script, plan, true, CancelHandle::new()),
+        |_, _, value| {
+            writes.set(writes.get() + 1);
+            save_session_in(&resolver, value).map_err(|error| error.message)
+        },
+    );
+    assert_eq!(writes.get(), 1, "a gravação foi ao cofre");
+    assert!(
+        result.report.failure.is_none(),
+        "{:?}",
+        result.report.failure
+    );
+    assert_eq!(result.report.logs.len(), 2, "{:?}", result.report.logs);
+    assert_eq!(result.report.logs[0], "pronto");
+    assert!(result.report.logs[1].starts_with("gravou "));
+    assert!(
+        !result.report.logs[1].contains(NEW),
+        "{:?}",
+        result.report.logs
+    );
+    assert_eq!(result.report.passed(), 2);
+    assert!(
+        !result.report.tests[1].name.contains(NEW),
+        "{:?}",
+        result.report.tests
+    );
+
+    let [(name, Some(new_reference))] = result.changes.as_slice() else {
+        panic!("uma mudança: {:?}", result.changes);
+    };
+    assert_eq!(name, "token");
+    assert!(from_session(new_reference), "{new_reference}");
+    assert_ne!(new_reference, &reference);
+    assert!(
+        result.secrets.contains(&NEW.to_owned()),
+        "{:?}",
+        result.secrets
+    );
+}
+
+#[test]
+fn valor_gravado_em_variavel_oculta_nao_aparece_nos_registros_nem_no_erro() {
+    const SECRET: &str = "codigo-secreto-em-texto-claro-42";
     let dir = TempDir::new();
     write(&dir.file(), &document_with_token());
     let store = open(&dir.file());
     let login = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let mut screen = screen_of(&store, 0);
+    // Secreta, sem nome sensível e fora do cofre: o valor gravado é gravado em texto claro.
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(crate::store::Variable {
+            name: "codigo".into(),
+            value: String::new(),
+            enabled: true,
+            secret: true,
+        });
 
     let result = before(
         &store,
         &login,
-        &screen_of(&store, 0),
-        "console.log('pronto'); teste('ok', 1 === 1);",
+        &screen,
+        &format!(
+            "env.codigo = '{SECRET}';\nconsole.log('codigo ' + env.codigo);\nteste('valor ' + env.codigo, false);"
+        ),
     );
-    assert_eq!(result.report.logs, ["pronto"]);
-    assert_eq!(result.report.passed(), 1);
+    assert_eq!(result.report.logs.len(), 1, "{:?}", result.report.logs);
+    assert!(
+        !result.report.logs[0].contains(SECRET),
+        "{:?}",
+        result.report.logs
+    );
+    assert!(
+        !result.report.tests[0].name.contains(SECRET),
+        "{:?}",
+        result.report.tests
+    );
+    assert_eq!(
+        result.changes,
+        [("codigo".to_owned(), Some(SECRET.to_owned()))]
+    );
+    assert!(result.secrets.contains(&SECRET.to_owned()));
+
+    // Antes que falha depois de gravar: o motor descarta a gravação, mas o erro não a pode citar.
+    let result = before(
+        &store,
+        &login,
+        &screen,
+        &format!("env.codigo = '{SECRET}';\nthrow new Error('falhou com ' + env.codigo);"),
+    );
+    let failure = result.report.failure.expect("o script falhou");
+    assert!(failure.message.contains("falhou"), "{}", failure.message);
+    assert!(!failure.message.contains(SECRET), "{}", failure.message);
+
+    // Nome sensível fora do cofre também fica fora dos registros.
+    let result = before(
+        &store,
+        &login,
+        &screen,
+        &format!("env.token = '{SECRET}';\nconsole.log('token ' + env.token);"),
+    );
+    assert_eq!(result.report.logs.len(), 1, "{:?}", result.report.logs);
+    assert!(
+        !result.report.logs[0].contains(SECRET),
+        "{:?}",
+        result.report.logs
+    );
+}
+
+#[test]
+fn falha_de_gravacao_no_antes_cancela_e_nao_mostra_o_valor() {
+    const NEW: &str = "novo-que-nao-entrou-55";
+    let dir = TempDir::new();
+    let resolver = session_resolver();
+    let (document, _) = document_with_session_token(&resolver);
+    write(&dir.file(), &document);
+    let store = open(&dir.file());
+    let login = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let plan = store.script_plan(&login, &screen_of(&store, 0)).unwrap();
+
+    let writes = Cell::new(0);
+    let result = run_script_with(
+        ScriptJob::new(
+            Phase::Before,
+            format!("env.token = '{NEW}';\nconsole.log('tentei ' + env.token);"),
+            plan,
+            true,
+            CancelHandle::new(),
+        ),
+        |_, _, value| {
+            writes.set(writes.get() + 1);
+            Err(format!("cofre recusou {value}"))
+        },
+    );
+    assert_eq!(writes.get(), 1);
+    let failure = result
+        .report
+        .failure
+        .expect("a gravação que falhou cancela o antes");
+    assert!(
+        failure
+            .message
+            .contains("\"token\" não foi gravada no cofre"),
+        "{}",
+        failure.message
+    );
+    assert!(
+        failure.message.contains("cofre recusou"),
+        "{}",
+        failure.message
+    );
+    assert!(!failure.message.contains(NEW), "{}", failure.message);
+    assert_eq!(result.report.logs.len(), 1, "{:?}", result.report.logs);
+    assert!(
+        !result.report.logs[0].contains(NEW),
+        "{:?}",
+        result.report.logs
+    );
     assert!(result.changes.is_empty());
+    assert!(result.request.is_none());
+    assert!(result.secrets.contains(&NEW.to_owned()));
+}
+
+#[test]
+fn falha_de_gravacao_no_depois_so_anota_e_mantem_a_variavel() {
+    const NEW: &str = "depois-que-nao-entrou-66";
+    let dir = TempDir::new();
+    let resolver = session_resolver();
+    let (document, _) = document_with_session_token(&resolver);
+    write(&dir.file(), &document);
+    let store = open(&dir.file());
+    let login = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let plan = store.script_plan(&login, &screen_of(&store, 0)).unwrap();
+    let response = ScriptResponse {
+        status: 200,
+        headers: Vec::new(),
+        text: "{}".to_owned(),
+        tempo: 1,
+    };
+
+    let writes = Cell::new(0);
+    let result = run_script_with(
+        ScriptJob::new(
+            Phase::After,
+            format!(
+                "env.token = '{NEW}';\nenv.baseUrl = 'http://outro';\nconsole.log('depois ' + env.token);"
+            ),
+            plan,
+            true,
+            CancelHandle::new(),
+        )
+        .after_response(response, Redactor::new(Vec::<String>::new())),
+        |_, _, value| {
+            writes.set(writes.get() + 1);
+            Err(format!("cofre recusou {value}"))
+        },
+    );
+    assert_eq!(writes.get(), 1);
+    assert!(
+        result.report.failure.is_none(),
+        "{:?}",
+        result.report.failure
+    );
+    assert_eq!(result.report.notes.len(), 1, "{:?}", result.report.notes);
+    assert!(result.report.notes[0].contains("não foi gravada no cofre"));
+    assert!(
+        result.report.notes[0].contains("cofre recusou"),
+        "{:?}",
+        result.report.notes
+    );
+    assert!(
+        !result.report.notes[0].contains(NEW),
+        "{:?}",
+        result.report.notes
+    );
+    assert!(
+        !result.report.logs[0].contains(NEW),
+        "{:?}",
+        result.report.logs
+    );
+    // A variável que falhou fica como estava; a gravação comum do mesmo script vale.
+    assert_eq!(
+        result.changes,
+        [("baseUrl".to_owned(), Some("http://outro".to_owned()))]
+    );
+}
+
+#[test]
+fn a_tela_vence_o_arquivo_no_tipo_de_cofre() {
+    let dir = TempDir::new();
+    let resolver = session_resolver();
+    let keyring = SecretRef::keyring("secret-do-arquivo").unwrap().to_string();
+    let mut document = document_with_token();
+    document["environments"][0]["variables"]["token"] = json!(keyring);
+    write(&dir.file(), &document);
+    let store = open(&dir.file());
+    let login = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let mut screen = screen_of(&store, 0);
+    let token = |screen: &mut Screen, value: String| {
+        screen
+            .environment
+            .as_mut()
+            .unwrap()
+            .variables
+            .iter_mut()
+            .find(|variable| variable.name == "token")
+            .unwrap()
+            .value = value;
+    };
+
+    // Arquivo com referência do cofre do sistema e tela com a de sessão: vale a da tela.
+    token(&mut screen, save_session_in(&resolver, "na-tela").unwrap());
+    let plan = store.script_plan(&login, &screen).unwrap();
+    assert_eq!(plan.vault.get("token"), Some(&VaultKind::Session));
+
+    // Tela com valor literal: ela não define tipo de cofre, então a referência do arquivo vale.
+    // Assim o valor novo vai para o cofre, e não para o arquivo em texto claro.
+    token(&mut screen, "literal".to_owned());
+    let plan = store.script_plan(&login, &screen).unwrap();
+    assert_eq!(plan.vault.get("token"), Some(&VaultKind::Keyring));
+
+    // Sem environment na tela, o arquivo é o que vale.
+    let screen = Screen {
+        environment: None,
+        environment_slot: Some(0),
+        scopes: Vec::new(),
+    };
+    let plan = store.script_plan(&login, &screen).unwrap();
+    assert_eq!(plan.vault.get("token"), Some(&VaultKind::Keyring));
+}
+
+#[test]
+fn linha_nova_com_referencia_do_cofre_nasce_secreta() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document_with_token());
+    let store = open(&dir.file());
+    let mut form = env_form(&store.workspace().environments[0]);
+    let reference = save_session_in(&session_resolver(), "valor").unwrap();
+
+    apply_env_changes(
+        &mut form,
+        &[
+            ("nova".to_owned(), Some(reference)),
+            ("simples".to_owned(), Some("abc".to_owned())),
+        ],
+    );
+    let row = |name: &str| form.variables.iter().find(|v| v.name == name).unwrap();
+    assert!(row("nova").secret);
+    assert!(!row("simples").secret);
+}
+
+#[test]
+fn o_curl_avisa_quando_ha_script_que_nao_entra_no_comando() {
+    const AVISO: &str = "não foram executados";
+    let dir = TempDir::new();
+    write(&dir.file(), &document_with_token());
+    let store = open(&dir.file());
+    let mut login = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let screen = screen_of(&store, 0);
+
+    let sem = store.copy_curl(&login, &screen).unwrap();
+    assert!(
+        sem.warnings.iter().all(|w| !w.contains(AVISO)),
+        "{:?}",
+        sem.warnings
+    );
+
+    login.form.script_before = "// antes".to_owned();
+    let antes = store.copy_curl(&login, &screen).unwrap();
+    assert!(
+        antes.warnings.iter().any(|w| w.contains(AVISO)),
+        "{:?}",
+        antes.warnings
+    );
+
+    login.form.script_before.clear();
+    login.form.script_after = "// depois".to_owned();
+    let depois = store.copy_curl(&login, &screen).unwrap();
+    assert!(
+        depois.warnings.iter().any(|w| w.contains(AVISO)),
+        "{:?}",
+        depois.warnings
+    );
 }
 
 /// Cofre de sessão de teste: a memória do envio, sem o keyring do sistema.

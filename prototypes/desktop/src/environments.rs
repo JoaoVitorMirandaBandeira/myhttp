@@ -178,6 +178,17 @@ pub struct Resolution {
     pub references: Vec<(Range<usize>, bool)>,
 }
 
+/// Aviso de variável sem valor quando a requisição tem script de antes: o script pode defini-la,
+/// então o texto é neutro, e não um erro. Sem script, o aviso de erro fica em `main.rs`.
+pub fn pending_message(missing: &[String]) -> String {
+    let names = missing.join(", ");
+    if missing.len() == 1 {
+        format!("{names} ainda não tem valor: o script pode defini-la.")
+    } else {
+        format!("{names} ainda não têm valor: o script pode defini-las.")
+    }
+}
+
 /// Só para destacar referências na tela, sobre os valores que o núcleo já resolveu.
 pub fn resolve(text: &str, vars: &HashMap<SharedString, SharedString>) -> Resolution {
     static REFERENCE: LazyLock<Regex> =
@@ -665,7 +676,9 @@ impl Workbench {
                     input.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
                 }
                 (Some(value), None) => {
-                    let row = Variable::new(name, value, false, window, cx);
+                    // Mesma regra de `apply_env_changes`: referência do cofre nasce secreta.
+                    let secret = store::from_vault(value);
+                    let row = Variable::new(name, value, secret, window, cx);
                     env.variables.push(row);
                 }
                 (None, Some(at)) => {
@@ -737,7 +750,7 @@ fn popup_surface(width: f32) -> Div {
 mod tests {
     use std::collections::HashMap;
 
-    use super::resolve;
+    use super::{pending_message, resolve};
 
     #[test]
     fn quotes_are_not_part_of_variable_names() {
@@ -756,5 +769,17 @@ mod tests {
             assert_eq!(resolution.text, "ok", "{name}");
             assert!(resolution.missing.is_empty(), "{name}");
         }
+    }
+
+    #[test]
+    fn aviso_de_script_de_antes_e_neutro_no_singular_e_no_plural() {
+        assert_eq!(
+            pending_message(&["{{agora}}".to_owned()]),
+            "{{agora}} ainda não tem valor: o script pode defini-la."
+        );
+        assert_eq!(
+            pending_message(&["{{a}}".to_owned(), "{{b}}".to_owned()]),
+            "{{a}}, {{b}} ainda não têm valor: o script pode defini-las."
+        );
     }
 }

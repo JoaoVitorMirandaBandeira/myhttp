@@ -49,6 +49,9 @@ pub struct ScriptPlan {
     /// Valores literais de variáveis sensíveis que o script lê. Não podem aparecer em registros
     /// nem no histórico, mesmo que o script os copie para o envio.
     pub secrets: Vec<String>,
+    /// Nomes marcados como secretos na tela ou no arquivo. O valor que o script grava nelas não
+    /// aparece em registros, mesmo fora do cofre.
+    pub secret_names: Vec<String>,
 }
 
 /// Trabalho de segundo plano: o motor e as gravações no cofre.
@@ -64,6 +67,8 @@ pub struct ScriptJob {
     pub cancel: CancelHandle,
     /// Valores sensíveis que o script lê, do plano.
     pub secrets: Vec<String>,
+    /// Nomes secretos do plano: o valor gravado neles é mascarado nos registros.
+    pub secret_names: Vec<String>,
     /// Conhece os valores do envio, para mascarar o que o script registra. Só o de depois tem.
     pub redactor: Redactor,
 }
@@ -86,6 +91,7 @@ impl ScriptJob {
             has_environment,
             cancel,
             secrets: plan.secrets,
+            secret_names: plan.secret_names,
             redactor: Redactor::new(Vec::<String>::new()),
         }
     }
@@ -138,7 +144,8 @@ pub struct ScriptResult {
     /// `req` mudado pelo script, quando mudou. Só existe antes do envio.
     pub request: Option<ScriptRequest>,
     /// Valores que este envio não pode mostrar sem máscara: os sensíveis lidos pelo script e os
-    /// que ele gravou no cofre. O envio os passa ao histórico e à tela Detalhes.
+    /// que ele gravou em variável oculta (secreta, de nome sensível ou do cofre), com ou sem
+    /// sucesso na gravação. O envio os passa ao histórico e à tela Detalhes.
     pub secrets: Vec<String>,
 }
 
@@ -274,11 +281,12 @@ pub fn apply_env_changes(form: &mut EnvForm, changes: &[EnvChange]) {
             .position(|variable| variable.enabled && variable.name == *name);
         match (value, active) {
             (Some(value), Some(at)) => form.variables[at].value.clone_from(value),
+            // Linha nova com referência do cofre nasce secreta: a referência não vira texto comum.
             (Some(value), None) => form.variables.push(Variable {
                 name: name.clone(),
                 value: value.clone(),
                 enabled: true,
-                secret: false,
+                secret: from_vault(value),
             }),
             (None, Some(at)) => {
                 form.variables.remove(at);
@@ -341,7 +349,15 @@ pub fn run_script_with(
     report.logs = outcome.logs;
     report.logs_truncated = outcome.logs_truncated;
 
-    let mut written = Vec::new();
+    // Valores gravados em variável oculta. Entram na máscara antes da gravação, para que uma
+    // falha do cofre não deixe o valor aparecer nos registros; e também os que um "antes" que
+    // falhou escreveu, porque a mensagem de erro pode citá-los.
+    let mut hidden_values: Vec<String> = outcome
+        .discarded
+        .iter()
+        .filter(|(name, value)| !value.is_empty() && hidden(name, &job.secret_names, &job.vault))
+        .map(|(_, value)| value.clone())
+        .collect();
     let mut vault_errors = Vec::new();
     let mut changes = Vec::new();
     for (name, value) in outcome.env {
@@ -349,12 +365,12 @@ pub fn run_script_with(
             changes.push((name, None));
             continue;
         };
+        if !value.is_empty() && hidden(&name, &job.secret_names, &job.vault) {
+            hidden_values.push(value.clone());
+        }
         match job.vault.get(&name).copied() {
             Some(kind) if can_save(&value) => match write(kind, &name, &value) {
-                Ok(reference) => {
-                    written.push(value);
-                    changes.push((name, Some(reference)));
-                }
+                Ok(reference) => changes.push((name, Some(reference))),
                 Err(message) => vault_errors.push(format!(
                     "A variável \"{name}\" não foi gravada no cofre: {message}"
                 )),
@@ -379,7 +395,9 @@ pub fn run_script_with(
     // O redator do envio ainda não conhece os valores que este script acabou de guardar, nem os
     // sensíveis que ele leu do ambiente da tela.
     let mut secrets = job.secrets;
-    secrets.extend(written);
+    secrets.extend(hidden_values);
+    secrets.sort();
+    secrets.dedup();
     let redactor = job.redactor.with(secrets.clone());
     if let Some(failure) = &mut report.failure {
         failure.message = redactor.redact_text(&failure.message);
@@ -414,6 +432,14 @@ fn no_environment(_name: &str) -> Option<String> {
     Some(NO_ENVIRONMENT.to_owned())
 }
 
+/// Variável cujo valor não pode aparecer nos registros: do cofre, marcada como secreta ou de
+/// nome sensível, mesmo fora do cofre.
+fn hidden(name: &str, secret_names: &[String], vault: &HashMap<String, VaultKind>) -> bool {
+    vault.contains_key(name)
+        || secret_names.iter().any(|secret| secret == name)
+        || sensitive_name(name)
+}
+
 /// Guarda o valor novo no lugar da referência antiga. A mensagem de erro não traz o valor.
 fn store_in_vault(kind: VaultKind, name: &str, value: &str) -> Result<String, String> {
     match kind {
@@ -442,10 +468,17 @@ impl Store {
             .environment_slot
             .and_then(|slot| self.workspace().environments.get(slot))
             .map(env_form);
+        // A tela vence o arquivo no tipo de cofre: a primeira referência que aparece para um nome
+        // é a da tela. Se a tela tem só um valor literal, o nome não tem tipo nela, e a referência
+        // do arquivo continua valendo, para o valor novo não ir para o arquivo em texto claro.
         let mut vault = HashMap::new();
         let mut secrets = Vec::new();
+        let mut secret_names = Vec::new();
         for form in screen.environment.iter().chain(saved.iter()) {
             for variable in form.variables.iter().filter(|variable| variable.enabled) {
+                if variable.secret {
+                    secret_names.push(variable.name.clone());
+                }
                 let kind = if from_session(&variable.value) {
                     Some(VaultKind::Session)
                 } else if from_vault(&variable.value) {
@@ -455,7 +488,7 @@ impl Store {
                 };
                 match kind {
                     Some(kind) => {
-                        vault.insert(variable.name.clone(), kind);
+                        vault.entry(variable.name.clone()).or_insert(kind);
                     }
                     None if variable.secret && !variable.value.is_empty() => {
                         secrets.push(variable.value.clone());
@@ -478,6 +511,7 @@ impl Store {
             env,
             vault,
             secrets,
+            secret_names,
         })
     }
 

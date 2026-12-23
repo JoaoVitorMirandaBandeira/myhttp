@@ -13,7 +13,8 @@ use gpui_kit::{
 use crate::{
     Choice, ChoiceState, Workbench, action, choice,
     completion::editor_with_completion,
-    json_format::{apply_format, diagnose_json, format_pasted_json},
+    environments::pending_message,
+    json_format::{apply_format, diagnose_json, format_pasted_json, missing_json_variables},
     pairs::{PairEditor, PairKind},
     store::Form,
     theme::*,
@@ -373,24 +374,42 @@ impl Workbench {
                 .child("Esta requisição não envia corpo."),
             BodyKind::FormData => body.multipart.render(&variables, window, cx),
             BodyKind::UrlEncoded => body.urlencoded.render(window, cx),
-            BodyKind::Raw => div()
-                .flex()
-                .flex_col()
-                .flex_grow(1.)
-                .flex_shrink_0()
-                .child(code_box("Corpo raw", &body.raw, body.raw_format == 0, cx))
-                .when_some(
-                    (body.raw_format == 0)
-                        .then(|| body.raw_format_error.clone())
-                        .flatten(),
-                    |area, err| area.child(validation_error(err)),
-                )
-                .when_some(
-                    (body.raw_format == 0)
-                        .then(|| validation(&body.raw, "JSON"))
-                        .flatten(),
-                    |area, err| area.child(validation_error(err)),
-                ),
+            BodyKind::Raw => {
+                // Com script de antes, variável sem valor no JSON pode vir dele: o aviso fica neutro
+                // e a análise de sintaxe espera, porque ela só se faz com as variáveis definidas.
+                let pending =
+                    if body.raw_format == 0 && !self.drafts[request].script_before.is_empty() {
+                        missing_json_variables(&body.raw.read(cx).value(), &user_variables)
+                    } else {
+                        Vec::new()
+                    };
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .child(code_box("Corpo raw", &body.raw, body.raw_format == 0, cx))
+                    .when_some(
+                        (body.raw_format == 0)
+                            .then(|| body.raw_format_error.clone())
+                            .flatten(),
+                        |area, err| area.child(validation_error(err)),
+                    )
+                    .when_some(
+                        (body.raw_format == 0 && pending.is_empty())
+                            .then(|| validation(&body.raw, "JSON"))
+                            .flatten(),
+                        |area, err| area.child(validation_error(err)),
+                    )
+                    .when(!pending.is_empty(), |area| {
+                        area.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(pending_message(&pending)),
+                        )
+                    })
+            }
             BodyKind::GraphQl => div()
                 .flex()
                 .flex_col()

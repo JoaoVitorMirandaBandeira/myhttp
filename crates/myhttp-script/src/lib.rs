@@ -90,6 +90,9 @@ pub struct ScriptError {
 pub struct Outcome {
     /// Mudanças finais por nome, em ordem alfabética. None indica remoção.
     pub env: Vec<(String, Option<String>)>,
+    /// Valores que um "antes" escreveu antes de falhar. Não são mudanças: o envio não os grava.
+    /// Só servem para mascarar o que o script registrou ou deixou na mensagem de erro.
+    pub discarded: Vec<(String, String)>,
     pub request: Option<ScriptRequest>,
     pub logs: Vec<String>,
     pub logs_truncated: bool,

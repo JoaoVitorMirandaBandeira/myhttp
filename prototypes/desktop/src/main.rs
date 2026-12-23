@@ -33,7 +33,7 @@ use std::{borrow::Cow, fmt, sync::Arc};
 use auth::AuthInputs;
 use body::{BodyDraft, BodyKind};
 use dialog::{Dialog, NameTarget};
-use environments::{Environment, EnvironmentPopup, resolve};
+use environments::{Environment, EnvironmentPopup, pending_message, resolve};
 use gpui_kit::{
     assets::IconName,
     component::{Icon, status_bar::StatusBar},
@@ -1713,6 +1713,8 @@ impl Workbench {
         let url = draft.url.read(cx).value();
         let resolved = resolve(&url, &self.effective_values(request_id, cx));
         let missing = resolved.missing;
+        // Com script de antes, a variável sem valor pode ser definida por ele: o aviso é neutro.
+        let before_script = !draft.script_before.is_empty();
         let styled_url = !resolved.references.is_empty()
             && !draft.url.read(cx).focus_handle(cx).is_focused(window);
         let mut end = 0;
@@ -2030,17 +2032,25 @@ impl Workbench {
                 )
             })
             .when(!missing.is_empty(), |bar| {
+                let (text, color) = if before_script {
+                    (pending_message(&missing), TEXT_MUTED)
+                } else {
+                    (
+                        format!(
+                            "Sem valor para a URL (ambiente \"{}\"): {}",
+                            self.environment_name(cx),
+                            missing.join(", ")
+                        ),
+                        DANGER,
+                    )
+                };
                 bar.child(
                     div()
                         .mx_5()
                         .mb(px(10.))
                         .text_size(px(12.))
-                        .text_color(rgb(DANGER))
-                        .child(format!(
-                            "Sem valor para a URL (ambiente \"{}\"): {}",
-                            self.environment_name(cx),
-                            missing.join(", ")
-                        )),
+                        .text_color(rgb(color))
+                        .child(text),
                 )
             })
     }
