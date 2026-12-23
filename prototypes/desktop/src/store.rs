@@ -38,7 +38,7 @@ pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
     scope_target, uses_name,
 };
-pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef};
+pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef, tree_path};
 pub use upload::{MultipartKind, MultipartRow, UploadPreview, UploadPreviewField, inspect_path};
 #[cfg(test)]
 pub use vault::test_vault;

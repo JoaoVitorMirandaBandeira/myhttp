@@ -8,7 +8,7 @@ use crate::{
     HttpMethod, NARROW_WIDTH, Section, TabKey, Workbench, action, adjacent_index,
     dialog::{CHOICES_CONTEXT, Dialog, NameTarget, PickConfirm, PickNext, PickPrevious},
     dot, method_label,
-    store::{Change, Destination, Direction, MovedFolder, Node, NodeRef},
+    store::{Change, Destination, Direction, MovedFolder, Node, NodeRef, tree_path},
     theme::*,
 };
 
@@ -191,6 +191,17 @@ fn search_target(
         Some(forward) => adjacent_index(current, len, forward),
         None => current.or((searching && len > 0).then_some(0)),
     }
+}
+
+/// Se a pasta recolhida `(owner, path)` tem de abrir depois de um movimento até `folder` em
+/// `collection`: a raiz da coleção, as pastas que contêm o destino e o próprio destino. Uma
+/// pasta de nome que só começa igual, como `A` diante de `AB`, continua recolhida.
+fn opens_for_move(owner: &str, path: &str, collection: &str, folder: &str) -> bool {
+    owner == collection
+        && (path.is_empty()
+            || folder
+                .strip_prefix(path)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(" / ")))
 }
 
 /// Texto da confirmação de exclusão.
@@ -586,13 +597,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         // Pelo menu, até as ancestrais do destino podem estar recolhidas.
-        self.tree.closed.retain(|(owner, path)| {
-            let ancestor = path.is_empty()
-                || folder
-                    .strip_prefix(path)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(" / "));
-            owner != &collection || !ancestor
-        });
+        self.tree
+            .closed
+            .retain(|(owner, path)| !opens_for_move(owner, path, &collection, &folder));
         let filter = self.filter.read(cx).value();
         let rows = self.tree_rows(filter.trim(), cx);
         if let Some(row) = rows.into_iter().position(|(collection, _, row)| match row {
@@ -687,6 +694,8 @@ impl Workbench {
     ) -> AnyElement {
         let source = &self.store.workspace().collections[collection];
         let request = &source.requests[index];
+        // Trecho vazio no arquivo não aparece na árvore: a soltura usa a pasta que a pessoa vê.
+        let folder = tree_path(&request.folder);
         let (name, method, dirty) = match open {
             Some(id) => {
                 let draft = &self.drafts[id];
@@ -743,7 +752,7 @@ impl Workbench {
                 })
                 .on_drop(Self::request_drop(
                     source.id.clone(),
-                    request.folder.clone(),
+                    folder.clone(),
                     anchor.map(|i| source.requests[i].id.clone()),
                     cx,
                 ))
@@ -919,7 +928,7 @@ fn tree_button(id: impl Into<ElementId>, expanded: bool, label: impl Into<Shared
 
 #[cfg(test)]
 mod tests {
-    use super::{matches_request, open_drafts, search_target};
+    use super::{matches_request, open_drafts, opens_for_move, search_target};
 
     #[test]
     fn open_drafts_indexes_the_first_open_tab_of_each_slot() {
@@ -958,6 +967,28 @@ mod tests {
             assert!(matches(filter), "{filter}");
         }
         assert!(!matches("clientes"));
+    }
+
+    #[test]
+    fn movimento_abre_a_raiz_e_as_pastas_do_destino_sem_abrir_as_de_nome_parecido() {
+        // Destino `A / B`: abre a raiz, `A` e `A / B`, mas não `A / B / C` nem `AB`.
+        let opens = |path, folder| opens_for_move("c1", path, "c1", folder);
+        assert!(opens("", "A / B"));
+        assert!(opens("A", "A / B"));
+        assert!(opens("A / B", "A / B"));
+        assert!(!opens("A / B / C", "A / B"));
+        assert!(!opens("A / BC", "A / B"));
+        // Destino raiz: abre só a raiz da coleção.
+        assert!(opens("", ""));
+        assert!(!opens("A", ""));
+        // Destino `A`: `AB` continua recolhida, e `A / B` não é ancestral de `A`.
+        assert!(opens("A", "A"));
+        assert!(!opens("AB", "A"));
+        assert!(!opens("A / B", "A"));
+        assert!(!opens("A", "AB"));
+        // Raiz de outra coleção não é aberta.
+        assert!(!opens_for_move("c2", "", "c1", "A"));
+        assert!(!opens_for_move("c2", "A", "c1", "A"));
     }
 
     #[test]

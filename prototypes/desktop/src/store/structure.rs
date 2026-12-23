@@ -231,6 +231,16 @@ fn parent_path(path: &str) -> &str {
         .map_or("", |(parent, _)| parent)
 }
 
+/// Caminho que a árvore mostra para a pasta de uma requisição: trecho vazio some, como em
+/// `Node::folder`. Um `"A / "` editado à mão cai em `A`, a mesma pasta na tela.
+pub fn tree_path(folder: &str) -> String {
+    folder
+        .split(FOLDER_SEP)
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(FOLDER_SEP)
+}
+
 fn find<'a>(node: &'a Node, path: &str) -> Option<&'a Node> {
     if node.path == path {
         return Some(node);
@@ -422,10 +432,11 @@ fn apply(
             let (source, index) = request_slot(next, id)?;
             let target = collection_index(next, collection)?;
             let items = &next.collections[target].requests;
-            if source == target && items[index].folder == *folder {
+            // A pasta é comparada como a árvore a mostra: `"A / "` no arquivo é a pasta `A`.
+            if source == target && tree_path(&items[index].folder) == *folder {
                 let sibling = items[index + 1..]
                     .iter()
-                    .find(|item| item.folder == *folder);
+                    .find(|item| tree_path(&item.folder) == *folder);
                 if before.as_ref() == Some(id) || before.as_ref() == sibling.map(|item| &item.id) {
                     return Ok((None, None));
                 }
@@ -436,7 +447,7 @@ fn apply(
                     items
                         .iter()
                         .filter(|item| item.id != *id)
-                        .position(|item| item.id == *anchor && item.folder == *folder)
+                        .position(|item| item.id == *anchor && tree_path(&item.folder) == *folder)
                         .ok_or("A requisição de referência não está na pasta de destino.")?,
                 ),
                 None => None,
@@ -569,7 +580,7 @@ impl Store {
                 let collection = &self.workspace.collections[collection];
                 vec![(
                     collection.id.clone(),
-                    collection.requests[index].folder.clone(),
+                    tree_path(&collection.requests[index].folder),
                 )]
             }
             NodeRef::Folder { collection, path } => {
