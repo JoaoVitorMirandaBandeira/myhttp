@@ -24,6 +24,7 @@ use crate::{
         ROWS_PER_BLOCK, TextRow, Tree, pick, repeated_headers, row_of, tree_rows,
     },
     response_select::{BodyContext, BodySelection, line_highlights, selectable, text_line},
+    response_stream::StreamBody,
     theme::*,
 };
 
@@ -80,6 +81,8 @@ pub struct Inspection {
     pub(crate) serial: u64,
     /// Intervalos selecionados das linhas do corpo pintadas no último quadro.
     pub(crate) selection: BodySelection,
+    /// Resposta `text/event-stream`: o corpo é a lista de eventos, no lugar do texto.
+    pub(crate) stream: Option<StreamBody>,
 }
 
 struct Search {
@@ -132,6 +135,15 @@ impl Inspection {
             save_notice: None,
             serial: next_serial(),
             selection: Rc::default(),
+            stream: None,
+        }
+    }
+
+    /// A inspeção de um stream: `data` é a resposta montada com o texto guardado.
+    pub fn streamed(data: Prepared, stream: StreamBody) -> Self {
+        Self {
+            stream: Some(stream),
+            ..Self::new(data)
         }
     }
 
@@ -530,7 +542,7 @@ impl Workbench {
     }
 
     /// Grava o corpo inteiro, como foi recebido, no arquivo escolhido.
-    fn save_response(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_response(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.current_request() else {
             return;
         };
@@ -587,6 +599,9 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> Div {
         let id = self.current_request().expect("aba de requisição");
+        if let Some(stream) = &inspection.stream {
+            return self.stream_panel(stream, id, true, false, save_notice_line(inspection), cx);
+        }
         let view = self.drafts[id].response_view;
         let filtered = inspection.filtered().cloned();
         let body_empty = exchange.body_len() == 0;
@@ -905,22 +920,8 @@ impl Workbench {
                 )),
             );
         }
-        if let Some(outcome) = &inspection.save_notice {
-            let (message, color) = match outcome {
-                Ok(message) => (message, SUCCESS),
-                Err(message) => (message, DANGER),
-            };
-            panel = panel.child(
-                div()
-                    .id("save-notice")
-                    .role(Role::Status)
-                    .aria_label(message.clone())
-                    .px_5()
-                    .pb_1()
-                    .text_size(px(11.))
-                    .text_color(rgb(color))
-                    .child(message.clone()),
-            );
+        if let Some(notice) = save_notice_line(inspection) {
+            panel = panel.child(notice);
         }
         panel.child(content)
     }
@@ -1109,7 +1110,27 @@ fn note(text: &'static str) -> Div {
         .child(text)
 }
 
-fn warning(text: impl Into<SharedString>) -> Div {
+/// O aviso do último salvamento do corpo, se há um. Serve à aba comum e ao stream.
+pub(crate) fn save_notice_line(inspection: &Inspection) -> Option<Stateful<Div>> {
+    let outcome = inspection.save_notice.as_ref()?;
+    let (message, color) = match outcome {
+        Ok(message) => (message, SUCCESS),
+        Err(message) => (message, DANGER),
+    };
+    Some(
+        div()
+            .id("save-notice")
+            .role(Role::Status)
+            .aria_label(message.clone())
+            .px_5()
+            .pb_1()
+            .text_size(px(11.))
+            .text_color(rgb(color))
+            .child(message.clone()),
+    )
+}
+
+pub(crate) fn warning(text: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .flex_wrap()
@@ -1123,7 +1144,7 @@ fn warning(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-fn text_button(id: &'static str, label: &'static str) -> gpui_kit::base::Button {
+pub(crate) fn text_button(id: &'static str, label: &'static str) -> gpui_kit::base::Button {
     action(id)
         .accessibility_label(label)
         .h(px(28.))

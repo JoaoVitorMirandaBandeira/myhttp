@@ -123,8 +123,9 @@ pub(crate) fn apply_request(
     output: &ScriptRequest,
 ) -> Result<(), String> {
     if output.method != input.method {
-        // Mesma gramática de token do núcleo; o envio aceitaria o que o núcleo aceita.
-        if !is_header_name(&output.method) {
+        // Mesma gramática de token do núcleo, sem variáveis: o núcleo não expande `{{ }}` no método,
+        // e `is_header_name` as ignora, então recusa aqui antes de gravar o `env`.
+        if !is_header_name(&output.method) || output.method.contains("{{") {
             return Err("O script definiu um método inválido.".into());
         }
         request.method.clone_from(&output.method);

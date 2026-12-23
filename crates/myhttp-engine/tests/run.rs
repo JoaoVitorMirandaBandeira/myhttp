@@ -183,6 +183,17 @@ fn assert_code(output: &Output, code: i32) {
     );
 }
 
+/// Só as entidades que o relatório emite. Vale para atributos e para o texto dos elementos.
+#[track_caller]
+fn assert_known_entities(value: &str) {
+    for entity in value.split('&').skip(1) {
+        let known = [
+            "amp;", "lt;", "gt;", "quot;", "apos;", "#9;", "#10;", "#13;",
+        ];
+        assert!(known.iter().any(|name| entity.starts_with(name)), "{value}");
+    }
+}
+
 /// Verificação mínima de XML: elementos balanceados, atributos entre aspas e só entidades conhecidas.
 fn assert_well_formed(xml: &str) {
     let mut rest = xml
@@ -190,18 +201,19 @@ fn assert_well_formed(xml: &str) {
         .unwrap();
     let mut open = Vec::new();
     while let Some(start) = rest.find('<') {
-        assert!(rest[..start].trim().is_empty(), "texto solto: {rest}");
+        let between = &rest[..start];
+        if open.last() == Some(&"system-out") {
+            // Só o `system-out` tem texto; ele também precisa de entidades conhecidas.
+            assert_known_entities(between);
+        } else {
+            assert!(between.trim().is_empty(), "texto solto: {rest}");
+        }
         let end = start + rest[start..].find('>').unwrap();
         let tag = &rest[start + 1..end];
         assert!(!tag.contains('<'), "{tag}");
         assert_eq!(tag.matches('"').count() % 2, 0, "{tag}");
         for value in tag.split('"').skip(1).step_by(2) {
-            for entity in value.split('&').skip(1) {
-                let known = [
-                    "amp;", "lt;", "gt;", "quot;", "apos;", "#9;", "#10;", "#13;",
-                ];
-                assert!(known.iter().any(|name| entity.starts_with(name)), "{value}");
-            }
+            assert_known_entities(value);
         }
         if let Some(name) = tag.strip_prefix('/') {
             assert_eq!(open.pop(), Some(name));
@@ -609,4 +621,83 @@ fn send_warns_and_run_executes_scripts() {
 
     project.plan(json!({"environment": "a", "steps": [step("erro", 500)]}));
     assert!(!text(&project.run(&[]).stderr).contains("scripts"));
+}
+
+#[test]
+fn script_tests_show_in_the_terminal_and_in_both_reports() {
+    let project = Project::new();
+    let set_script_after = |script: &str| {
+        let mut workspace: Value = serde_json::from_str(&project.read("workspace.json")).unwrap();
+        workspace["collections"][0]["requests"][0]["script_after"] = json!(script);
+        project.write("workspace.json", &workspace.to_string());
+    };
+
+    // Um teste passa e outro falha. Os nomes levam caracteres que o JSON e o XML escapam.
+    set_script_after("teste('passa', true); teste('falha <&> \"x\"', false);");
+    project.plan(json!({"environment": "a", "steps": [step("ok", 200)]}));
+    let output = project.run(&REPORTS);
+    assert_code(&output, 1);
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("  1. FALHOU · Nome <ok> & cia · HTTP 200 · "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("teste não atendido: falha <&> \"x\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("     testes: 1 de 2 atendido(s).\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.ends_with("Resultado: 0 com sucesso, 1 com falha, 0 não executada(s).\n"),
+        "{stdout}"
+    );
+    let (report, xml) = project.reports();
+    assert_eq!(report["iterations"][0]["steps"][0]["status"], "falhou");
+    assert!(
+        xml.contains("<testsuites tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\""),
+        "{xml}"
+    );
+    let tests = &report["iterations"][0]["steps"][0]["script_after"]["tests"];
+    assert_eq!(tests[0]["name"], "passa");
+    assert_eq!(tests[0]["passed"], true);
+    assert_eq!(tests[1]["name"], "falha <&> \"x\"");
+    assert_eq!(tests[1]["passed"], false);
+    assert!(
+        xml.contains("<system-out>passa: passou&#10;falha &lt;&amp;&gt; &quot;x&quot;: não passou</system-out>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(
+            "<failure message=\"teste não atendido: falha &lt;&amp;&gt; &quot;x&quot;\"/>"
+        ),
+        "{xml}"
+    );
+
+    // Todos passam: a etapa é enviada, o código é 0 e o resumo conta os testes.
+    set_script_after("teste('passa', true);");
+    let output = project.run(&REPORTS);
+    assert_code(&output, 0);
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("     testes: 1 de 1 atendido(s).\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.ends_with("Resultado: 1 com sucesso, 0 com falha, 0 não executada(s).\n"),
+        "{stdout}"
+    );
+    let (report, xml) = project.reports();
+    assert_eq!(report["iterations"][0]["steps"][0]["status"], "enviado");
+    assert!(
+        xml.contains("<testsuites tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"0\""),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<system-out>passa: passou</system-out>"),
+        "{xml}"
+    );
+    assert!(!xml.contains("<failure"), "{xml}");
 }

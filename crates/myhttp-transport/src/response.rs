@@ -2,7 +2,10 @@ use std::fmt;
 use std::time::Duration;
 
 use serde::Serialize;
+use tokio::sync::oneshot;
 use url::Url;
+
+use crate::error::TransportError;
 
 /// Versão do protocolo HTTP negociada na resposta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -69,6 +72,66 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
     pub content_type: Option<String>,
     pub timing: ResponseTiming,
+}
+
+/// Resultado de `send_events`: uma resposta comum, ou um stream cujos eventos já foram entregues
+/// ao callback enquanto chegavam.
+#[derive(Debug)]
+pub enum Delivery {
+    /// Resposta comum, com o corpo lido inteiro como em `send`.
+    Complete(HttpResponse),
+    /// Resposta `text/event-stream` com 2xx. Os cabeçalhos já chegaram.
+    Stream(EventStream),
+}
+
+impl Delivery {
+    /// A resposta comum. Um stream aqui é erro: quem chama `send` nunca pede stream.
+    pub fn into_response(self) -> Result<HttpResponse, TransportError> {
+        match self {
+            Self::Complete(response) => Ok(response),
+            Self::Stream(_) => Err(TransportError::protocol(
+                "Resposta em stream recebida sem destino para os eventos.",
+            )),
+        }
+    }
+}
+
+/// Stream de eventos em andamento. Os eventos vão ao callback de `send_events`; esta alça só
+/// informa como a resposta terminou.
+#[derive(Debug)]
+pub struct EventStream {
+    /// Cabeçalhos e status. O corpo fica vazio, e `timing.total` é o tempo até os cabeçalhos.
+    pub head: HttpResponse,
+    pub(crate) end: oneshot::Receiver<StreamEnd>,
+}
+
+impl EventStream {
+    /// Aguarda o fim, em qualquer caso: normal, queda ou cancelamento. Os eventos já entregues
+    /// continuam válidos; `error` diz por que o stream parou, se parou antes do fim.
+    pub async fn finished(self) -> StreamEnd {
+        self.end.await.unwrap_or_else(|_| StreamEnd {
+            received_bytes: 0,
+            total: Duration::ZERO,
+            error: Some(TransportError::protocol(
+                "A leitura do stream foi interrompida antes do fim.",
+            )),
+            rest: String::new(),
+        })
+    }
+}
+
+/// Como um stream terminou.
+#[derive(Debug)]
+pub struct StreamEnd {
+    /// Bytes recebidos no corpo, como chegaram da rede (antes de qualquer corte do leitor).
+    pub received_bytes: u64,
+    /// Tempo desde o início do envio até o fim do stream.
+    pub total: Duration,
+    /// Motivo de o stream ter parado antes do fim: queda ou cancelamento. `None` no fim normal.
+    pub error: Option<TransportError>,
+    /// Texto recebido que não formou evento: um bloco sem linha em branco no fim do corpo, ou
+    /// uma linha sem fim. Vazio quando o corpo terminou limpo.
+    pub rest: String,
 }
 
 /// Prévia textual ou binária de um corpo de resposta.

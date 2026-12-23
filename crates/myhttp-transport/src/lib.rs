@@ -7,6 +7,7 @@ pub mod inspect;
 mod proxy;
 mod response;
 mod runtime;
+mod sse;
 mod upload;
 
 pub use client::TransportClient;
@@ -17,6 +18,10 @@ pub use config::{
 };
 pub use cookies::{CookieInfo, CookieJar};
 pub use error::{ErrorKind, FileError, FileErrorReason, TransportError};
-pub use response::{HttpResponse, HttpVersion, RedirectHop, ResponsePreview, ResponseTiming};
-pub use runtime::{HttpRuntime, InFlightRequest};
+pub use response::{
+    Delivery, EventStream, HttpResponse, HttpVersion, RedirectHop, ResponsePreview, ResponseTiming,
+    StreamEnd,
+};
+pub use runtime::{HttpRuntime, InFlightDelivery, InFlightRequest};
+pub use sse::{MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser};
 pub use upload::{MultipartField, UploadBody, is_valid_mime};

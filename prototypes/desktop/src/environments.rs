@@ -323,7 +323,7 @@ impl Workbench {
                                     )
                                     .child(div().min_w_0().truncate().child(name))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.choose_environment(id);
+                                        this.choose_environment(id, cx);
                                         this.environment_popup = None;
                                         cx.notify();
                                     }))
@@ -492,7 +492,7 @@ impl Workbench {
                     .when(!active, |line| line.child(action("use-environment").h(px(30.)).px(px(14.))
                         .border_1().border_color(rgb(BORDER_STRONG)).text_color(rgb(TEXT))
                         .child("Usar este ambiente").on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_environment(Some(id));
+                            this.choose_environment(Some(id), cx);
                             cx.notify();
                         }))))
                     .child(div().flex_1())

@@ -1,5 +1,4 @@
 mod collection;
-mod junit;
 mod secrets_apply;
 
 use std::collections::{BTreeMap, BTreeSet};

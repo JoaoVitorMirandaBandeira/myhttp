@@ -5,7 +5,8 @@ use tokio::sync::oneshot;
 use crate::client::TransportClient;
 use crate::config::CancelHandle;
 use crate::error::TransportError;
-use crate::response::HttpResponse;
+use crate::response::{Delivery, HttpResponse};
+use crate::sse::SseEvent;
 use crate::upload::UploadBody;
 
 /// Runtime compartilhado para executar envios HTTP fora da thread da interface.
@@ -18,6 +19,24 @@ pub struct InFlightRequest {
     cancel: CancelHandle,
     receiver: oneshot::Receiver<Result<HttpResponse, TransportError>>,
     finished: bool,
+}
+
+/// Alça para um envio que pode virar stream de eventos. Os eventos vão ao callback enquanto
+/// chegam; esta alça só entrega a resposta inicial, com o stream se for o caso.
+pub struct InFlightDelivery {
+    receiver: oneshot::Receiver<Result<Delivery, TransportError>>,
+}
+
+impl InFlightDelivery {
+    /// Aguarda os cabeçalhos (ou a resposta comum). Se for stream, o fim vem por
+    /// [`crate::EventStream::finished`].
+    pub async fn recv_async(self) -> Result<Delivery, TransportError> {
+        self.receiver.await.unwrap_or_else(|_| {
+            Err(TransportError::protocol(
+                "A tarefa de envio foi encerrada antes de produzir resposta.",
+            ))
+        })
+    }
 }
 
 impl HttpRuntime {
@@ -85,6 +104,31 @@ impl HttpRuntime {
             receiver,
             finished: false,
         }
+    }
+
+    /// Como [`Self::spawn_send`], mas `on_event` recebe cada evento de um stream `text/event-stream`
+    /// enquanto ele chega. Para qualquer outra resposta, o resultado é o de `spawn_send`.
+    pub fn spawn_events(
+        &self,
+        client: TransportClient,
+        request: PreparedRequest,
+        upload: Option<UploadBody>,
+        cancel: CancelHandle,
+        on_event: impl FnMut(SseEvent) + Send + 'static,
+    ) -> InFlightDelivery {
+        let (sender, receiver) = oneshot::channel();
+        self.runtime.spawn(async move {
+            let result = match upload {
+                Some(upload) => {
+                    client
+                        .send_upload_events(&request, &upload, cancel, on_event)
+                        .await
+                }
+                None => client.send_events(&request, cancel, on_event).await,
+            };
+            let _ = sender.send(result);
+        });
+        InFlightDelivery { receiver }
     }
 
     /// Como [`Self::send_blocking`], para corpo lido de arquivos.
