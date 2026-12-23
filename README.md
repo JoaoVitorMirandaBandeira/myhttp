@@ -35,7 +35,7 @@ O workspace usa um JSON versionado em `${XDG_DATA_HOME:-$HOME/.local/share}/myht
 
 A primeira versão cobre HTTP e HTTPS, cabeçalhos, parâmetros, corpo JSON/texto/formulário, Bearer, Basic e API key. Scripts de coleção, multipart, OAuth, cookies persistentes, sincronização e histórico ficam para versões futuras.
 
-A janela Rust tem um pacote `.deb` para Ubuntu 24.04. Veja [como instalar, atualizar e remover](docs/instalacao-linux.md).
+A janela Rust tem um pacote `.deb` para Ubuntu 24.04: baixe os arquivos da [última versão](https://github.com/JoaoVitorMirandaBandeira/myhttp/releases/latest) e siga o [guia de instalação, atualização e remoção](docs/instalacao-linux.md).
 
 ## Desenvolvimento
 
