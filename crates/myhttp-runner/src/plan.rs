@@ -1,12 +1,11 @@
 use std::fmt;
 
-use myhttp_core::{Collection, Request, Workspace, is_header_name};
+use myhttp_core::{Collection, Request, Workspace, is_header_name, json_path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
 use crate::data::DataSet;
-use crate::json_path;
 
 /// Tudo o que será executado, para revisão antes de iniciar.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -14,7 +14,7 @@ use gpui_kit::{prelude::*, *};
 use crate::{
     demo::Exchange,
     response::ResponseView,
-    response_model::{Mark, TextRow, row_highlights},
+    response_model::{FilteredBody, Mark, TextRow, row_highlights},
     response_view::shown_text,
     theme::*,
 };
@@ -28,6 +28,8 @@ pub type BodySelection = Rc<RefCell<BTreeMap<usize, Range<usize>>>>;
 /// O que as linhas de uma resposta compartilham: o corpo, a seleção e o foco da janela.
 pub struct BodyContext {
     exchange: Arc<Exchange>,
+    /// O trecho escolhido pelo filtro, quando há um: as linhas são dele, não do corpo inteiro.
+    filtered: Option<Arc<FilteredBody>>,
     view: ResponseView,
     /// Identifica a resposta nos ids das linhas: uma resposta nova não herda a seleção.
     serial: u64,
@@ -39,6 +41,7 @@ pub struct BodyContext {
 impl BodyContext {
     pub fn new(
         exchange: Arc<Exchange>,
+        filtered: Option<Arc<FilteredBody>>,
         view: ResponseView,
         serial: u64,
         selection: BodySelection,
@@ -46,6 +49,7 @@ impl BodyContext {
     ) -> Self {
         Self {
             exchange,
+            filtered,
             view,
             serial,
             selection,
@@ -142,7 +146,9 @@ pub fn text_line(
     wrap: bool,
     context: &Rc<BodyContext>,
 ) -> Div {
-    let line = shown_text(&context.exchange, context.view)[row.range.clone()].to_owned();
+    let line = shown_text(&context.exchange, context.filtered.as_deref(), context.view)
+        [row.range.clone()]
+    .to_owned();
     let body_row = BodyRow::new(
         context.clone(),
         index,
@@ -241,7 +247,8 @@ impl Element for BodyRow {
                     let copy = context.clone();
                     handle.copy_with(
                         move |_| {
-                            let text = shown_text(&copy.exchange, copy.view);
+                            let text =
+                                shown_text(&copy.exchange, copy.filtered.as_deref(), copy.view);
                             copy_of_row(index, text, &copy.selection.borrow())
                         },
                         cx,
