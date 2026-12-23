@@ -8,6 +8,8 @@ use std::{collections::VecDeque, sync::Arc, time::SystemTime};
 
 use myhttp_transport::{MAX_EVENT_BYTES, SseEvent};
 
+use crate::response_model::formatted_view;
+
 /// Eventos guardados ao mesmo tempo.
 pub const MAX_EVENTS: usize = 1_000;
 /// Bytes guardados ao mesmo tempo (texto recebido de cada evento).
@@ -179,12 +181,16 @@ impl EventLog {
 /// O que a janela mostra ao abrir um evento: os dados, formatados se forem JSON válido e cortados
 /// em `DETAIL_BYTES`. Devolve também se é JSON e se foi cortado.
 pub fn detail(data: &str) -> (String, bool, bool) {
-    let (text, json) = match crate::json_format::format_json(data) {
-        Ok(pretty) => (pretty, true),
-        Err(_) => (data.to_owned(), false),
+    // Mesma regra da aba de resposta: é JSON se `serde_json` lê o texto. Vazio e `{{variável}}`
+    // não são; o formatador de modelos de requisição aceita os dois, por isso não é usado aqui.
+    let json = serde_json::from_str::<serde_json::Value>(data).is_ok();
+    let (text, lines_clipped) = if json {
+        formatted_view(data)
+    } else {
+        (data.to_owned(), false)
     };
     if text.len() <= DETAIL_BYTES {
-        return (text, json, false);
+        return (text, json, lines_clipped);
     }
     let end = text.floor_char_boundary(DETAIL_BYTES);
     (text[..end].to_owned(), json, true)
@@ -325,6 +331,25 @@ mod tests {
         log.set_rest("é".repeat(MAX_EVENT_BYTES));
         assert!(log.rest().len() <= MAX_EVENT_BYTES);
         assert!(log.rest().chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn detalhe_so_rotula_json_de_verdade() {
+        // Vazio e modelo de requisição não são JSON: ficam como texto, sem reformatar.
+        let (text, json, clipped) = detail("");
+        assert!(!json);
+        assert!(!clipped);
+        assert_eq!(text, "");
+
+        let (text, json, _) = detail("{{x}}");
+        assert!(!json);
+        assert_eq!(text, "{{x}}");
+
+        // JSON de verdade é formatado sem mexer nos números.
+        let (text, json, _) = detail(r#"{"preco":1.50,"n":10}"#);
+        assert!(json);
+        assert!(text.contains("1.50"), "{text}");
+        assert!(text.contains("\"n\": 10"), "{text}");
     }
 
     #[test]

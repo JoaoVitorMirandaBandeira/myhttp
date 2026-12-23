@@ -18,6 +18,7 @@ use myhttp_transport::SseEvent;
 
 use crate::{
     Icon, IconName, Workbench, action,
+    body::size_label,
     event_log::{EventLog, SHOWN_EVENTS, StreamEvent, detail},
     response::ResponseState,
     response_view::{text_button, warning},
@@ -146,6 +147,15 @@ impl StreamBody {
     /// Eventos que chegaram depois da foto e ainda não aparecem na lista.
     fn pending(&self) -> u64 {
         self.counts.received.saturating_sub(self.list_received)
+    }
+
+    /// O evento `seq` para abrir: da lista na tela, ou do registro. Com a lista parada, um evento
+    /// visível pode já ter saído do registro, e então só a foto o tem.
+    fn event_at(&self, seq: u64) -> Option<Arc<StreamEvent>> {
+        let from_list = self.list.iter().find(|event| event.seq == seq);
+        from_list
+            .cloned()
+            .or_else(|| self.log.lock().ok().and_then(|log| log.find(seq)))
     }
 
     /// Recebe uma medida da lista e diz o que fazer. A foto só muda com a rolagem no fim (ou se a
@@ -326,13 +336,18 @@ impl Workbench {
         };
         if body.open.as_ref().is_some_and(|open| open.event.seq == seq) {
             body.open = None;
-        } else {
-            let found = body.log.lock().ok().and_then(|log| log.find(seq));
-            if let Some(event) = found {
-                body.open = Some(OpenEvent::new(event));
-            }
+        } else if let Some(event) = body.event_at(seq) {
+            body.open = Some(OpenEvent::new(event));
         }
         cx.notify();
+    }
+
+    /// Fecha o evento aberto.
+    pub(crate) fn close_stream_event(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(body) = self.stream_body_mut(id) {
+            body.open = None;
+            cx.notify();
+        }
     }
 
     /// O painel de um stream. `streaming` diz se ainda chega evento; `controls` mostra Copiar e
@@ -441,9 +456,9 @@ impl Workbench {
         }
         if counts.dropped > 0 {
             panel = panel.child(warning(format!(
-                "{} evento(s) antigo(s) saíram da memória ({} KiB). Copiar e Salvar usam só o que ficou guardado.",
+                "{} evento(s) antigo(s) saíram da memória ({}). Copiar e Salvar usam só o que ficou guardado.",
                 counts.dropped,
-                counts.dropped_bytes / 1024
+                size_label(counts.dropped_bytes)
             )));
         }
         if counts.truncated > 0 {
@@ -457,7 +472,8 @@ impl Workbench {
                 "O último bloco não terminou com linha em branco: não virou evento, mas entra no texto de Copiar e Salvar.",
             ));
         }
-        if counts.retained > body.list.len() {
+        // Só vale com a lista em dia: com ela parada, a lista não é "os últimos" do registro.
+        if counts.retained > body.list.len() && pending == 0 {
             panel = panel.child(warning(format!(
                 "Mostrando os últimos {} de {} eventos guardados.",
                 body.list.len(),
@@ -494,9 +510,24 @@ impl Workbench {
                     .border_color(rgb(BORDER_RESPONSE))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(meta),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(meta),
+                            )
+                            .child(
+                                text_button("stream-close", "Fechar")
+                                    .accessibility_label("Fechar evento")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.close_stream_event(id, cx)
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -655,6 +686,24 @@ mod tests {
         assert!(!tick.to_end);
         assert_eq!(body.counts.dropped, 1);
         assert_eq!(body.list.len(), shown);
+    }
+
+    #[test]
+    fn evento_da_lista_parada_abre_mesmo_depois_de_sair_do_registro() {
+        let (log, mut body) = body();
+        body.tick(at(0., 0.));
+        push(&log, "visivel");
+        // A lista mostra o evento 1 e para de acompanhar.
+        body.tick(at(0., 0.));
+        body.tick(at(100., 0.));
+        assert!(!body.follow);
+        for index in 0..MAX_EVENTS {
+            push(&log, &index.to_string());
+        }
+        // Com o registro cheio, o evento 1 já saiu dele, mas a foto ainda o tem.
+        assert!(log.lock().expect("registro").find(1).is_none());
+        let event = body.event_at(1).expect("evento visível na lista");
+        assert_eq!(event.data, "visivel");
     }
 
     #[test]
