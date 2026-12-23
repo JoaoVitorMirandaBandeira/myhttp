@@ -1,5 +1,6 @@
 use myhttp_core::{
-    AuthType, BodyType, CurlError, CurlImport, Request, import_curl, split_curl_words,
+    AuthType, BodyType, CurlError, CurlImport, Request, Upload, UploadField, import_curl,
+    split_curl_words,
 };
 
 fn import(command: &str) -> CurlImport {
@@ -358,10 +359,26 @@ fn nao_le_arquivos() {
         format!("-K {path}"),
         format!("-T {path}"),
         format!("--form campo=@{path}"),
+        format!("--form 'campo=<{path}'"),
         "-d @-".into(),
     ] {
         let imported = import(&format!("curl http://x {argument}"));
-        assert!(!imported.warnings.is_empty(), "{argument}");
+        if argument.starts_with("--form campo=@") {
+            assert!(imported.warnings.is_empty());
+            assert_eq!(
+                imported.request.upload,
+                Some(Upload::Multipart {
+                    fields: vec![UploadField::File {
+                        name: "campo".into(),
+                        path: path.into(),
+                        file_name: None,
+                        content_type: None,
+                    }],
+                })
+            );
+        } else {
+            assert!(!imported.warnings.is_empty(), "{argument}");
+        }
         let debug = format!(
             "{} {} {} {}",
             imported.request.headers,
@@ -425,16 +442,132 @@ fn lista_flags_sem_efeito_e_desconhecidas_pelo_nome() {
 }
 
 #[test]
-fn insecure_e_multipart_tem_aviso_explicito() {
+fn insecure_tem_aviso_explicito() {
     for flag in ["-k", "--insecure"] {
         let imported = import(&format!("curl {flag} https://x"));
         assert!(imported.warnings[0].contains("NÃO foi aplicado"));
     }
-    let imported = import("curl https://x -F campo=segredo");
-    assert_eq!(imported.request.method, "POST");
-    assert_eq!(imported.request.body_type, BodyType::None);
-    assert!(imported.warnings[0].contains("multipart"));
+}
+
+#[test]
+fn multipart_preserva_ordem_repeticoes_variaveis_e_literais() {
+    let request = clean(
+        r#"curl https://x -F campo=segredo -Fcampo= --form='{{nome}}={{valor}}=a;b,c' \
+        --form 'doc=@"{{dir}}/a;ç,\"b\\c";type=text/plain; charset=utf-8;filename="a,;\"b\\c"' \
+        -F 'campo="a;type=b"' \
+        --form-string 'campo=@x;type=text/csv' --form-string='campo=<texto'"#,
+    );
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.body_type, BodyType::None);
+    assert!(request.body.is_empty());
+    assert_eq!(
+        request.upload,
+        Some(Upload::Multipart {
+            fields: vec![
+                UploadField::Text {
+                    name: "campo".into(),
+                    value: "segredo".into()
+                },
+                UploadField::Text {
+                    name: "campo".into(),
+                    value: "".into()
+                },
+                UploadField::Text {
+                    name: "{{nome}}".into(),
+                    value: "{{valor}}=a;b,c".into()
+                },
+                UploadField::File {
+                    name: "doc".into(),
+                    path: r#"{{dir}}/a;ç,"b\c"#.into(),
+                    file_name: Some(r#"a,;"b\c"#.into()),
+                    content_type: Some("text/plain; charset=utf-8".into()),
+                },
+                UploadField::Text {
+                    name: "campo".into(),
+                    value: "a;type=b".into()
+                },
+                UploadField::Text {
+                    name: "campo".into(),
+                    value: "@x;type=text/csv".into()
+                },
+                UploadField::Text {
+                    name: "campo".into(),
+                    value: "<texto".into()
+                },
+            ],
+        })
+    );
+}
+
+#[test]
+fn multipart_avisa_sem_expor_valores_e_mantem_os_campos_validos() {
+    for (extra, aviso) in [
+        ("-d segredo", "multipart"),
+        ("--json segredo", "multipart"),
+        ("-F 'a=<segredo'", "arquivo"),
+        ("-F 'a=@segredo,b'", "vários arquivos"),
+        ("-F 'a=@\"segredo'", "malformado"),
+        ("-F segredo", "sem nome"),
+        ("-H 'Content-Type: segredo'", "Content-Type"),
+    ] {
+        let imported = import(&format!("curl https://x -F x=1 {extra} -F y=2"));
+        let warnings = imported.warnings.join(" ");
+        assert!(warnings.contains(aviso), "{extra}: {warnings}");
+        assert!(!warnings.contains("segredo"), "{extra}: {warnings}");
+        assert!(imported.request.headers.is_empty());
+        assert!(imported.request.body.is_empty());
+        assert_eq!(imported.request.body_type, BodyType::None);
+        assert_eq!(
+            imported.request.upload,
+            Some(Upload::Multipart {
+                fields: vec![
+                    UploadField::Text {
+                        name: "x".into(),
+                        value: "1".into()
+                    },
+                    UploadField::Text {
+                        name: "y".into(),
+                        value: "2".into()
+                    },
+                ]
+            })
+        );
+    }
+    let imported = import("curl https://x -F 'campo=segredo;parte;type=text/plain'");
+    assert!(imported.warnings[0].contains(";type="));
     assert!(!imported.warnings[0].contains("segredo"));
+    assert_eq!(
+        imported.request.upload,
+        Some(Upload::Multipart {
+            fields: vec![UploadField::Text {
+                name: "campo".into(),
+                value: "segredo;parte".into()
+            }]
+        })
+    );
+}
+
+#[test]
+fn multipart_respeita_o_metodo_e_deixa_o_transporte_gerar_o_delimitador() {
+    for (flags, method) in [("-G", "POST"), ("--get -X PUT", "PUT"), ("-X GET", "GET")] {
+        let request = clean(&format!(
+            "curl https://x {flags} -H 'Content-Type: multipart/form-data' -F x=1 \
+             -H 'content-type: Multipart/Form-Data; boundary=antigo' -H 'X-A: b'"
+        ));
+        assert_eq!(request.method, method);
+        assert_eq!(request.headers, "X-A: b");
+        assert!(matches!(request.upload, Some(Upload::Multipart { .. })));
+    }
+    for flags in ["-I", "-I -G", "-X HEAD"] {
+        assert_eq!(
+            import_curl(&format!("curl https://x {flags} -F x=1")),
+            Err(CurlError::HeadBody)
+        );
+    }
+    let imported = import("curl https://x -G -d q=1 -F x=2");
+    assert_eq!(imported.request.url, "https://x?q=1");
+    assert!(imported.request.upload.is_some());
+    assert!(imported.warnings[0].contains("-G"));
 }
 
 #[test]

@@ -310,6 +310,51 @@ fn missing_paths_are_reported_in_preview_and_refused_before_sending() {
 }
 
 #[test]
+fn salva_reabre_e_envia_multipart_importado_do_curl() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    let file = dir.0.join("dados.txt");
+    let (url, server) = spawn_recording_server(1);
+    let imported = myhttp_core::import_curl(&format!(
+        "curl {url} -H 'Content-Type: multipart/form-data; boundary=antigo' \
+         -F tag=um -F 'doc=@{};type=text/plain;filename=novo.txt'",
+        file.display()
+    ))
+    .unwrap();
+    assert!(imported.warnings.is_empty());
+    let form = form_from_request(&imported.request);
+    let slot = Some((0, 0));
+    open(&dir.file())
+        .save_request(slot, &form, Active::Keep)
+        .unwrap();
+    let store = open(&dir.file());
+    let tab = edit(slot, form_at(&store, 0, 0));
+    assert_eq!(tab.form.multipart, form.multipart);
+
+    // O arquivo só passa a existir depois de salvar e reabrir a requisição.
+    fs::write(&file, "conteúdo").unwrap();
+    let prepared = store.prepare(&tab, &Screen::default()).ok().unwrap();
+    let response = block_on(live_http::send(
+        prepared.request,
+        prepared.upload,
+        CancelHandle::new(),
+        network(),
+    ))
+    .1
+    .ok()
+    .unwrap();
+    assert_eq!(response.status, 200);
+    let (head, body) = &server.join().unwrap()[0];
+    assert!(head.starts_with("POST / HTTP/1.1"));
+    assert!(!head.contains("boundary=antigo"));
+    let body = std::str::from_utf8(body).unwrap();
+    assert!(body.contains("name=\"tag\"\r\n\r\num\r\n"));
+    assert!(body.contains(
+        "name=\"doc\"; filename=\"novo.txt\"\r\nContent-Type: text/plain\r\n\r\nconteúdo\r\n"
+    ));
+}
+
+#[test]
 fn sends_multipart_and_files_to_local_server_with_streaming() {
     let dir = TempDir::new();
     let empty_file = dir.0.join("vazio.txt");
