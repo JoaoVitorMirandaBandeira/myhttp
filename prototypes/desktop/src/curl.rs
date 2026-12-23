@@ -258,7 +258,8 @@ mod tests {
     use myhttp_core::{AuthType, BodyType, CurlError, Request};
 
     use super::{fill, is_blank, read};
-    use crate::store::{Form, Row, apply_form, form_from_request, new_request};
+    use crate::body::BodyKind;
+    use crate::store::{Form, MultipartRow, Row, apply_form, form_from_request, new_request};
 
     fn import(command: &str) -> (Request, Vec<String>) {
         let imported = read(command).expect(command).expect(command);
@@ -372,6 +373,7 @@ mod tests {
             "curl -u ana:senha https://exemplo.test",
             "curl --json '{\"a\":1}' https://exemplo.test",
             "curl -d 'a=1&b=x+y' https://exemplo.test",
+            "curl -F tag=um -F 'doc=@{{pasta}}/a;filename=b;type=text/plain' https://exemplo.test",
             "curl --data-raw 'texto\r\nsolto' -H 'Content-Type: text/xml' https://exemplo.test",
             "curl -X PROPFIND https://exemplo.test",
             "curl -I https://exemplo.test",
@@ -381,6 +383,27 @@ mod tests {
             let saved = apply_form(&request, &form_from_request(&request));
             assert_eq!(saved.as_ref(), Ok(&request), "{command}");
         }
+    }
+
+    #[test]
+    fn multipart_preenche_a_aba_e_impede_sobrescrita_mesmo_com_metodo_e_url_iniciais() {
+        let (request, warnings) =
+            import("curl -X GET '{{baseUrl}}/' -F tag=um -F 'tag=@a;filename=b;type=text/plain'");
+        assert!(warnings.is_empty());
+        let form = form_from_request(&request);
+        assert_eq!(form.body_kind, BodyKind::FormData);
+        assert_eq!(
+            form.multipart,
+            [
+                MultipartRow::text("tag", "um"),
+                MultipartRow::file("tag", "a", "b", "text/plain"),
+            ]
+        );
+        assert!(!is_blank(&form));
+        assert_eq!(
+            apply_form(&new_request(), &form).unwrap().upload,
+            request.upload
+        );
     }
 
     #[test]

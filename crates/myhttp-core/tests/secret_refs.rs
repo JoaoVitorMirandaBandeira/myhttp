@@ -304,6 +304,14 @@ fn curl_removes_references_from_every_field() {
             "campos de formulário",
         ),
         (
+            format!("curl https://api.test -F '{REF}=valor' --form-string 'a=antes {REF}'"),
+            "campos de formulário",
+        ),
+        (
+            format!("curl https://api.test -F 'doc=@foto;filename={REF};type={REF}'"),
+            "campos de formulário",
+        ),
+        (
             format!("curl https://api.test --oauth2-bearer {REF}"),
             "autenticação",
         ),
@@ -323,6 +331,11 @@ fn curl_removes_references_from_every_field() {
         );
         assert_clean(&serde_json::to_string(&import.request).unwrap());
     }
+
+    let import = import_curl(&format!("curl https://api.test -F 'doc=@/tmp/{REF}'")).unwrap();
+    assert!(import.request.upload.is_none());
+    assert!(import.warnings[0].contains("campos de formulário"));
+    assert_clean(&import.warnings[0]);
 
     let import = import_curl(&format!("curl https://api.test -u '{REF}'")).unwrap();
     assert_eq!(import.request.auth_type, AuthType::Basic);
