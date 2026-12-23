@@ -1,0 +1,271 @@
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+    time::Instant,
+};
+
+use myhttp_core::{FAKE_KEYS, FakeKind};
+use rquickjs::{
+    Array, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Object, Result,
+    Runtime, context::EvalOptions, convert::List, promise::PromiseHookType,
+};
+
+use crate::{Body, Limits, Outcome, ScriptError, ScriptRequest, ScriptResponse, Test};
+
+#[derive(Default)]
+struct Output {
+    changes: BTreeMap<String, Option<String>>,
+    bytes: usize,
+    outcome: Outcome,
+}
+
+impl Output {
+    fn record(&mut self, mut text: String, passed: Option<bool>, limits: Limits) {
+        let end = text.floor_char_boundary(limits.max_entry_bytes);
+        let cut = end < text.len();
+        text.truncate(end);
+        text.shrink_to_fit();
+        let out = &mut self.outcome;
+        if let Some(passed) = passed {
+            out.tests_truncated |= cut || out.tests.len() >= limits.max_tests;
+            if out.tests.len() < limits.max_tests {
+                out.tests.push(Test { name: text, passed });
+            }
+        } else {
+            out.logs_truncated |= cut || out.logs.len() >= limits.max_logs;
+            if out.logs.len() < limits.max_logs {
+                out.logs.push(text);
+            }
+        }
+    }
+}
+
+pub(super) fn run(
+    script: &str,
+    env: &[(String, String)],
+    req: &ScriptRequest,
+    res: Option<&ScriptResponse>,
+    limits: Limits,
+) -> Outcome {
+    let output = Rc::new(RefCell::new(Output::default()));
+    let result = execute(script, env, req, res, limits, output.clone());
+    let Output {
+        changes,
+        mut outcome,
+        ..
+    } = output.take();
+    match result {
+        Ok(request) => outcome.request = request,
+        Err(error) => outcome.error = Some(error),
+    }
+    if outcome.error.is_none() || res.is_some() {
+        outcome.env = changes.into_iter().collect();
+    }
+    outcome
+}
+
+fn execute(
+    script: &str,
+    env: &[(String, String)],
+    req: &ScriptRequest,
+    res: Option<&ScriptResponse>,
+    limits: Limits,
+    output: Rc<RefCell<Output>>,
+) -> std::result::Result<Option<ScriptRequest>, ScriptError> {
+    let start = Instant::now();
+    let memory_error = |_| ScriptError {
+        message: "Limite de memória excedido.".into(),
+        line: None,
+    };
+    let runtime = Runtime::new().map_err(memory_error)?;
+    runtime.set_memory_limit(limits.memory_bytes.max(1));
+    runtime.set_max_stack_size(limits.stack_bytes.max(1));
+    runtime.set_interrupt_handler(Some(Box::new(move || start.elapsed() >= limits.timeout)));
+    let context = Context::full(&runtime).map_err(memory_error)?;
+
+    // Uma promessa pode ficar pendente sem enfileirar trabalho nem ser o último valor.
+    let pending = Rc::new(Cell::new(0usize));
+    let line = Rc::new(Cell::new(None));
+    let count = pending.clone();
+    let location = line.clone();
+    runtime.set_promise_hook(Some(Box::new(move |ctx, event, _, _| match event {
+        PromiseHookType::Init => {
+            if count.get() == 0 {
+                location.set(
+                    Exception::from_message(ctx, "")
+                        .ok()
+                        .and_then(|e| script_line(&e)),
+                );
+            }
+            count.set(count.get() + 1);
+        }
+        PromiseHookType::Resolve => count.set(count.get().saturating_sub(1)),
+        _ => {}
+    })));
+
+    let result = context.with(|ctx| {
+        let evaluate = || -> Result<_> {
+            let finish = install(&ctx, env, req, res, limits, output)?;
+            let mut options = EvalOptions::default();
+            options.filename = Some("script.js".into());
+            ctx.eval_with_options::<(), _>(script, options)?;
+            if res.is_some() {
+                return Ok(None);
+            }
+            changed_request(&finish, req, limits)
+        };
+        evaluate().catch(&ctx).map_err(script_error)
+    });
+    if start.elapsed() >= limits.timeout {
+        // Para um laço vazio, o QuickJS pode indicar 1:1 mesmo após linhas em branco.
+        let mut line = result.err().and_then(|e| e.line);
+        if line == Some(1) {
+            line = script
+                .lines()
+                .position(|s| !s.trim().is_empty())
+                .map(|i| i + 1);
+        }
+        return Err(ScriptError {
+            message: "Tempo limite do script excedido.".into(),
+            line,
+        });
+    }
+    let request = result?;
+    if pending.get() != 0 || runtime.is_job_pending() {
+        return Err(ScriptError {
+            message:
+                "Promessa pendente ou rejeitada. Scripts são síncronos e não aguardam async/await."
+                    .into(),
+            line: line.get(),
+        });
+    }
+    Ok(request)
+}
+
+fn script_line(error: &Exception<'_>) -> Option<usize> {
+    error.stack()?.lines().find_map(|frame| {
+        let (_, location) = frame.split_once("script.js:")?;
+        location.split([':', ')']).next()?.parse().ok()
+    })
+}
+
+fn script_error(error: CaughtError<'_>) -> ScriptError {
+    let (message, line) = match error {
+        CaughtError::Exception(e) => (e.message(), script_line(&e)),
+        CaughtError::Value(v) => (v.as_string().and_then(|s| s.to_string().ok()), None),
+        CaughtError::Error(_) => (None, None),
+    };
+    let message = match message.as_deref() {
+        Some("out of memory") => "Limite de memória excedido.".into(),
+        Some("Maximum call stack size exceeded") => "Limite de pilha excedido.".into(),
+        Some(text) => text.to_owned(),
+        None => "Não foi possível executar o script.".into(),
+    };
+    ScriptError { message, line }
+}
+
+fn pairs(rows: &[(String, String)]) -> Vec<List<(&String, &String)>> {
+    rows.iter().map(|(k, v)| List((k, v))).collect()
+}
+
+fn install<'js>(
+    ctx: &Ctx<'js>,
+    env: &[(String, String)],
+    req: &ScriptRequest,
+    res: Option<&ScriptResponse>,
+    limits: Limits,
+    output: Rc<RefCell<Output>>,
+) -> Result<Function<'js>> {
+    let faker = Object::new(ctx.clone())?;
+    for key in FAKE_KEYS {
+        faker.set(
+            key.name,
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+                let text = key.generate();
+                match key.kind {
+                    FakeKind::Text => text.into_js(&ctx),
+                    FakeKind::Number | FakeKind::Boolean => ctx.json_parse(text),
+                }
+            })?,
+        )?;
+    }
+
+    let records = output.clone();
+    let record = Function::new(ctx.clone(), move |text: String, passed: Option<bool>| {
+        records.borrow_mut().record(text, passed, limits);
+    })?;
+    // O mesmo texto JS pode ser compartilhado por muitas chaves. Limite também as cópias em Rust.
+    let change = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, key: String, value: Option<String>, restored: bool| {
+            if value
+                .as_deref()
+                .is_some_and(|v| v.contains("myhttp-secret://"))
+            {
+                return Err(Exception::throw_message(
+                    &ctx,
+                    "Não é permitido gravar uma referência de segredo no ambiente.",
+                ));
+            }
+            let mut out = output.borrow_mut();
+            let previous = out
+                .changes
+                .get(&key)
+                .map_or(0, |v| key.len() + v.as_ref().map_or(0, String::len));
+            if restored {
+                out.changes.remove(&key);
+                out.bytes -= previous;
+                return Ok(());
+            }
+            let bytes = out.bytes - previous + key.len() + value.as_ref().map_or(0, String::len);
+            if bytes > limits.memory_bytes {
+                return Err(Exception::throw_message(
+                    &ctx,
+                    "Limite de memória excedido.",
+                ));
+            }
+            out.bytes = bytes;
+            out.changes.insert(key, value);
+            Ok(())
+        },
+    )?;
+    let (body, reason) = match &req.body {
+        Body::Absent => (None, None),
+        Body::Text(text) => (Some(text), None),
+        Body::Unavailable(reason) => (None, Some(reason)),
+    };
+    let request = List((&req.method, &req.url, pairs(&req.headers), body, reason));
+    let response = res.map(|r| List((r.status, pairs(&r.headers), &r.text, r.tempo)));
+    let init: Function = ctx.eval(include_str!("prelude.js"))?;
+    init.call((pairs(env), request, response, faker, record, change))
+}
+
+fn changed_request(
+    finish: &Function<'_>,
+    req: &ScriptRequest,
+    limits: Limits,
+) -> Result<Option<ScriptRequest>> {
+    let List((method, url, rows, body)): List<(String, String, Array, Option<String>)> =
+        finish.call(())?;
+    let mut headers = Vec::new();
+    let mut remaining = limits.memory_bytes;
+    for row in rows.iter::<List<(String, String)>>() {
+        let List((name, text)) = row?;
+        remaining = remaining
+            .checked_sub(name.len() + text.len())
+            .ok_or_else(|| Exception::throw_message(finish.ctx(), "Limite de memória excedido."))?;
+        headers.push((name, text));
+    }
+    let body = match req.body {
+        Body::Unavailable(_) => req.body.clone(),
+        _ => body.map_or(Body::Absent, Body::Text),
+    };
+    let request = ScriptRequest {
+        method,
+        url,
+        headers,
+        body,
+    };
+    Ok((&request != req).then_some(request))
+}
