@@ -113,7 +113,7 @@ impl Workbench {
                 .text_color(rgb(TEXT_MUTED))
                 .child(format!("Ambiente ativo: {}", self.environment_name(cx))),
         );
-        if !self.drafts[id].script_before.is_empty() || !self.drafts[id].script_after.is_empty() {
+        if self.drafts[id].script_count(cx) > 0 {
             // A prévia não roda scripts: os valores abaixo são os de antes deles.
             content =
                 content.child(div().text_color(rgb(TEXT_MUTED)).child(

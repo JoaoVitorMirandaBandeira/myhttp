@@ -159,6 +159,67 @@ fn somente_leitura_e_resposta() {
 }
 
 #[test]
+fn valor_recusado_em_env_diz_o_nome_e_o_tipo_sem_o_valor() {
+    for (expr, kind) in [
+        ("undefined", "undefined"),
+        ("null", "null"),
+        ("() => 1", "function"),
+        ("NaN", "um número não finito"),
+        ("-Infinity", "um número não finito"),
+        ("Symbol('x')", "symbol"),
+    ] {
+        let e = before(&format!("env.token = {expr};")).error.expect(expr);
+        assert!(
+            e.message.contains(&format!(
+                "env.token recebeu {kind}. O valor anterior foi mantido."
+            )),
+            "{expr}: {}",
+            e.message
+        );
+    }
+    let e = before("env.token = { toJSON() { return undefined; } };")
+        .error
+        .expect("objeto que não vira texto");
+    assert!(
+        e.message.contains(
+            "env.token recebeu object, que não vira texto. O valor anterior foi mantido."
+        ),
+        "{}",
+        e.message
+    );
+}
+
+#[test]
+fn valor_recusado_em_env_mantem_o_anterior() {
+    // O próprio script captura o erro e confere a variável: ela continua com o valor antigo, e
+    // nenhuma mudança é registrada.
+    let out = success(run_before(
+        "try { env.token = undefined; } catch (e) {}\nif (env.token !== 'antigo') throw new Error('mudou');",
+        &[("token".into(), "antigo".into())],
+        &request(),
+        Limits::default(),
+    ));
+    assert!(out.env.is_empty(), "{:?}", out.env);
+}
+
+#[test]
+fn antes_que_falha_guarda_o_que_gravou_so_para_a_mascara() {
+    let out = before("env.token = 'segredo-descartado';\nthrow new Error('falhou');");
+    assert!(out.error.is_some());
+    assert!(out.env.is_empty());
+    assert_eq!(
+        out.discarded,
+        [("token".to_owned(), "segredo-descartado".to_owned())]
+    );
+
+    // Depois da resposta a gravação anterior ao erro vale e não é descartada.
+    let out = after("env.token = 'mantido';\nthrow new Error('falhou');");
+    assert!(out.error.is_some());
+    assert_eq!(out.env, [("token".into(), Some("mantido".into()))]);
+    assert!(out.discarded.is_empty());
+}
+
+#[test]
 fn resposta_so_interpreta_o_corpo_no_primeiro_acesso() {
     let res = ScriptResponse {
         text: format!("[{}0]", "0,".repeat(100_000)),

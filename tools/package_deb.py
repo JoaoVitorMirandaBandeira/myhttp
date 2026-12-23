@@ -20,6 +20,7 @@ GUIDE = "docs/instalacao-linux.md"
 LICENSE_FILE = "LICENSE"
 LICENSE_DOCUMENT = "licencas.md"
 LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT")
+IGNORED_LICENSE_DIRS = ("target", "tests", "examples", "benches")
 PACKAGE = "myhttp-desktop"
 CRATE_BINARY = "myhttp-desktop-prototype"
 # Precisa ser igual ao app_id da janela para o menu reconhecer o aplicativo aberto.
@@ -251,7 +252,7 @@ def inventory(metadata):
 
 
 def _license_files(package):
-    """Arquivos de licença na pasta do crate, em ordem estável."""
+    """Arquivos de licença na pasta do crate e em subpastas imediatas, em ordem estável."""
     manifest = package.get("manifest_path")
     if not manifest:
         return []
@@ -278,11 +279,69 @@ def _license_files(package):
         add(directory / license_file)
     for folder_name in ("LICENSES", "licenses"):
         folder = directory / folder_name
-        if folder.is_dir():
+        if folder.is_dir() and not folder.is_symlink():
             for path in folder.rglob("*"):
-                if path.is_file():
+                if not path.is_symlink() and path.is_file():
                     add(path)
+    for folder in directory.iterdir():
+        if (
+            folder.is_symlink()
+            or not folder.is_dir()
+            or folder.name in IGNORED_LICENSE_DIRS
+            or folder.name in ("LICENSES", "licenses")
+        ):
+            continue
+        for path in folder.iterdir():
+            if not path.is_symlink() and path.name.upper().startswith(LICENSE_PREFIXES):
+                add(path)
     return [found[key] for key in sorted(found)]
+
+
+def _license_display_name(package, path):
+    root = Path(package["manifest_path"]).parent.resolve()
+    return path.resolve().relative_to(root).as_posix()
+
+
+def _is_explicit_license(package, path, display_name):
+    if "/" not in display_name or display_name.startswith(("LICENSES/", "licenses/")):
+        return True
+    license_file = package.get("license_file")
+    if not license_file:
+        return False
+    directory = Path(package["manifest_path"]).parent
+    try:
+        return path.resolve() == (directory / license_file).resolve()
+    except OSError:
+        return False
+
+
+def _read_license_text(path, package, display_name, strict_utf8):
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        if strict_utf8:
+            raise ValueError(
+                f"texto de licença não é UTF-8 no crate {package['name']} "
+                f"{package['version']}, arquivo {display_name}"
+            ) from error
+        # Subpastas de código embutido podem trazer texto legado (ISO-8859-1/cp1252)
+        # ou binários com nome parecido; decodifica texto legível e ignora o resto.
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            try:
+                text = raw.decode("utf-16")
+            except UnicodeDecodeError:
+                return None
+        else:
+            try:
+                text = raw.decode("cp1252")
+            except UnicodeDecodeError:
+                return None
+    if not strict_utf8:
+        if any((ord(ch) < 32 and ch not in "\t\n\r\f") or ord(ch) == 127 for ch in text):
+            return None
+        return _normalize_license_text(text) or None
+    return _normalize_license_text(text)
 
 
 def _normalize_license_text(text):
@@ -312,23 +371,20 @@ def render_license_texts(metadata):
     missing = []
     for package in reachable_packages(metadata):
         files = _license_files(package)
-        if not files:
-            if package.get("source") is None:
-                continue
-            missing.append(package)
-            continue
+        had_text = False
         for path in files:
-            try:
-                text = _normalize_license_text(path.read_text(encoding="utf-8"))
-            except UnicodeDecodeError as error:
-                raise ValueError(
-                    f"texto de licença não é UTF-8 no crate {package['name']} "
-                    f"{package['version']}, arquivo {path.name}"
-                ) from error
+            display_name = _license_display_name(package, path)
+            strict_utf8 = _is_explicit_license(package, path, display_name)
+            text = _read_license_text(path, package, display_name, strict_utf8)
+            if text is None:
+                continue
+            had_text = True
             refs = groups.setdefault(text, {})
             key = (package["name"], package["version"])
             entry = refs.setdefault(key, {"package": package, "files": set()})
-            entry["files"].add(path.name)
+            entry["files"].add(display_name)
+        if not had_text and package.get("source") is not None:
+            missing.append(package)
 
     ordered_groups = sorted(
         groups.items(),

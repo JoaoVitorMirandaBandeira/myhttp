@@ -64,6 +64,12 @@ pub fn run(
     }
     if outcome.error.is_none() || res.is_some() {
         outcome.env = changes.into_iter().collect();
+    } else {
+        // Um "antes" que falhou não grava nada, mas o valor escrito pode ter ido aos registros.
+        outcome.discarded = changes
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect();
     }
     outcome
 }

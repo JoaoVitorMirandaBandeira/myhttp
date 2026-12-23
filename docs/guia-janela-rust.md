@@ -27,12 +27,12 @@ Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python ne
 
 - Tipos de corpo: **Nenhum**, **raw** (**JSON** ou **Texto**), **x-www-form-urlencoded**, **Multipart** (campos de texto e campos **Arquivo**), **Arquivo** (um arquivo inteiro, pelo caminho) e **GraphQL**.
 - Multipart e Arquivo são salvos e enviados normalmente.
-- Não são salvos nem enviados: **GraphQL** e raw **XML**, **HTML** ou **JavaScript**. A janela recusa a gravação e pede outro formato.
+- Não são salvos nem enviados: **GraphQL** e raw **XML**, **HTML** ou **JavaScript**. A janela recusa a gravação e pede outro formato. (O raw **JavaScript** é um corpo; os scripts da requisição ficam na aba **Scripts**.)
 - Requisição HEAD com corpo ou arquivo é recusada. Troque o corpo para **Nenhum**.
 
 ## Dados falsos
 
-- `{{faker.<chave>}}` funciona onde `{{nome}}` funciona: URL, parâmetros, cabeçalhos, autenticação, corpo, formulário, upload e valor de outra variável. Cada ocorrência gera um valor novo, e cada envio também. A prévia mostra **muda a cada envio**; o exemplo da lista de sugestões é fixo e não é enviado.
+- `{{faker.<chave>}}` funciona onde `{{nome}}` funciona: URL, parâmetros, cabeçalhos, autenticação, corpo, formulário, upload e valor de outra variável. Nos scripts, a mesma chave é `faker.<chave>()`. Cada ocorrência gera um valor novo, e cada envio também. A prévia mostra **muda a cada envio**; o exemplo da lista de sugestões é fixo e não é enviado.
 - Uma variável do usuário com o mesmo nome (`faker.nome`, por exemplo) vence. Chave desconhecida é **Variável não definida**, como qualquer outra.
 - Em corpo JSON, sem aspas, texto sai como string com escape, e número e booleano saem crus. Dentro de aspas sai só o texto, com escape.
 - Na URL, valor com espaço (como cidade ou empresa) é recusado, como qualquer variável com espaço. Use nos parâmetros ou no corpo.
@@ -91,6 +91,86 @@ Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python ne
 
 Lista de chaves e geradores: `crates/myhttp-core/src/faker.rs`, a única fonte para o núcleo e para a janela.
 
+## Scripts
+
+Cada requisição tem a aba **Scripts**, com duas fases: **Antes de enviar** e **Depois da resposta**. O texto é JavaScript em modo estrito, com um formato próprio e pequeno. **Não é compatível com `pm.*`** do Postman. A aba mostra a quantidade de fases com texto, como `Scripts (2)`.
+
+- **Antes de enviar** roda antes de as variáveis serem resolvidas. Pode mudar `req`, valendo só para esse envio, e gravar `env`. Se falhar, nada é enviado nem gravado.
+- **Depois da resposta** roda depois que a resposta chega. `req` e `res` são somente leitura. Se falhar, a resposta continua na tela, e o que ele gravou em `env` antes do erro vale.
+- Com um ambiente escolhido, gravar em `env` vai para ele, e para o arquivo, se o ambiente já foi salvo. Sem ambiente, gravar é erro, com a mensagem **Escolha um ambiente para o script gravar variáveis.**: em **Antes de enviar**, nada é enviado; em **Depois da resposta**, a resposta continua na tela.
+- Se a própria requisição define uma variável, ela vence o ambiente, e o valor gravado pelo script não vale neste envio. A janela avisa.
+
+| Nome | O que faz |
+| --- | --- |
+| `env` | Variáveis em vigor, com o texto cru: `{{x}}` não é resolvido. `env.token` lê (inexistente vira `undefined`), `env.token = v` grava, `delete env.token` remove, `env["nome com espaço"]` e `"token" in env` também funcionam. Número e booleano viram texto; objeto e lista viram JSON. Gravar `undefined`, `null`, `NaN`, função ou texto com `myhttp-secret://` é erro, e o valor anterior fica. |
+| `req` | `method`, `url`, `headers` e `body`, como estão na tela, com `{{x}}` cru. `headers` é objeto sem diferença entre maiúsculas e minúsculas. `body` é objeto quando o corpo é JSON (inclusive com variável sem aspas, como `{"n": {{x}}}`) e texto nos outros casos. Em Multipart, Arquivo e GraphQL, `body` não existe, e usá-lo dá erro. |
+| `res` | Só em **Depois da resposta**. `status`, `headers`, `body` (objeto se for JSON válido, senão texto), `text` (texto cru) e `tempo` (milissegundos). |
+| `teste(nome, condição)` | Registra passou ou falhou pelo valor lógico da condição. Não interrompe o script. |
+| `faker.<chave>()` | As mesmas chaves de `{{faker.<chave>}}`, com o tipo próprio: número e booleano saem como número e booleano. |
+| `console.log(...)` | Registra uma linha; objetos saem como JSON. |
+
+O que o script não muda vai ao envio como estava, byte a byte: cabeçalhos repetidos, inteiros grandes e espaços. Não há acesso a arquivos, processos, rede, módulos, temporizadores nem `await`.
+
+**Exemplos**
+
+Login que grava o token (**Depois da resposta**):
+
+```js
+teste("login deu 200", res.status === 200);
+if (res.body && res.body.token) env.token = res.body.token;
+```
+
+Id e data antes do envio (**Antes de enviar**). `faker.uuid()` é um id novo a cada envio, e `new Date()` é a data e a hora do envio:
+
+```js
+req.headers["X-Correlation-Id"] = faker.uuid();
+req.headers["X-Enviado-Em"] = new Date().toISOString();
+```
+
+Teste de status e de tempo (**Depois da resposta**):
+
+```js
+teste("status 2xx", res.status >= 200 && res.status < 300);
+teste("responde em menos de 1 s", res.tempo < 1000);
+console.log("tempo:", res.tempo, "ms");
+```
+
+**Autocompletar.** Ao digitar `env.`, `req.`, `res.` (só em **Depois da resposta**), `faker.` ou o começo de um nome de topo (`env`, `req`, `res`, `teste`, `faker`, `console.log`), a lista aparece. `env.` mostra as variáveis em vigor, com o valor mascarado quando for segredo. ↑ e ↓ escolhem, **Enter** ou **Tab** aceitam, **Esc** fecha. Não sugere dentro de aspas nem em comentário. Dentro de script, `{{nome}}` é texto comum: escreva `env.nome`.
+
+**Editor.** Números de linha, cores de JavaScript e indentação de 4 espaços. Um editor vazio mostra um exemplo de uma linha.
+
+**Resposta.** Depois de um envio com script, a aba **Scripts** mostra, para cada fase, os testes com ✓ ou ✗, as linhas de `console.log` e os avisos. Um erro aparece com a linha e a fase (`Linha 2: ...`). O rótulo mostra os testes que passaram, como `Scripts (2/3)`, e o texto `erro` quando algum script falhou. Se **Antes de enviar** falha, não há resposta: a mensagem aparece no lugar dela, com o que o script registrou. A aba **Corpo** continua sendo a escolhida depois de cada envio.
+
+**Vindo do Postman**
+
+| Postman | myhttp |
+| --- | --- |
+| `pm.environment.set("x", v)`, `pm.variables.set` | `env.x = v` (no ambiente escolhido) |
+| `pm.environment.get("x")` | `env.x` |
+| `pm.request.headers.add(...)` | `req.headers["X"] = "..."` |
+| `pm.request.url`, `pm.request.method` | `req.url`, `req.method` |
+| `pm.response.code` | `res.status` |
+| `pm.response.json()` | `res.body` |
+| `pm.response.text()` | `res.text` |
+| `pm.response.responseTime` | `res.tempo` |
+| `pm.response.headers.get("X")` | `res.headers["X"]` |
+| `pm.test("nome", () => ...)` | `teste("nome", condição)`: sem função; a condição é avaliada na hora |
+| `pm.expect(x).to.eql(y)` | não existe; escreva `teste("nome", x === y)` |
+| `pm.sendRequest`, `pm.cookies`, `pm.iterationData`, `pm.collectionVariables` | não existem |
+
+Ao importar do Postman, coleções, pastas e requisições entram, mas os **scripts de coleção e de pasta** não: a importação avisa que eles não são importados nem executados. Os scripts de requisição (`prerequest` e `test`) entram nas fases **Antes de enviar** e **Depois da resposta**, **comentados** linha a linha com `//`. Reescreva o script no formato acima antes de usá-lo. Nada é executado ao importar.
+
+**Limites**
+
+- Cada script roda no máximo 5 s e usa até 32 MiB de memória. Até 100 testes e 100 linhas de `console.log` são mostrados; uma linha ou um nome de teste acima de 4096 bytes é cortado.
+- Sem rede, arquivos, processos, módulos ou temporizadores. Promessa pendente é erro: os scripts são síncronos.
+- Em **Multipart**, **Arquivo** e **GraphQL**, não há `req.body`.
+- Número acima de 2^53 em `res.body` perde precisão. Use `res.text`, que é o texto cru.
+- Uma variável guardada no cofre aparece no script como a referência `myhttp-secret://…`, não como o valor.
+- Senha ou token escrito no script fica em texto claro no arquivo, como nos outros campos. A saída de `console.log` e os testes mostram os valores sensíveis conhecidos mascarados.
+- A **Prévia** e **Copiar como cURL** não rodam scripts. O cURL sai sem o que eles mudariam, e a janela avisa.
+- Não há scripts de pasta nem de coleção, nem formatação de JavaScript.
+
 ## Autorização
 
 - Os tipos na aba **Autorização** da requisição, e em **Variáveis e autenticação** de coleções e pastas (menu de contexto da árvore), são **Herdar**, **Sem autenticação**, **Bearer token**, **Basic**, **API key no header** e **API key na URL**. Token, senha e valor ficam mascarados, com **Mostrar** e **Ocultar**.
@@ -116,7 +196,7 @@ Lista de chaves e geradores: `crates/myhttp-core/src/faker.rs`, a única fonte p
 - **Fechar a janela** tenta gravar os rascunhos. Se ainda sobrar alteração sem rascunho (requisição, pasta, coleção, ambiente ou troca de ambiente ativo), a janela avisa uma vez, listando o que se perderia, e fecha no segundo pedido. Editar ou salvar algo no meio faz o aviso voltar. A aba **Rede** e a tela **OAuth 2** ficam fora desse aviso (veja **Limites**).
 - Rascunho de requisição: 2 s depois da última digitação, a aba guarda um rascunho no mesmo arquivo e volta ao reabrir. Salvar a requisição remove o rascunho. Coleções e pastas não têm rascunho.
 - Token, senha ou cabeçalho de autorização digitado e ainda não salvo entra no rascunho como foi digitado, inclusive em linha desativada, e volta ao reabrir. Rascunho gravado por versão anterior, que não guardava esse valor, volta sem ele; ao salvar a aba recuperada sem informá-lo, o valor que já estava no arquivo é mantido. Para apagá-lo, mude o tipo de autenticação ou remova o cabeçalho.
-- O que é salvo sem **Guardar no cofre** fica em texto claro no arquivo (tokens, senhas, valores de ambiente), exceto o valor de **Usar só nesta sessão**, que fica só na memória. Marcar uma variável como secreta só esconde na tela.
+- O que é salvo sem **Guardar no cofre** fica em texto claro no arquivo (tokens, senhas, valores de ambiente e o texto dos scripts), exceto o valor de **Usar só nesta sessão**, que fica só na memória. Marcar uma variável como secreta só esconde na tela.
 - O arquivo é JSON v2, gravado de forma atômica, com permissão `0600` e um `.lock` ao lado. Um arquivo v1 vira v2 no primeiro salvamento, e o original fica como `<arquivo>.v1.bak`. A janela recusa gravar se o arquivo mudou no disco depois de aberto.
 
 ## Histórico
@@ -132,7 +212,7 @@ Lista de chaves e geradores: `crates/myhttp-core/src/faker.rs`, a única fonte p
 
 ## Resposta
 
-- Abas da resposta: **Corpo**, **Cabeçalhos** e **Detalhes** (a troca).
+- Abas da resposta: **Corpo**, **Cabeçalhos** e **Detalhes** (a troca). **Scripts** aparece quando algum script rodou; veja [Scripts](#scripts).
 - No **Corpo**, **Formatado**, **Original** e **Árvore** (só para JSON válido de até 512 KiB) mudam a forma de ver. Texto longo vem em blocos, com **Bloco anterior** e **Próximo bloco**. Corpo binário mostra hexadecimal.
 - **Quebrar linhas** liga e desliga a quebra de linha. **Buscar** abre a busca no corpo. Enter vai à próxima ocorrência; os botões ↑ e ↓ andam pelas ocorrências, e **×** fecha.
 - Quando o texto está cortado, a tela avisa. Em JSON, o Formatado é que é cortado: use **Original** para o texto inteiro. Em texto, a busca cobre só a prévia: use **Salvar corpo…**.
@@ -152,10 +232,12 @@ Lista de chaves e geradores: `crates/myhttp-core/src/faker.rs`, a única fonte p
 ## Importar e exportar
 
 - **Importar…** fica no cabeçalho da seção **Coleções**. Aceita Postman (coleção ou ambiente), Insomnia (exportação JSON v4) e OpenAPI 3.0 ou 3.1, em JSON ou YAML. O YAML do Insomnia é recusado.
+- Scripts importados entram na aba **Scripts** comentados, linha a linha com `//`, e a janela pede a reescrita. Veja [Scripts](#scripts).
 - Antes de gravar, a janela mostra o que entra e pede **Importar** ou **Cancelar**.
 - O que entra vira cópia, numa única gravação. Nada existente é substituído, e o ambiente ativo não muda.
 - Duplicatas: requisições que parecem já existir (mesmo método, URL, pasta e nome) e ambientes com o mesmo nome aparecem desmarcados. Marque cada uma, ou use **Marcar todas** e **Desmarcar todas**. Só as marcadas entram, como cópias.
 - A janela não exporta coleções nem ambientes. Para levar uma requisição para fora, use **Copiar como cURL**.
+- **Copiar como cURL** não roda os scripts da requisição: o comando sai sem o que eles mudariam, e a janela avisa. Veja [Scripts](#scripts).
 - **Copiar como cURL**, no cabeçalho da requisição, copia a requisição como está na tela, mesmo sem salvar, para a área de transferência, com o mesmo preparo do envio: variáveis e referências `myhttp-secret://` resolvidas, autenticação herdada e credenciais reais (`Authorization`, cookie, API key e demais segredos). **O comando copiado contém as credenciais em texto claro**; confira antes de compartilhar. Se faltar variável ou o cofre não responder, nada é copiado e a janela avisa o motivo. Cookies guardados de respostas anteriores não entram no comando. Em **Multipart**, o comando inclui os campos na ordem da tela e usa os caminhos dos arquivos; caminho relativo sai relativo, e a janela avisa que o terminal o resolve pela pasta dele, não pela do app. A janela avisa quando o corpo fica de fora por ser **Multipart** sem campos, **Arquivo** ou **GraphQL**.
 - **Colar cURL**: cole um comando que começa por `curl`, ou por um caminho que termina em `/curl`, como `/usr/bin/curl`, no campo de URL (Ctrl+V). Comentários `#` antes do comando são pulados. Se a aba estiver vazia, ela é preenchida; se não, abre outra aba. As opções `-F` (`--form`) e `--form-string` viram campos **Multipart**; `-F` com `@caminho` vira campo de arquivo. Um campo que o Multipart não representa (sem `=`, com `-` como entrada padrão ou com vários arquivos) é ignorado com aviso, e o aviso também cobre caminho relativo e quebra de linha perdida num valor. Opções desconhecidas são listadas como avisos. Nada é executado nem lido do disco.
 
@@ -183,6 +265,7 @@ Lista de chaves e geradores: `crates/myhttp-core/src/faker.rs`, a única fonte p
 - Fora da tela OAuth 2, segredos novos no cofre só são criados por **Guardar no cofre**.
 - Respostas mostram credenciais como vieram, sem mascarar.
 - Não há exportação de coleções. Corpos GraphQL, raw XML, HTML e JavaScript não são salvos nem enviados.
+- Scripts são de requisição só: não há scripts de pasta nem de coleção. Limites e diferenças do Postman estão em [Scripts](#scripts).
 - Mover o workspace deixa as preferências de rede para trás. Com duas janelas no mesmo workspace, a última gravação dessas preferências vence.
 - Fechar a janela durante um pedido OAuth pode deixar um token no cofre cujos dados não foram gravados no arquivo.
 - Se o cofre não gravar o token ou o segredo do cliente, ele fica só na memória até fechar o myhttp.

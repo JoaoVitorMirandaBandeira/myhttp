@@ -1,6 +1,6 @@
 [package]
 name = "myhttp-desktop-prototype"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
-gpui-kit = { version = "0.12", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "tree-sitter"] }
+gpui-kit = { version = "0.12", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "tree-sitter", "tree-sitter-javascript"] }
 http = "1"
 myhttp-core = { path = "../../crates/myhttp-core" }
 myhttp-script = { path = "../../crates/myhttp-script" }

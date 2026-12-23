@@ -276,6 +276,26 @@ pub fn diagnose_json(
     ))
 }
 
+/// Variáveis sem valor no texto JSON, como `diagnose_json` as aponta, em `{{nome}}`. Quem chama
+/// usa isso para tratar o caso de outro jeito, por exemplo quando um script pode defini-las.
+pub fn missing_json_variables(
+    template: &str,
+    variables: &HashMap<SharedString, SharedString>,
+) -> Vec<String> {
+    if template.trim_matches(JSON_WHITESPACE).is_empty() {
+        return Vec::new();
+    }
+    resolve_json_preview(template, |name| {
+        variables
+            .get_key_value(&SharedString::new(name))
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+    })
+    .map_or_else(
+        |_| Vec::new(),
+        |(_, missing)| missing.into_iter().map(|name| name.to_string()).collect(),
+    )
+}
+
 fn describe_serde_error(err: &serde_json::Error) -> &'static str {
     if err.is_eof() {
         return "fim inesperado do JSON";
@@ -573,6 +593,18 @@ mod tests {
                 "sem posição para {sample}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn lista_as_variaveis_sem_valor_dentro_e_fora_de_aspas() {
+        let vars = HashMap::from([("id".into(), "42".into())]);
+        assert_eq!(
+            missing_json_variables(r#"{"a": "{{nome}}", "b": {{limite}}, "c": {{id}}}"#, &vars),
+            ["{{nome}}", "{{limite}}"]
+        );
+        // Com a variável definida, ou texto vazio, não há nada faltando.
+        assert!(missing_json_variables(r#"{"c": {{id}}}"#, &vars).is_empty());
+        assert!(missing_json_variables("   ", &vars).is_empty());
     }
 
     #[test]

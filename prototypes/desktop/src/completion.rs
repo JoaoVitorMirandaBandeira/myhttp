@@ -1,5 +1,6 @@
 //! Sugestões pequenas para campos de uma linha: variáveis `{{nome}}`, nomes de
-//! cabeçalho e valores comuns de `Accept` e `Content-Type`.
+//! cabeçalho e valores comuns de `Accept` e `Content-Type`. No editor de scripts, o
+//! que `env`, `req`, `res` e `faker` oferecem, em `script`.
 
 use gpui_kit::{
     component::input::{EditorState, Enter, Escape, IndentInline, InputState, MoveDown, MoveUp},
@@ -13,6 +14,8 @@ use crate::{
     store::{NodeRef, Scopes, UsedVariable, new_request},
     theme::*,
 };
+
+mod script;
 
 pub const HEADER_NAMES: [&str; 16] = [
     "Accept",
@@ -302,6 +305,10 @@ pub struct Suggestion {
 enum CompletionKind {
     Variable,
     Text,
+    /// Editor de scripts; `after` diz se é o script de depois da resposta.
+    Script {
+        after: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -654,6 +661,24 @@ impl Workbench {
         }
         let text = target.value(cx);
         let cursor = target.cursor(cx);
+        if let CompletionKind::Script { after } = kind {
+            self.completion.open = None;
+            let (CompletionTarget::Editor(editor), Some(fragment)) =
+                (&target, script::fragment(&text, cursor, after))
+            else {
+                cx.notify();
+                return false;
+            };
+            let (range, inserted) = script::replacement(&text, &fragment, &suggestion.label);
+            let cursor_after = range.start + inserted.len();
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(range.clone(), cx);
+                state.replace(inserted, window, cx);
+                state.set_selected_range(cursor_after..cursor_after, cx);
+            });
+            cx.notify();
+            return true;
+        }
         if kind == CompletionKind::Variable {
             let edit = match &target {
                 CompletionTarget::Input(_) => apply_variable(&text, cursor, &suggestion.label),
@@ -773,6 +798,54 @@ impl Workbench {
         );
     }
 
+    /// Sugestões do editor de scripts: depois de `env.`, `req.`, `res.` e `faker.`, e no começo
+    /// de um nome de topo. Fora de texto e comentário.
+    pub fn completion_script_changed(
+        &mut self,
+        request: usize,
+        after: bool,
+        editor: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, cursor) = {
+            let state = editor.read(cx);
+            (state.value().to_string(), state.cursor())
+        };
+        let suggestions = script::fragment(&text, cursor, after)
+            .map(|fragment| self.script_suggestions(request, &fragment, after, cx))
+            .unwrap_or_default();
+        self.set_completion(
+            CompletionTarget::Editor(editor.clone()),
+            CompletionKind::Script { after },
+            suggestions,
+            cx,
+        );
+    }
+
+    /// Itens do trecho, filtrados pelo que foi digitado. Se o texto já é um item inteiro, a lista
+    /// fecha, como nos nomes de cabeçalho: Enter então quebra a linha.
+    fn script_suggestions(
+        &self,
+        request: usize,
+        fragment: &script::ScriptFragment,
+        after: bool,
+        cx: &App,
+    ) -> Vec<Suggestion> {
+        let items: Vec<Suggestion> = if fragment.scope == script::ScriptScope::Env {
+            self.variable_suggestions(VariableTarget::Request(request), "", cx)
+        } else {
+            script::static_items(fragment.scope, after)
+                .into_iter()
+                .map(|item| Suggestion {
+                    label: item.label,
+                    value: Some(item.detail.to_owned()),
+                    origin: None,
+                })
+                .collect()
+        };
+        script::listed(items, &fragment.query, |item| item.label.as_str())
+    }
+
     pub fn completion_auth_changed(
         &mut self,
         target: TabKey,
@@ -860,7 +933,10 @@ impl Workbench {
             return None;
         }
         let width = px(360.).min((window.viewport_size().width - px(16.)).max(px(200.)));
-        let is_variable = open.kind == CompletionKind::Variable;
+        let is_variable = matches!(
+            open.kind,
+            CompletionKind::Variable | CompletionKind::Script { .. }
+        );
         let gap = px(4.);
         let max_height = px(236.);
         let content_height = px(30. * open.suggestions.len() as f32) + px(12.);

@@ -7,6 +7,13 @@
         Object.defineProperty(globalThis, name, {get: () => value, set: readOnly});
     }
 
+    // Só o tipo do valor recusado: o próprio valor pode ser um segredo.
+    function kindOf(value) {
+        if (value === null) return "null";
+        if (typeof value === "number" && !Number.isFinite(value)) return "um número não finito";
+        return typeof value;
+    }
+
     function protect(value) {
         if (value === null || typeof value !== "object") return value;
         for (const key of Object.keys(value)) value[key] = protect(value[key]);
@@ -20,10 +27,10 @@
         set(target, key, value) {
             if (value == null || typeof value === "function" || typeof value === "symbol" ||
                 (typeof value === "number" && !Number.isFinite(value)))
-                throw new TypeError("Valor inválido para a variável de ambiente.");
+                throw new TypeError(`env.${String(key)} recebeu ${kindOf(value)}. O valor anterior foi mantido.`);
             const str = typeof value === "object" ? stringify(value) : String(value);
             if (str === undefined)
-                throw new TypeError("Não é permitido gravar esse valor no ambiente.");
+                throw new TypeError(`env.${String(key)} recebeu ${kindOf(value)}, que não vira texto. O valor anterior foi mantido.`);
             change(key, str, str === initial[key]);
             target[key] = str;
             return true;

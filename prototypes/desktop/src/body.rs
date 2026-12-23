@@ -13,7 +13,8 @@ use gpui_kit::{
 use crate::{
     Choice, ChoiceState, Workbench, action, choice,
     completion::editor_with_completion,
-    json_format::{apply_format, diagnose_json, format_pasted_json},
+    environments::pending_message,
+    json_format::{apply_format, diagnose_json, format_pasted_json, missing_json_variables},
     pairs::{PairEditor, PairKind},
     store::Form,
     theme::*,
@@ -84,38 +85,45 @@ pub struct BodyDraft {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Editor de código do corpo e dos scripts: indentação de 4 espaços, sem dobras. Os números de
+/// linha são opcionais; o corpo não os mostra.
+pub fn code_editor(
+    value: &str,
+    hint: &str,
+    language: &'static str,
+    line_numbers: bool,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Entity<EditorState> {
+    cx.new(|cx| {
+        EditorState::new(window, cx)
+            .language(language)
+            .tab_size(TabSize {
+                tab_size: 4,
+                hard_tabs: false,
+            })
+            .line_number(line_numbers)
+            .folding(false)
+            .indent_guides(false)
+            .active_line_only_when_focused(true)
+            .placeholder(hint)
+            .default_value(value.to_owned())
+    })
+}
+
 impl BodyDraft {
     pub fn new(id: usize, loaded: &Form, window: &mut Window, cx: &mut Context<Workbench>) -> Self {
-        let code_editor = |value: &str,
-                           hint,
-                           language: &'static str,
-                           window: &mut Window,
-                           cx: &mut Context<Workbench>| {
-            cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language(language)
-                    .tab_size(TabSize {
-                        tab_size: 4,
-                        hard_tabs: false,
-                    })
-                    .line_number(false)
-                    .folding(false)
-                    .indent_guides(false)
-                    .active_line_only_when_focused(true)
-                    .placeholder(hint)
-                    .default_value(value.to_owned())
-            })
-        };
         let raw_format = loaded.raw_format;
         let raw = code_editor(
             &loaded.raw,
             FORMATS[raw_format].3,
             FORMATS[raw_format].1,
+            false,
             window,
             cx,
         );
-        let gql_query = code_editor("", "", "graphql", window, cx);
-        let gql_variables = code_editor("{}", "", "json", window, cx);
+        let gql_query = code_editor("", "", "graphql", false, window, cx);
+        let gql_variables = code_editor("{}", "", "json", false, window, cx);
         let raw_select = choice(&FORMATS.map(|format| format.0), raw_format, window, cx);
         let mut subscriptions = vec![
             cx.subscribe_in(
@@ -373,24 +381,47 @@ impl Workbench {
                 .child("Esta requisição não envia corpo."),
             BodyKind::FormData => body.multipart.render(&variables, window, cx),
             BodyKind::UrlEncoded => body.urlencoded.render(window, cx),
-            BodyKind::Raw => div()
-                .flex()
-                .flex_col()
-                .flex_grow(1.)
-                .flex_shrink_0()
-                .child(code_box("Corpo raw", &body.raw, body.raw_format == 0, cx))
-                .when_some(
-                    (body.raw_format == 0)
-                        .then(|| body.raw_format_error.clone())
-                        .flatten(),
-                    |area, err| area.child(validation_error(err)),
-                )
-                .when_some(
-                    (body.raw_format == 0)
-                        .then(|| validation(&body.raw, "JSON"))
-                        .flatten(),
-                    |area, err| area.child(validation_error(err)),
-                ),
+            BodyKind::Raw => {
+                // Com script de antes, variável sem valor no JSON pode vir dele: o aviso fica neutro
+                // e a análise de sintaxe espera, porque ela só se faz com as variáveis definidas.
+                let pending = if body.raw_format == 0
+                    && !self.drafts[request]
+                        .script_before
+                        .read(cx)
+                        .value()
+                        .is_empty()
+                {
+                    missing_json_variables(&body.raw.read(cx).value(), &user_variables)
+                } else {
+                    Vec::new()
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .child(code_box("Corpo raw", &body.raw, body.raw_format == 0, cx))
+                    .when_some(
+                        (body.raw_format == 0)
+                            .then(|| body.raw_format_error.clone())
+                            .flatten(),
+                        |area, err| area.child(validation_error(err)),
+                    )
+                    .when_some(
+                        (body.raw_format == 0 && pending.is_empty())
+                            .then(|| validation(&body.raw, "JSON"))
+                            .flatten(),
+                        |area, err| area.child(validation_error(err)),
+                    )
+                    .when(!pending.is_empty(), |area| {
+                        area.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(pending_message(&pending)),
+                        )
+                    })
+            }
             BodyKind::GraphQl => div()
                 .flex()
                 .flex_col()
@@ -506,9 +537,25 @@ fn code_box(
     format_paste: bool,
     cx: &Context<Workbench>,
 ) -> Div {
+    code_field(label, state, format_paste, false, cx)
+}
+
+/// O campo de `code_box`, com os números de linha quando `line_numbers` for verdadeiro.
+pub fn code_field(
+    label: &'static str,
+    state: &Entity<EditorState>,
+    format_paste: bool,
+    line_numbers: bool,
+    cx: &Context<Workbench>,
+) -> Div {
+    let gutter = if line_numbers {
+        GutterStyle::default()
+    } else {
+        GutterStyle::default().with_gap(px(0.))
+    };
     let mut input = Editor::new(state)
         .appearance(false)
-        .gutter_style(GutterStyle::default().with_gap(px(0.)))
+        .gutter_style(gutter)
         .h(relative(1.))
         .w_full()
         .font_family(MONO)

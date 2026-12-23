@@ -22,6 +22,8 @@ mod response_model;
 mod response_select;
 mod response_view;
 mod scope_tab;
+mod script_results;
+mod script_tab;
 mod session;
 mod store;
 mod theme;
@@ -33,7 +35,7 @@ use std::{borrow::Cow, fmt, sync::Arc};
 use auth::AuthInputs;
 use body::{BodyDraft, BodyKind};
 use dialog::{Dialog, NameTarget};
-use environments::{Environment, EnvironmentPopup, resolve};
+use environments::{Environment, EnvironmentPopup, pending_message, resolve};
 use gpui_kit::{
     assets::IconName,
     component::{Icon, status_bar::StatusBar},
@@ -42,7 +44,9 @@ use gpui_kit::{
     base::Button,
     component::{
         IndexPath, TITLE_BAR_HEIGHT, TitleBar,
-        input::{Escape as InputEscape, Input, InputEvent, InputState, Paste as InputPaste},
+        input::{
+            EditorState, Escape as InputEscape, Input, InputEvent, InputState, Paste as InputPaste,
+        },
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         select::{Select, SelectEvent, SelectItem, SelectState},
         tooltip::Tooltip,
@@ -116,15 +120,18 @@ enum RequestTab {
     Auth,
     Headers,
     Body,
+    Scripts,
     Preview,
 }
 
 impl RequestTab {
-    const ALL: [Self; 5] = [
+    // A ordem é a dos índices de `stacked_panels`; mudar uma muda a outra.
+    const ALL: [Self; 6] = [
         Self::Params,
         Self::Auth,
         Self::Headers,
         Self::Body,
+        Self::Scripts,
         Self::Preview,
     ];
 
@@ -134,6 +141,7 @@ impl RequestTab {
             Self::Auth => "Autorização",
             Self::Headers => "Cabeçalhos",
             Self::Body => "Corpo",
+            Self::Scripts => "Scripts",
             Self::Preview => "Prévia",
         }
     }
@@ -346,11 +354,16 @@ struct Draft {
     parameters: PairEditor,
     headers: PairEditor,
     body: BodyDraft,
-    /// Scripts carregados do arquivo. Ainda não há editor: voltam em `form` sem mudança.
-    script_before: String,
-    script_after: String,
+    /// Um editor por fase do script. O texto deles é o que `form` leva ao rascunho e ao arquivo.
+    script_before: Entity<EditorState>,
+    script_after: Entity<EditorState>,
+    /// Fase que a aba Scripts mostra.
+    script_phase: store::Phase,
+    _script_subscriptions: Vec<Subscription>,
     /// Resultado dos scripts do último envio; fica mesmo quando a resposta não chega.
     scripts: store::ScriptRun,
+    /// Identifica os textos selecionáveis dos scripts neste envio, como o serial da resposta.
+    scripts_serial: u64,
     request_tab: RequestTab,
     response_tab: ResponseTab,
     response_view: ResponseView,
@@ -427,6 +440,12 @@ impl Draft {
         );
         let parameters = PairEditor::new(index, PairKind::Params, &form.params, window, cx);
         let body = BodyDraft::new(index, &form, window, cx);
+        let script_before =
+            script_tab::editor(&form.script_before, script_tab::BEFORE_HINT, window, cx);
+        let script_after =
+            script_tab::editor(&form.script_after, script_tab::AFTER_HINT, window, cx);
+        let script_subscriptions =
+            script_tab::subscribe(index, &script_before, &script_after, window, cx);
         let edit_subscriptions = vec![
             cx.subscribe_in(
                 &method_select,
@@ -494,9 +513,12 @@ impl Draft {
             parameters,
             headers: PairEditor::new(index, PairKind::Headers, &form.headers, window, cx),
             body,
-            script_before: form.script_before.clone(),
-            script_after: form.script_after.clone(),
+            script_before,
+            script_after,
+            script_phase: store::Phase::Before,
+            _script_subscriptions: script_subscriptions,
             scripts: store::ScriptRun::default(),
+            scripts_serial: response_view::next_serial(),
             request_tab: RequestTab::Params,
             response_tab: ResponseTab::Body,
             response_view: ResponseView::Pretty,
@@ -541,8 +563,8 @@ impl Draft {
             token: auth.token,
             auth_name: auth.name,
             auth_value: auth.value,
-            script_before: self.script_before.clone(),
-            script_after: self.script_after.clone(),
+            script_before: self.script_before.read(cx).value().to_string(),
+            script_after: self.script_after.read(cx).value().to_string(),
         })
     }
 }
@@ -1713,6 +1735,8 @@ impl Workbench {
         let url = draft.url.read(cx).value();
         let resolved = resolve(&url, &self.effective_values(request_id, cx));
         let missing = resolved.missing;
+        // Com script de antes, a variável sem valor pode ser definida por ele: o aviso é neutro.
+        let before_script = !draft.script_before.read(cx).value().is_empty();
         let styled_url = !resolved.references.is_empty()
             && !draft.url.read(cx).focus_handle(cx).is_focused(window);
         let mut end = 0;
@@ -2030,17 +2054,25 @@ impl Workbench {
                 )
             })
             .when(!missing.is_empty(), |bar| {
+                let (text, color) = if before_script {
+                    (pending_message(&missing), TEXT_MUTED)
+                } else {
+                    (
+                        format!(
+                            "Sem valor para a URL (ambiente \"{}\"): {}",
+                            self.environment_name(cx),
+                            missing.join(", ")
+                        ),
+                        DANGER,
+                    )
+                };
                 bar.child(
                     div()
                         .mx_5()
                         .mb(px(10.))
                         .text_size(px(12.))
-                        .text_color(rgb(DANGER))
-                        .child(format!(
-                            "Sem valor para a URL (ambiente \"{}\"): {}",
-                            self.environment_name(cx),
-                            missing.join(", ")
-                        )),
+                        .text_color(rgb(color))
+                        .child(text),
                 )
             })
     }
@@ -2130,6 +2162,7 @@ impl Workbench {
                 let count = match tab {
                     RequestTab::Params => draft.parameters.count(cx),
                     RequestTab::Headers => draft.headers.count(cx),
+                    RequestTab::Scripts => draft.script_count(cx),
                     _ => 0,
                 };
                 tab_button(
@@ -2164,12 +2197,16 @@ impl Workbench {
             RequestTab::Headers => draft.headers.render(window, cx),
             RequestTab::Auth => self.authorization(cx),
             RequestTab::Body => self.body_editor(window, cx),
+            RequestTab::Scripts => {
+                self.scripts_editor(self.current_request().expect("aba de requisição"), cx)
+            }
             RequestTab::Preview => {
                 self.preview_panel(self.current_request().expect("aba de requisição"), cx)
             }
         };
-        // Raw e GraphQL esticam o campo até o fim do painel; as outras abas seguem em bloco.
-        let fills = draft.request_tab == RequestTab::Body && draft.body.fills_height();
+        // Raw, GraphQL e Scripts esticam o campo até o fim do painel; as outras abas seguem em bloco.
+        let fills = (draft.request_tab == RequestTab::Body && draft.body.fills_height())
+            || draft.request_tab == RequestTab::Scripts;
         panel().child(strip).child(
             div()
                 .id("request-editor")
@@ -2271,6 +2308,7 @@ impl Render for Workbench {
                     RequestTab::Headers => self.drafts[id].headers.preferred_height(),
                     RequestTab::Auth => 230.,
                     RequestTab::Body => self.drafts[id].body.preferred_height(),
+                    RequestTab::Scripts => 250.,
                     RequestTab::Preview => 260.,
                 };
                 let initial = px(desired).min(max_request);
