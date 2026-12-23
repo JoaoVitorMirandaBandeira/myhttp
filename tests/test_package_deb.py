@@ -11,6 +11,7 @@ from tools.package_deb import (
     DESKTOP_ENTRY,
     MANIFEST,
     ROOT,
+    _license_files,
     build_package,
     control,
     debian_version,
@@ -318,6 +319,106 @@ class LicenseTextTests(unittest.TestCase):
                 render_license_texts(license_metadata(root, [package]))
             self.assertIn("binario", str(context.exception))
             self.assertIn("LICENSE", str(context.exception))
+
+    def test_includes_embedded_subfolder_license_with_relative_name(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "rquickjs-sys", "0.15.0")
+            crate_dir = root / "rquickjs-sys"
+            (crate_dir / "LICENSE").write_text("Licença do wrapper.\n", encoding="utf-8")
+            (crate_dir / "quickjs").mkdir()
+            (crate_dir / "quickjs" / "LICENSE").write_text(
+                "Copyright (c) 2017-2026 Fabrice Bellard\n", encoding="utf-8"
+            )
+            (crate_dir / "quickjs" / "profundo").mkdir()
+            (crate_dir / "quickjs" / "profundo" / "LICENSE").write_text(
+                "Não deve entrar.\n", encoding="utf-8"
+            )
+            (crate_dir / "duplicada").mkdir()
+            (crate_dir / "duplicada" / "LICENSE").write_text(
+                "Licença do wrapper.\n", encoding="utf-8"
+            )
+
+            text = render_license_texts(license_metadata(root, [package]))
+            self.assertIn("- `rquickjs-sys` 0.15.0 (`quickjs/LICENSE`)", text)
+            self.assertIn("Copyright (c) 2017-2026 Fabrice Bellard", text)
+            self.assertIn("- `rquickjs-sys` 0.15.0 (`LICENSE`, `duplicada/LICENSE`)", text)
+            self.assertEqual(text.count("Licença do wrapper."), 1)
+            self.assertNotIn("Não deve entrar.", text)
+            self.assertNotIn(str(root), text)
+
+    def test_ignores_excluded_subfolders_and_symlinks(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "embutido")
+            crate_dir = root / "embutido"
+            for folder in ("target", "tests", "examples", "benches"):
+                (crate_dir / folder).mkdir()
+                (crate_dir / folder / "LICENSE").write_text(
+                    f"Ignorado em {folder}.\n", encoding="utf-8"
+                )
+            (crate_dir / "quickjs").mkdir()
+            real_license = crate_dir / "quickjs" / "LICENSE"
+            real_license.write_text("Licença do QuickJS.\n", encoding="utf-8")
+            (crate_dir / "atalho").symlink_to(crate_dir / "quickjs")
+            (crate_dir / "linkado").mkdir()
+            (crate_dir / "linkado" / "LICENSE").symlink_to(real_license)
+            fora = root / "fora.txt"
+            fora.write_text("Fora do crate.\n", encoding="utf-8")
+            (crate_dir / "linkado" / "COPYING").symlink_to(fora)
+
+            text = render_license_texts(license_metadata(root, [package]))
+            self.assertIn("`quickjs/LICENSE`", text)
+            self.assertIn("Licença do QuickJS.", text)
+            for folder in ("target", "tests", "examples", "benches"):
+                self.assertNotIn(f"Ignorado em {folder}.", text)
+            self.assertNotIn("atalho/LICENSE", text)
+            self.assertNotIn("linkado/LICENSE", text)
+            self.assertNotIn("Fora do crate.", text)
+
+    def test_embedded_subfolder_order_is_stable(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "multi")
+            crate_dir = root / "multi"
+            for folder in ("zeta", "quickjs", "alfa"):
+                (crate_dir / folder).mkdir()
+                (crate_dir / folder / "LICENSE").write_text(
+                    f"Texto de {folder}.\n", encoding="utf-8"
+                )
+
+            files = _license_files(package)
+            relative = [path.relative_to(crate_dir).as_posix() for path in files]
+            self.assertEqual(relative, ["alfa/LICENSE", "quickjs/LICENSE", "zeta/LICENSE"])
+
+            second = crate_with_manifest(root, "outro")
+            (root / "outro" / "LICENSE").write_text("Texto de outro.\n", encoding="utf-8")
+            normal = render_license_texts(license_metadata(root, [package, second]))
+            reversed_order = render_license_texts(license_metadata(root, [second, package]))
+            self.assertEqual(normal, reversed_order)
+            self.assertLess(normal.index("`alfa/LICENSE`"), normal.index("`quickjs/LICENSE`"))
+            self.assertLess(normal.index("`quickjs/LICENSE`"), normal.index("`zeta/LICENSE`"))
+
+    def test_non_utf8_in_subfolder_does_not_break_packaging(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            legado = crate_with_manifest(root, "legado")
+            (root / "legado" / "clib").mkdir()
+            (root / "legado" / "clib" / "LICENSE").write_bytes(
+                b"Copyright \xa9 2020 Autor.\n"
+            )
+            binario = crate_with_manifest(root, "so-binario")
+            (root / "so-binario" / "assets").mkdir()
+            (root / "so-binario" / "assets" / "LICENSE.png").write_bytes(
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+            )
+            (root / "so-binario" / "assets" / "NOTICE").write_bytes(b"\xff\xfe")
+
+            text = render_license_texts(license_metadata(root, [legado, binario]))
+            self.assertIn("- `legado` 1.0.0 (`clib/LICENSE`)", text)
+            self.assertIn("Copyright © 2020 Autor.", text)
+            self.assertNotIn("IHDR", text)
+            self.assertIn("- `so-binario` 1.0.0 — licença declarada: MIT", text)
 
 
 @unittest.skipUnless(which("dpkg-deb"), "dpkg-deb ausente")
