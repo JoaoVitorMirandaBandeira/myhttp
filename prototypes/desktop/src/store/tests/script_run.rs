@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fs,
     time::{Duration, SystemTime},
 };
@@ -1053,4 +1053,193 @@ fn segredo_copiado_para_a_url_pelo_script_nao_vai_para_o_historico() {
 
     let written = fs::read_to_string(&path).unwrap();
     assert!(!written.contains(SECRET), "{written}");
+}
+
+/// Tela com uma variável secreta, com o valor dado de partida.
+fn screen_with_secret(store: &Store, slot: usize, name: &str, value: &str) -> Screen {
+    let mut screen = screen_of(store, slot);
+    screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .push(crate::store::Variable {
+            name: name.into(),
+            value: value.into(),
+            enabled: true,
+            secret: true,
+        });
+    screen
+}
+
+#[test]
+fn intermediario_secreto_sobrescrito_nao_aparece_nos_registros_antes_nem_depois() {
+    const MIDDLE: &str = "intermediario-secreto-88";
+    let dir = TempDir::new();
+    write(&dir.file(), &document_with_token());
+    let store = open(&dir.file());
+    let login = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let screen = screen_with_secret(&store, 0, "codigo", "");
+    let script = format!(
+        "env.codigo = '{MIDDLE}';\nconst copia = env.codigo;\nenv.codigo = 'final';\n\
+         console.log('copia ' + copia);\nteste('nome ' + copia, false);"
+    );
+
+    let result = before(&store, &login, &screen, &script);
+    assert!(
+        result.report.failure.is_none(),
+        "{:?}",
+        result.report.failure
+    );
+    assert!(result.report.logs[0].starts_with("copia "));
+    assert!(
+        !result.report.logs[0].contains(MIDDLE),
+        "{:?}",
+        result.report.logs
+    );
+    assert!(!result.report.tests[0].name.contains(MIDDLE));
+    assert_eq!(
+        result.changes,
+        [("codigo".to_owned(), Some("final".to_owned()))]
+    );
+    assert!(result.secrets.contains(&MIDDLE.to_owned()));
+
+    let result = after(&store, &login, &screen, &script);
+    assert!(
+        !result.report.logs[0].contains(MIDDLE),
+        "{:?}",
+        result.report.logs
+    );
+    assert!(!result.report.tests[0].name.contains(MIDDLE));
+    assert_eq!(
+        result.changes,
+        [("codigo".to_owned(), Some("final".to_owned()))]
+    );
+    assert!(result.secrets.contains(&MIDDLE.to_owned()));
+
+    // Antes que falha: a mensagem de erro cita o intermediário, e nada é gravado.
+    let result = before(
+        &store,
+        &login,
+        &screen,
+        &format!(
+            "env.codigo = '{MIDDLE}';\nconst copia = env.codigo;\nenv.codigo = 'final';\nthrow new Error('falhou com ' + copia);"
+        ),
+    );
+    let failure = result.report.failure.expect("o script falhou");
+    assert!(!failure.message.contains(MIDDLE), "{}", failure.message);
+    assert!(result.changes.is_empty());
+    assert!(result.secrets.contains(&MIDDLE.to_owned()));
+}
+
+#[test]
+fn intermediario_restaurado_ou_apagado_fica_so_na_mascara() {
+    const MIDDLE: &str = "restaurado-secreto-99";
+    let dir = TempDir::new();
+    write(&dir.file(), &document_with_token());
+    let store = open(&dir.file());
+    let login = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let screen = screen_with_secret(&store, 0, "codigo", "original");
+
+    // Restaurado ao valor de partida: não há mudança, e o intermediário sai dos registros.
+    let result = before(
+        &store,
+        &login,
+        &screen,
+        &format!(
+            "env.codigo = '{MIDDLE}';\nconst copia = env.codigo;\nenv.codigo = 'original';\nconsole.log('copia ' + copia);"
+        ),
+    );
+    assert!(
+        result.report.failure.is_none(),
+        "{:?}",
+        result.report.failure
+    );
+    assert!(result.changes.is_empty(), "{:?}", result.changes);
+    assert!(
+        !result.report.logs[0].contains(MIDDLE),
+        "{:?}",
+        result.report.logs
+    );
+    assert!(result.secrets.contains(&MIDDLE.to_owned()));
+
+    // Apagado: a remoção vale, e o intermediário também fica só na máscara.
+    let result = after(
+        &store,
+        &login,
+        &screen,
+        &format!(
+            "env.codigo = '{MIDDLE}';\nconst copia = env.codigo;\ndelete env.codigo;\nconsole.log('copia ' + copia);"
+        ),
+    );
+    assert_eq!(result.changes, [("codigo".to_owned(), None)]);
+    assert!(
+        !result.report.logs[0].contains(MIDDLE),
+        "{:?}",
+        result.report.logs
+    );
+    assert!(result.secrets.contains(&MIDDLE.to_owned()));
+}
+
+#[test]
+fn intermediario_que_e_prefixo_do_valor_final_nao_deixa_sufixo_visivel() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document_with_token());
+    let store = open(&dir.file());
+    let login = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let screen = screen_with_secret(&store, 0, "codigo", "");
+
+    // 'abc' é prefixo de 'abcdef'. Se a máscara trocasse o curto primeiro, 'def' ficaria à vista.
+    let result = before(
+        &store,
+        &login,
+        &screen,
+        "env.codigo = 'abc';\nenv.codigo += 'def';\nconsole.log('valor ' + env.codigo);",
+    );
+    let log = &result.report.logs[0];
+    assert!(!log.contains("abc") && !log.contains("def"), "{log}");
+}
+
+#[test]
+fn intermediario_do_cofre_nao_chega_ao_cofre() {
+    const MIDDLE: &str = "intermediario-do-cofre-11";
+    const LAST: &str = "final-do-cofre-12";
+    let dir = TempDir::new();
+    let resolver = session_resolver();
+    let (document, reference) = document_with_session_token(&resolver);
+    write(&dir.file(), &document);
+    let store = open(&dir.file());
+    let login = edit(Some((0, 0)), form_at(&store, 0, 0));
+    let plan = store.script_plan(&login, &screen_of(&store, 0)).unwrap();
+
+    let script = format!(
+        "env.token = '{MIDDLE}';\nconst copia = env.token;\nenv.token = '{LAST}';\nconsole.log('copia ' + copia);"
+    );
+    let written = RefCell::new(Vec::new());
+    let result = run_script_with(
+        ScriptJob::new(Phase::Before, script, plan, true, CancelHandle::new()),
+        |_, _, value| {
+            written.borrow_mut().push(value.to_owned());
+            save_session_in(&resolver, value).map_err(|error| error.message)
+        },
+    );
+    assert!(
+        result.report.failure.is_none(),
+        "{:?}",
+        result.report.failure
+    );
+    // Só o valor final vai ao cofre; o intermediário nunca é gravado.
+    assert_eq!(*written.borrow(), [LAST.to_owned()]);
+    let [(name, Some(new_reference))] = result.changes.as_slice() else {
+        panic!("uma mudança: {:?}", result.changes);
+    };
+    assert_eq!(name, "token");
+    assert!(from_session(new_reference), "{new_reference}");
+    assert_ne!(new_reference, &reference);
+    assert!(
+        !result.report.logs[0].contains(MIDDLE),
+        "{:?}",
+        result.report.logs
+    );
+    assert!(result.secrets.contains(&MIDDLE.to_owned()));
 }

@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
     time::Instant,
 };
@@ -16,6 +16,10 @@ use crate::{Body, Hooks, Limits, Outcome, ScriptError, ScriptRequest, ScriptResp
 #[derive(Default)]
 struct Output {
     changes: BTreeMap<String, Option<String>>,
+    /// Valores gravados e depois sobrescritos, restaurados ou apagados. Não são mudanças.
+    discarded: BTreeSet<(String, String)>,
+    /// Bytes das mudanças pendentes e dos descartados, somados. Um valor descartado continua
+    /// contando até o fim do script, para que o limite de memória valha também para ele.
     bytes: usize,
     outcome: Outcome,
 }
@@ -55,6 +59,7 @@ pub fn run(
     let result = execute(script, env, req, res, limits, hooks, output.clone());
     let Output {
         changes,
+        discarded,
         mut outcome,
         ..
     } = output.take();
@@ -62,15 +67,18 @@ pub fn run(
         Ok(request) => outcome.request = request,
         Err(error) => outcome.error = Some(error),
     }
+    let mut discarded: Vec<(String, String)> = discarded.into_iter().collect();
     if outcome.error.is_none() || res.is_some() {
         outcome.env = changes.into_iter().collect();
     } else {
         // Um "antes" que falhou não grava nada, mas o valor escrito pode ter ido aos registros.
-        outcome.discarded = changes
-            .into_iter()
-            .filter_map(|(name, value)| Some((name, value?)))
-            .collect();
+        discarded.extend(
+            changes
+                .into_iter()
+                .filter_map(|(name, value)| Some((name, value?))),
+        );
     }
+    outcome.discarded = discarded;
     outcome
 }
 
@@ -225,16 +233,40 @@ fn install<'js>(
                 ));
             }
             let mut out = output.borrow_mut();
-            let previous = out
+            // Bytes da mudança pendente de mesmo nome, que este ajuste troca ou apaga.
+            let pending = out
                 .changes
                 .get(&key)
                 .map_or(0, |v| key.len() + v.as_ref().map_or(0, String::len));
-            if restored {
-                out.changes.remove(&key);
-                out.bytes -= previous;
-                return Ok(());
+            // O valor que este ajuste substitui ou remove vira descartado, para a máscara. Vazio
+            // ou igual ao novo não precisa de máscara.
+            let replaced = out
+                .changes
+                .get(&key)
+                .cloned()
+                .flatten()
+                .filter(|old| !old.is_empty() && value.as_deref() != Some(old.as_str()));
+            let discard = replaced.map(|old| (key.clone(), old));
+            // Um par já descartado antes não conta de novo.
+            let discard_new = discard
+                .as_ref()
+                .is_some_and(|pair| !out.discarded.contains(pair));
+            // Se o valor vira descartado, seus bytes continuam contados; senão saem da conta.
+            let kept = if discard_new { 0 } else { pending };
+            let pending_new = if restored {
+                0
+            } else {
+                key.len() + value.as_ref().map_or(0, String::len)
+            };
+            let bytes = out.bytes - kept + pending_new;
+            // Os dois limites são checados antes de qualquer alteração: quando estouram, o script
+            // falha com o valor anterior intacto e nenhum valor **já gravado** fica sem máscara.
+            if discard_new && out.discarded.len() >= limits.max_discarded {
+                return Err(Exception::throw_message(
+                    &ctx,
+                    "Limite de valores intermediários excedido.",
+                ));
             }
-            let bytes = out.bytes - previous + key.len() + value.as_ref().map_or(0, String::len);
             if bytes > limits.memory_bytes {
                 return Err(Exception::throw_message(
                     &ctx,
@@ -242,7 +274,14 @@ fn install<'js>(
                 ));
             }
             out.bytes = bytes;
-            out.changes.insert(key, value);
+            if let Some(pair) = discard.filter(|_| discard_new) {
+                out.discarded.insert(pair);
+            }
+            if restored {
+                out.changes.remove(&key);
+            } else {
+                out.changes.insert(key, value);
+            }
             Ok(())
         },
     )?;
