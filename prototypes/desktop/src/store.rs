@@ -15,6 +15,7 @@ use crate::{HttpMethod, body::BodyKind, demo::EXAMPLES};
 
 mod curl;
 mod drafts;
+pub mod export;
 mod history;
 mod import;
 mod oauth;
@@ -29,7 +30,7 @@ pub use drafts::{DraftState, Edit, new_id};
 pub use history::{
     Dispatch, Listing, Recording, Snapshot, environment_warning, load_history, prune_history,
 };
-pub use import::{Import, Summary, read_import};
+pub use import::{Import, Summary, read_import, read_import_folder};
 pub use oauth::{FlowKind, Profile};
 pub use preview::{
     EffectiveAuth, GraphQlPreview, Inspected, MASK, Scopes, Screen, UsedVariable, fake_examples,

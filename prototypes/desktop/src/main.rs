@@ -6,6 +6,7 @@ mod curl;
 mod demo;
 mod dialog;
 mod environments;
+mod export;
 mod history;
 mod import;
 mod inspection;
@@ -684,6 +685,12 @@ struct Workbench {
     autosave: Option<Task<()>>,
     /// Escolha e leitura do arquivo a importar.
     importing: Option<Task<()>>,
+    /// Uma exportação está sendo preparada ou gravada; outra só começa depois.
+    export_busy: bool,
+    /// Resultado da última exportação feita, mostrado no rodapé.
+    export_notice: Option<String>,
+    /// Falha da última exportação; sai com a faixa de erros, e não com a de salvamento.
+    export_error: Option<String>,
     /// Falha ao guardar os rascunhos; fica até uma gravação dar certo ou até ser dispensada.
     draft_error: Option<String>,
     /// O erro de abertura do arquivo saiu da faixa com o `×`; ele continua bloqueando o
@@ -791,6 +798,9 @@ impl Workbench {
             return_focus: None,
             autosave: None,
             importing: None,
+            export_busy: false,
+            export_notice: None,
+            export_error: None,
             draft_error: None,
             load_error_hidden: false,
             close_warning: CloseWarning::default(),
@@ -1065,6 +1075,7 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    .min_w_0()
                     .text_color(rgb(color))
                     .child(dot(6., color))
                     .child(status)
@@ -1073,6 +1084,15 @@ impl Workbench {
                             div()
                                 .text_color(rgb(WARNING))
                                 .child("· Ambiente ativo não salvo (Ctrl+S)"),
+                        )
+                    })
+                    .when_some(self.export_notice.clone(), |line, notice| {
+                        line.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(TEXT_SECONDARY))
+                                .child(format!("· {notice}")),
                         )
                     }),
             )
@@ -1180,34 +1200,22 @@ impl Workbench {
                             .child(self.section.title()),
                     )
                     .when(self.section == Section::Collections, |heading| {
-                        heading
-                            .child(
-                                action("import")
-                                    .h(px(28.))
-                                    .px_2()
-                                    .text_size(px(12.))
-                                    .child("Importar…")
-                                    .accessibility_label("Importar coleções e ambientes")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pick_import(window, cx);
-                                    })),
-                            )
-                            .child(
-                                action("add-collection")
-                                    .h(px(28.))
-                                    .px_2()
-                                    .text_size(px(12.))
-                                    .child("+ Coleção")
-                                    .accessibility_label("Nova coleção")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.ask_name(
-                                            NameTarget::NewCollection,
-                                            "Nova coleção",
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
+                        heading.child(
+                            action("add-collection")
+                                .h(px(28.))
+                                .px_2()
+                                .text_size(px(12.))
+                                .child("+ Coleção")
+                                .accessibility_label("Nova coleção")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.ask_name(
+                                        NameTarget::NewCollection,
+                                        "Nova coleção",
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
                     })
                     .when(can_add, |heading| {
                         let collections = self.section == Section::Collections;
@@ -1231,6 +1239,9 @@ impl Workbench {
                         )
                     }),
             )
+            .when(self.section == Section::Collections, |sidebar| {
+                sidebar.child(self.transfer_row(cx))
+            })
             .child(if self.section == Section::Collections {
                 self.collection_tree(cx).into_any_element()
             } else {
@@ -1642,6 +1653,7 @@ impl Workbench {
             .or_else(|| self.store.load_error().filter(|_| !self.load_error_hidden))
             .into_iter()
             .chain(self.draft_error.as_deref())
+            .chain(self.export_error.as_deref())
             .chain(self.history.error())
             .collect()
     }
@@ -1651,6 +1663,7 @@ impl Workbench {
     fn dismiss_errors(&mut self, cx: &mut Context<Self>) {
         self.save_error = None;
         self.draft_error = None;
+        self.export_error = None;
         self.history.dismiss_error();
         self.load_error_hidden = true;
         // Sem a faixa, o próximo fechamento volta a segurar e avisar.

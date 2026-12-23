@@ -114,6 +114,40 @@ impl Summary {
     }
 }
 
+impl Import {
+    /// Coleções e ambientes de uma pasta exportada, como itens de importação.
+    fn from_workspace(workspace: Workspace) -> Self {
+        let mut warnings = Vec::new();
+        if !workspace.extra.is_empty() {
+            // Os perfis OAuth e outras configurações do arquivo não são cópias, então ficam de fora.
+            let keys: Vec<&str> = workspace.extra.keys().map(String::as_str).collect();
+            warnings.push(format!(
+                "Configurações do arquivo não entram na importação: {}.",
+                keys.join(", ")
+            ));
+        }
+        let items = workspace
+            .collections
+            .into_iter()
+            .map(ImportedItem::Collection)
+            .chain(
+                workspace
+                    .environments
+                    .into_iter()
+                    .map(ImportedItem::Environment),
+            )
+            .collect();
+        Self { items, warnings }
+    }
+}
+
+/// Lê uma pasta exportada pelo Git. Pode demorar: não chame na thread da interface.
+pub fn read_import_folder(path: &Path) -> Result<Import, String> {
+    let source = super::export::import_source(path);
+    let workspace = Workspace::import_files(&source).map_err(|error| error.to_string())?;
+    Ok(Import::from_workspace(workspace))
+}
+
 /// Lê e interpreta o arquivo. Pode demorar: não chame na thread da interface.
 pub fn read_import(path: &Path) -> Result<Import, String> {
     let mut data = Vec::new();

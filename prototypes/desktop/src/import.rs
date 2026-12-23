@@ -46,12 +46,12 @@ pub fn stops(answers: usize, duplicates: usize) -> usize {
 }
 
 impl Workbench {
-    /// Pede o arquivo e o interpreta fora da thread da interface. Um novo pedido abandona o
-    /// anterior.
-    pub fn pick_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Pede o arquivo, ou a pasta exportada pelo Git se `folder`, e a interpreta fora da thread
+    /// da interface. Um novo pedido abandona o anterior.
+    pub fn pick_import(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !folder,
+            directories: folder,
             multiple: false,
             prompt: Some("Importar".into()),
         });
@@ -63,10 +63,16 @@ impl Workbench {
                         return;
                     };
                     cx.background_executor()
-                        .spawn(async move { store::read_import(&path) })
+                        .spawn(async move {
+                            if folder {
+                                store::read_import_folder(&path)
+                            } else {
+                                store::read_import(&path)
+                            }
+                        })
                         .await
                 }
-                Ok(Err(error)) => Err(format!("Não foi possível escolher o arquivo: {error}")),
+                Ok(Err(error)) => Err(format!("Não foi possível escolher a origem: {error}")),
                 Err(_) => return,
             };
             let _ = view.update_in(cx, |this, window, cx| {

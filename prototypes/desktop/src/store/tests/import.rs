@@ -86,6 +86,149 @@ fn recognizes_the_three_formats_by_content() {
 }
 
 #[test]
+fn an_exported_folder_comes_in_as_copies_and_keeps_what_is_there() {
+    let source = TempDir::new();
+    // A limpeza do motor descarta linhas vazias nos cabeçalhos; o exemplo não as tem, para que a
+    // comparação com o original cubra só o que a limpeza mantém.
+    let mut value = document();
+    for request in value["collections"][0]["requests"].as_array_mut().unwrap() {
+        request["headers"] = "Accept:application/json\nX-Extra:  dois".into();
+    }
+    // Variável e autenticação da coleção, e scripts de uma requisição: nada disso pode se perder.
+    value["collections"][0]["variables"] = json!({ "cidade": "Recife" });
+    value["collections"][0]["auth_type"] = "Bearer".into();
+    value["collections"][0]["auth_value"] = "{{token}}".into();
+    value["collections"][0]["requests"][0]["script_before"] = "req.headers[\"X\"] = \"1\";".into();
+    value["collections"][0]["requests"][0]["script_after"] = "teste(\"ok\", true);".into();
+    write(&source.file(), &value);
+    let repo = source.0.join("repo");
+    fs::create_dir(&repo).unwrap();
+    super::super::export::prepare(&source.file(), super::super::export::Kind::Folder, &repo)
+        .unwrap()
+        .write()
+        .unwrap();
+
+    // O arquivo de destino já tem itens com outros IDs e um ambiente ativo próprio.
+    let target = TempDir::new();
+    let existing = json!({
+        "version": 2,
+        "active_environment": "outro",
+        "collections": [{
+            "id": "c9", "name": "Existente", "variables": {},
+            "requests": [request_json("x1", "")]
+        }],
+        "environments": [{ "id": "outro", "name": "Outro", "variables": {} }]
+    });
+    write(&target.file(), &existing);
+    let mut store = open(&target.file());
+
+    let import = read_import_folder(&repo).unwrap();
+    let summary = store.preview_import(&import).unwrap();
+    assert_eq!(summary.collections, [("Primeira".to_owned(), 2)]);
+    assert_eq!(summary.environments, ["Local"]);
+    assert!(summary.duplicates.is_empty());
+    // A configuração `futuro` do arquivo não entra, e a prévia diz isso.
+    assert!(
+        summary
+            .warnings
+            .contains(&"Configurações do arquivo não entram na importação: futuro.".to_owned()),
+        "{:?}",
+        summary.warnings
+    );
+    store.import(&import, &BTreeSet::new()).unwrap();
+
+    let reopened = open(&target.file());
+    let original = Workspace::load(&source.file()).unwrap();
+    let workspace = reopened.workspace();
+    assert_eq!(workspace.collections[0].name, "Existente");
+    // A cópia ganha IDs novos na coleção, nas pastas e nas requisições; o conteúdo é o mesmo.
+    let copied = &workspace.collections[1];
+    let first = &original.collections[0];
+    assert_ne!(copied.id, first.id);
+    assert_eq!(copied.name, first.name);
+    let without_folder_ids = |mut folders: Vec<myhttp_core::Folder>| {
+        for folder in &mut folders {
+            folder.id.clear();
+        }
+        folders
+    };
+    let without_request_ids = |mut requests: Vec<myhttp_core::Request>| {
+        for request in &mut requests {
+            request.id.clear();
+        }
+        requests
+    };
+    assert_eq!(
+        without_folder_ids(copied.folders.clone()),
+        without_folder_ids(first.folders.clone())
+    );
+    assert_eq!(
+        without_request_ids(copied.requests.clone()),
+        without_request_ids(first.requests.clone())
+    );
+    // A coleção inteira, com variável, autenticação e scripts, é a mesma fora dos IDs.
+    let without_ids = |mut collection: myhttp_core::Collection| {
+        collection.id.clear();
+        collection.folders = without_folder_ids(collection.folders);
+        collection.requests = without_request_ids(collection.requests);
+        collection
+    };
+    assert_eq!(without_ids(copied.clone()), without_ids(first.clone()));
+    assert_eq!(copied.variables["cidade"], "Recife");
+    assert_eq!(copied.requests[0].script_after, "teste(\"ok\", true);");
+
+    let environment = &workspace.environments[1];
+    let source_environment = &original.environments[0];
+    assert_ne!(environment.id, source_environment.id);
+    let without_environment_id = |mut environment: myhttp_core::Environment| {
+        environment.id.clear();
+        environment
+    };
+    assert_eq!(
+        without_environment_id(environment.clone()),
+        without_environment_id(source_environment.clone())
+    );
+    assert_eq!(workspace.active_environment, "outro");
+}
+
+/// Exporta o exemplo para uma pasta nova e devolve o caminho dela, com o arquivo de ambiente.
+fn exported_folder(dir: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    write(&dir.file(), &document());
+    let repo = dir.0.join("repo");
+    fs::create_dir(&repo).unwrap();
+    super::super::export::prepare(&dir.file(), super::super::export::Kind::Folder, &repo)
+        .unwrap()
+        .write()
+        .unwrap();
+    let environment = repo
+        .join(super::super::export::FOLDER_NAME)
+        .join("ambientes")
+        .join("Local.json");
+    (repo, environment)
+}
+
+#[test]
+fn a_folder_with_a_conflict_marker_is_refused_and_names_the_file() {
+    let dir = TempDir::new();
+    let (repo, environment) = exported_folder(&dir);
+    let text = fs::read_to_string(&environment).unwrap();
+    fs::write(&environment, format!("<<<<<<< HEAD\n{text}")).unwrap();
+
+    let error = read_import_folder(&repo).unwrap_err();
+    assert!(error.contains("ambientes/Local.json"), "{error}");
+}
+
+#[test]
+fn a_folder_with_broken_json_is_refused_and_names_the_file() {
+    let dir = TempDir::new();
+    let (repo, environment) = exported_folder(&dir);
+    fs::write(&environment, "{ \"name\": ").unwrap();
+
+    let error = read_import_folder(&repo).unwrap_err();
+    assert!(error.contains("ambientes/Local.json"), "{error}");
+}
+
+#[test]
 fn an_invalid_file_is_refused_with_a_message() {
     for (text, expected) in [
         ("", "Formato não reconhecido"),
