@@ -360,6 +360,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<Option<NodeRef>, String> {
         let outcome = self.store.change(&change)?;
+        if !outcome.changed && matches!(change, Change::Move { .. }) {
+            return Ok(None);
+        }
         self.save_error = None;
         for id in 0..self.drafts.len() {
             let draft = &mut self.drafts[id];
@@ -390,6 +393,15 @@ impl Workbench {
         }
         if let Some(moved) = &outcome.moved {
             self.tree.folder_moved(moved);
+        }
+        if let Change::Move {
+            node: NodeRef::Request(id),
+            collection,
+            folder,
+            ..
+        } = change
+        {
+            self.request_moved(id, collection, folder, window, cx);
         }
         for id in 0..self.scopes.len() {
             let tab = &mut self.scopes[id];

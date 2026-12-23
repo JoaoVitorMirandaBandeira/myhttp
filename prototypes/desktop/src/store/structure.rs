@@ -52,6 +52,8 @@ pub enum Change {
         node: NodeRef,
         collection: String,
         folder: String,
+        /// ID da próxima requisição na pasta, ou nenhuma para mover ao fim.
+        before: Option<String>,
     },
     Delete(NodeRef),
 }
@@ -78,6 +80,7 @@ impl MovedFolder {
 #[derive(Debug, Default)]
 pub struct Outcome {
     slots: HashMap<(usize, usize), (usize, usize)>,
+    pub changed: bool,
     pub created: Option<NodeRef>,
     pub moved: Option<MovedFolder>,
 }
@@ -413,12 +416,36 @@ fn apply(
             node: NodeRef::Request(id),
             collection,
             folder,
+            before,
         } => {
             check_path(folder)?;
-            let (source, _) = request_slot(next, id)?;
+            let (source, index) = request_slot(next, id)?;
+            let target = collection_index(next, collection)?;
+            let items = &next.collections[target].requests;
+            if source == target && items[index].folder == *folder {
+                let sibling = items[index + 1..]
+                    .iter()
+                    .find(|item| item.folder == *folder);
+                if before.as_ref() == Some(id) || before.as_ref() == sibling.map(|item| &item.id) {
+                    return Ok((None, None));
+                }
+            }
+            // O núcleo conta todas as pastas da coleção, já sem a requisição movida.
+            let position = match before {
+                Some(anchor) => Some(
+                    items
+                        .iter()
+                        .filter(|item| item.id != *id)
+                        .position(|item| item.id == *anchor && item.folder == *folder)
+                        .ok_or("A requisição de referência não está na pasta de destino.")?,
+                ),
+                None => None,
+            };
             declare_folders(next, &next.collections[source].id.clone())?;
-            declare_folders(next, collection)?;
-            next.move_request(id, collection, folder.as_str(), None)
+            if source != target {
+                declare_folders(next, collection)?;
+            }
+            next.move_request(id, collection, folder.as_str(), position)
                 .map_err(message)?;
         }
         Change::Move {
@@ -429,6 +456,7 @@ fn apply(
                 },
             collection,
             folder,
+            ..
         } => {
             check_path(folder)?;
             declare_folders(next, source)?;
@@ -488,11 +516,13 @@ impl Store {
         let slots = requests(&self.workspace)
             .filter_map(|(slot, id)| Some((slot, *after.get(id)?)))
             .collect();
-        if next != self.workspace {
+        let changed = next != self.workspace;
+        if changed {
             self.write(next)?;
         }
         Ok(Outcome {
             slots,
+            changed,
             created,
             moved,
         })

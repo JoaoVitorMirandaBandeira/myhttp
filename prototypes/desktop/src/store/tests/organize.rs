@@ -17,6 +17,15 @@ fn request(id: &str) -> NodeRef {
     NodeRef::Request(id.into())
 }
 
+fn move_request(id: &str, collection: &str, folder: &str, before: Option<&str>) -> Change {
+    Change::Move {
+        node: request(id),
+        collection: collection.into(),
+        folder: folder.into(),
+        before: before.map(str::to_owned),
+    }
+}
+
 fn request_ids(store: &Store, collection: usize) -> Vec<&str> {
     store.workspace().collections[collection]
         .requests
@@ -75,6 +84,7 @@ fn moving_and_deleting_tell_where_each_open_request_went() {
             node: request("r2"),
             collection: "c2".into(),
             folder: String::new(),
+            before: None,
         })
         .unwrap();
     assert_eq!(moved.slot((0, 0)), Some((1, 0)));
@@ -99,6 +109,7 @@ fn a_pending_edit_follows_its_request_through_a_structure_change() {
             node: request("r2"),
             collection: "c2".into(),
             folder: String::new(),
+            before: None,
         },
     ];
     for change in changes {
@@ -315,6 +326,99 @@ fn requests_move_only_among_the_ones_in_the_same_folder() {
 }
 
 #[test]
+fn reordena_para_cima_e_para_baixo_com_irmas_intercaladas() {
+    let (dir, mut store) = workspace_with(&[], &["A", "B", "A", "B", "A", "A"]);
+    store
+        .change(&move_request("r5", "c1", "A", Some("r2")))
+        .unwrap();
+    assert_eq!(request_ids(&store, 0), ["r0", "r1", "r5", "r2", "r3", "r4"]);
+    store
+        .change(&move_request("r0", "c1", "A", Some("r4")))
+        .unwrap();
+    let reopened = open(&dir.file());
+    assert_eq!(
+        request_ids(&reopened, 0),
+        ["r1", "r5", "r2", "r3", "r0", "r4"]
+    );
+    assert_eq!(reopened.tree()[0].folders[0].requests, [1, 2, 4, 5]);
+
+    store.change(&move_request("r5", "c1", "A", None)).unwrap();
+    assert_eq!(request_ids(&store, 0), ["r1", "r2", "r3", "r0", "r4", "r5"]);
+}
+
+#[test]
+fn move_para_o_meio_de_outra_pasta_e_para_o_fim_de_pasta_vazia() {
+    let (dir, mut store) = workspace_with(&["Vazia"], &["A", "B", "B"]);
+    store
+        .change(&move_request("r0", "c1", "B", Some("r2")))
+        .unwrap();
+    assert_eq!(request_ids(&store, 0), ["r1", "r0", "r2"]);
+    assert_eq!(store.workspace().collections[0].requests[1].folder, "B");
+    store
+        .change(&move_request("r0", "c1", "Vazia", None))
+        .unwrap();
+    let reopened = open(&dir.file());
+    assert_eq!(request_ids(&reopened, 0), ["r1", "r2", "r0"]);
+    assert_eq!(reopened.tree()[0].folders[0].requests, [2]);
+}
+
+#[test]
+fn aba_editada_acompanha_requisicao_inserida_em_outra_colecao() {
+    let dir = TempDir::new();
+    let mut value = document();
+    value["collections"][1]["requests"] = json!([request_json("r3", ""), request_json("r4", "")]);
+    write(&dir.file(), &value);
+    let mut store = open(&dir.file());
+    let mut tab = changed(&store, (0, 0));
+    store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+
+    let outcome = store
+        .change(&move_request("r2", "c2", "", Some("r4")))
+        .unwrap();
+    tab.slot = outcome.slot((0, 0));
+    assert_eq!(tab.slot, Some((1, 1)));
+    assert_eq!(outcome.slot((1, 1)), Some((1, 2)));
+    let reopened = open(&dir.file());
+    assert_eq!(request_ids(&reopened, 1), ["r3", "r2", "r4"]);
+    assert_eq!(reopened.recover_drafts().0[0].slot, tab.slot);
+    assert_ne!(form_at(&reopened, 1, 1).url, tab.form.url);
+
+    store.save_edit(&tab, Active::Keep).unwrap();
+    let reopened = open(&dir.file());
+    assert_eq!(form_at(&reopened, 1, 1), tab.form);
+    assert_eq!(reopened.workspace().collections[1].requests[1].folder, "");
+}
+
+#[test]
+fn soltar_no_proprio_lugar_nao_declara_pastas_nem_grava() {
+    let (dir, mut store) = workspace_with(&[], &["A", "B", "A", "B"]);
+    // Uma tentativa de gravação falharia por conflito com a edição externa.
+    write(&dir.file(), &document());
+    for (id, before) in [("r0", Some("r0")), ("r0", Some("r2")), ("r2", None)] {
+        let outcome = store.change(&move_request(id, "c1", "A", before)).unwrap();
+        assert!(!outcome.changed);
+        assert_eq!(outcome.slot((0, 2)), Some((0, 2)));
+    }
+    assert!(store.workspace().collections[0].folders.is_empty());
+    assert_eq!(request_ids(&store, 0), ["r0", "r1", "r2", "r3"]);
+    assert_eq!(request_ids(&open(&dir.file()), 0), ["r2", "r1"]);
+}
+
+#[test]
+fn recusa_referencia_ausente_ou_de_outra_pasta() {
+    let (dir, mut store) = workspace_with(&[], &["A", "B", "A"]);
+    let bytes = fs::read(dir.file()).unwrap();
+    for before in ["ausente", "r1"] {
+        assert!(
+            store
+                .change(&move_request("r2", "c1", "A", Some(before)))
+                .is_err()
+        );
+    }
+    assert_eq!(fs::read(dir.file()).unwrap(), bytes);
+}
+
+#[test]
 fn a_folder_goes_to_another_collection_and_cannot_enter_itself() {
     let (_dir, mut store) = workspace_with(&["A", "A / B", "C"], &["A / B"]);
     let labels: Vec<_> = store
@@ -329,6 +433,7 @@ fn a_folder_goes_to_another_collection_and_cannot_enter_itself() {
             node: folder("c1", "A"),
             collection: "c2".into(),
             folder: String::new(),
+            before: None,
         })
         .unwrap();
     assert_eq!(outcome.slot((0, 0)), Some((1, 0)));

@@ -130,8 +130,44 @@ impl TreeState {
 }
 
 enum TreeRow<'a> {
-    Folder { node: &'a Node, open: bool },
-    Request { index: usize, draft: Option<usize> },
+    Folder {
+        node: &'a Node,
+        open: bool,
+    },
+    Request {
+        index: usize,
+        draft: Option<usize>,
+        next: Option<usize>,
+    },
+}
+
+struct DraggedRequest(String);
+
+struct RequestPreview {
+    method: HttpMethod,
+    name: SharedString,
+    offset: Point<Pixels>,
+}
+
+impl Render for RequestPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .left(self.offset.x + px(12.))
+            .top(self.offset.y + px(16.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .w(px(220.))
+            .rounded_md()
+            .bg(rgb(BG_RAISED))
+            .border_1()
+            .border_color(rgb(ACCENT))
+            .text_color(rgb(TEXT))
+            .text_size(px(BASE_SIZE))
+            .child(method_label(&self.method))
+            .child(div().min_w_0().truncate().child(self.name.clone()))
+    }
 }
 
 fn matches_request(filter: &str, name: &str, method: &str, folder: &str, url: &str) -> bool {
@@ -313,6 +349,7 @@ impl Workbench {
                 node,
                 collection: destination.collection,
                 folder: destination.folder,
+                before: None,
             },
             Entry::MoveTo | Entry::Back => return,
         };
@@ -391,6 +428,11 @@ impl Workbench {
             .pb_3()
             .key_context(TREE_CONTEXT)
             .track_focus(&self.tree.focus)
+            .on_action(|_: &crate::DismissPopup, window, cx| {
+                if !cx.stop_active_drag(window) {
+                    cx.propagate();
+                }
+            })
             // Com o foco na própria árvore, os atalhos valem para o item selecionado.
             .on_action(cx.listener(|this, _: &RenameNode, window, cx| {
                 if let Some(node) = this.tree.selected.clone() {
@@ -413,8 +455,8 @@ impl Workbench {
                 TreeRow::Folder { node, open } => {
                     self.folder_line(collection, node, depth, open, cx)
                 }
-                TreeRow::Request { index, draft } => {
-                    self.request_line(collection, index, depth, draft, cx)
+                TreeRow::Request { index, draft, next } => {
+                    self.request_line(collection, index, depth, draft, next, cx)
                 }
             }))
             .when(empty, |tree| {
@@ -504,7 +546,7 @@ impl Workbench {
         for folder in &node.folders {
             self.folder_rows(collection, folder, depth + 1, (filter, drafts), cx, rows);
         }
-        for &index in &node.requests {
+        for (position, &index) in node.requests.iter().enumerate() {
             let draft = drafts.get(&(collection, index)).copied();
             let matches = !searching
                 || match draft {
@@ -521,12 +563,68 @@ impl Workbench {
                     }
                 };
             if matches {
-                rows.push((collection, depth + 1, TreeRow::Request { index, draft }));
+                // A próxima irmã pode estar oculta pela busca.
+                let next = node.requests.get(position + 1).copied();
+                rows.push((
+                    collection,
+                    depth + 1,
+                    TreeRow::Request { index, draft, next },
+                ));
             }
         }
         if searching && rows.len() == start + 1 {
             rows.pop();
         }
+    }
+
+    pub fn request_moved(
+        &mut self,
+        id: String,
+        collection: String,
+        folder: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Pelo menu, até as ancestrais do destino podem estar recolhidas.
+        self.tree.closed.retain(|(owner, path)| {
+            let ancestor = path.is_empty()
+                || folder
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(" / "));
+            owner != &collection || !ancestor
+        });
+        let filter = self.filter.read(cx).value();
+        let rows = self.tree_rows(filter.trim(), cx);
+        if let Some(row) = rows.into_iter().position(|(collection, _, row)| match row {
+            TreeRow::Request { index, .. } => {
+                self.store.workspace().collections[collection].requests[index].id == id
+            }
+            TreeRow::Folder { .. } => false,
+        }) {
+            self.tree.scroll.scroll_to_item(row);
+        }
+        self.tree.selected = Some(NodeRef::Request(id));
+        self.focus_tree(window, cx);
+    }
+
+    fn request_drop(
+        collection: String,
+        folder: String,
+        before: Option<String>,
+        cx: &Context<Self>,
+    ) -> impl Fn(&DraggedRequest, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, drag: &DraggedRequest, window, cx| {
+            let change = Change::Move {
+                node: NodeRef::Request(drag.0.clone()),
+                collection: collection.clone(),
+                folder: folder.clone(),
+                before: before.clone(),
+            };
+            if let Err(error) = this.change(change, window, cx) {
+                this.save_error = Some(error);
+                cx.notify();
+            }
+        })
     }
 
     fn folder_line(
@@ -555,6 +653,18 @@ impl Workbench {
         )
         .pl(px(8. + 18. * depth as f32))
         .when(depth == 0, |button| button.font_weight(FontWeight::MEDIUM))
+        .drag_over::<DraggedRequest>(|style, _, _, _| {
+            style
+                .bg(rgb(BG_SELECTED))
+                .border_1()
+                .border_color(rgb(ACCENT))
+        })
+        .on_drop(Self::request_drop(
+            collection_id.clone(),
+            node.path.clone(),
+            None,
+            cx,
+        ))
         .on_click(cx.listener(move |this, _, window, cx| {
             if !this.tree.closed.remove(&key) {
                 this.tree.closed.insert(key.clone());
@@ -572,9 +682,11 @@ impl Workbench {
         index: usize,
         depth: usize,
         open: Option<usize>,
+        next: Option<usize>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let request = &self.store.workspace().collections[collection].requests[index];
+        let source = &self.store.workspace().collections[collection];
+        let request = &source.requests[index];
         let (name, method, dirty) = match open {
             Some(id) => {
                 let draft = &self.drafts[id];
@@ -596,12 +708,46 @@ impl Workbench {
         let clicked = item.clone();
         let button = request_row(
             SharedString::from(format!("request-{collection}-{index}")),
-            name,
+            name.clone(),
             &method,
             depth,
             active,
             dirty,
         )
+        .on_drag(
+            DraggedRequest(request.id.clone()),
+            move |_, offset, _, cx| {
+                cx.new(|_| RequestPreview {
+                    method: method.clone(),
+                    name: name.clone(),
+                    offset,
+                })
+            },
+        )
+        .children([false, true].map(|after| {
+            let anchor = if after { next } else { Some(index) };
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(relative(0.5))
+                .when(after, |half| half.bottom_0())
+                .when(!after, |half| half.top_0())
+                .drag_over::<DraggedRequest>(move |style, _, _, _| {
+                    let style = style.border_color(rgb(ACCENT));
+                    if after {
+                        style.border_b_2()
+                    } else {
+                        style.border_t_2()
+                    }
+                })
+                .on_drop(Self::request_drop(
+                    source.id.clone(),
+                    request.folder.clone(),
+                    anchor.map(|i| source.requests[i].id.clone()),
+                    cx,
+                ))
+        }))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_request(collection, index, window, cx);
             this.tree.selected = Some(clicked.clone());
