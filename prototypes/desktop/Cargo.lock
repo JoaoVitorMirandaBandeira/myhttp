@@ -4228,6 +4228,7 @@ dependencies = [
  "myhttp-core",
  "myhttp-history",
  "myhttp-oauth",
+ "myhttp-runner",
  "myhttp-script",
  "myhttp-secrets",
  "myhttp-transport",
@@ -4265,6 +4266,20 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+]
+
+[[package]]
+name = "myhttp-runner"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "myhttp-core",
+ "myhttp-script",
+ "myhttp-secrets",
+ "myhttp-transport",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

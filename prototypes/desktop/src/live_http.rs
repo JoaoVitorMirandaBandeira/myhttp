@@ -5,6 +5,7 @@ use std::{
 
 use myhttp_core::{PreparedRequest, PreparedUpload};
 use myhttp_history::Outcome;
+use myhttp_runner::Sender;
 use myhttp_transport::{
     CancelHandle, Delivery, ErrorKind, EventStream, HttpResponse, HttpRuntime, SseEvent, StreamEnd,
     TransportClient, TransportError, TransportOptions,
@@ -49,6 +50,31 @@ impl StreamOpen {
 }
 
 static RUNTIME: OnceLock<Result<HttpRuntime, TransportError>> = OnceLock::new();
+
+/// Runtime dos envios da janela, também para quem envia sem a tela, como a execução de coleções.
+pub(crate) fn runtime() -> Result<&'static HttpRuntime, String> {
+    RUNTIME
+        .get_or_init(HttpRuntime::new)
+        .as_ref()
+        .map_err(|error| error.to_string())
+}
+
+/// Envio síncrono de uma execução pelo cliente limitado da janela: o mesmo proxy, certificados,
+/// cookies e limites do envio normal. Não use de dentro de um runtime assíncrono.
+pub(crate) struct WindowSender {
+    pub(crate) runtime: &'static HttpRuntime,
+    pub(crate) client: TransportClient,
+}
+
+impl Sender for WindowSender {
+    fn send(
+        &self,
+        request: &PreparedRequest,
+        cancel: CancelHandle,
+    ) -> Result<HttpResponse, TransportError> {
+        self.runtime.send_blocking(&self.client, request, cancel)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Clients {

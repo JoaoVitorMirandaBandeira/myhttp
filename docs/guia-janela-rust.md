@@ -223,6 +223,27 @@ Ao importar do Postman, coleções, pastas e requisições entram, mas os **scri
 - Com o mouse, selecione um trecho do texto em **Formatado** ou **Original**, dos cabeçalhos recebidos ou de **Detalhes** e copie com Ctrl+C. A cópia de um trecho que atravessa linhas leva as quebras reais do corpo. A **Árvore** e o hexadecimal não têm seleção.
 - **Detalhes** mostra status, tamanho, versão HTTP e tempos. Mostra também a URL final. Os cabeçalhos repetidos aparecem sempre. A **Requisição enviada** vem com segredos mascarados e JSON formatado. O que o transporte acrescenta (Host, Content-Length, cookies, proxy) não aparece.
 
+## Executar coleções
+
+- No menu de uma **coleção** ou **pasta** (na árvore, pelo botão direito ou **Menu**), escolha **Executar…**. Ela abre a aba **Executar** da coleção ou pasta. Só uma aba de execução existe por vez: se já houver uma rodando, a janela pede para cancelá-la antes de abrir outra.
+- **Requisições**: a lista segue a ordem da árvore, com uma caixa por requisição. **Marcar todas** e **Desmarcar todas** atalham. Só as marcadas são executadas; as demais não são enviadas.
+- **Ambiente**: começa com o ambiente ativo, com os valores que aparecem na tela. **Executar sem ambiente** roda sem ambiente. Os valores que os scripts gravam em `env` valem só nesta execução; o ambiente salvo não muda.
+- **Dados**: **Escolher…** abre um arquivo CSV (uma iteração por linha, com cabeçalho) ou JSON (uma lista de objetos, um por iteração). A tela mostra quantas iterações serão feitas. Sem arquivo, é uma iteração. **Remover** volta a uma iteração.
+- **Se der erro**: **Parar** encerra na primeira falha. **Continuar** segue com as iterações e etapas seguintes.
+- As requisições marcadas são executadas como estão **salvas** no arquivo. Se houver alterações não salvas nelas, na coleção ou nas pastas que as alcançam, a tela avisa, mas não bloqueia a execução. O ambiente usa os valores que estão na tela.
+- A **Revisão** aponta o que impede o envio. Uma variável indefinida que um script antes da etapa pode definir aparece como aviso neutro, com a frase «precisa ser definida por um script antes». A janela não analisa o script. Sem script antes da etapa, é erro. Um script de depois da resposta da própria etapa não conta para ela.
+- A lista e a revisão acompanham a árvore e o ambiente escolhido: duplicar, mover, renomear ou excluir uma requisição atualiza a aba.
+- Requisições com corpo **Arquivo** ou **Multipart** não são enviadas pela execução nesta versão: a etapa falha com aviso de preparo, e a tela avisa antes de rodar. O envio normal da janela não muda.
+- Os cookies recebidos numa etapa valem nas seguintes, como nos envios da janela, se **Usar cookies** estiver ligado na aba **Rede**.
+- **Executar** inicia a execução, e a janela continua respondendo. Se o arquivo de dados ainda estiver sendo lido, **Executar** não começa e a tela pede para aguardar; acione de novo quando a leitura terminar. Depois de iniciada, a execução não aceita mais arquivo de dados.
+- Depois de **Executar**, a tela mostra só o andamento ou o resultado: as opções e a lista de requisições só voltam com **Voltar à preparação**, no cabeçalho. **Executar**, também no cabeçalho, repete a execução com as mesmas opções.
+- Durante a execução, a tela mostra só o estado de cada iteração e requisição: aguardando, enviando, status HTTP, duração e testes (por exemplo, `2/3`). O texto do erro aparece no fim.
+- **Cancelar** interrompe o envio em curso e não envia as etapas que faltavam. Fechar a aba ou a janela também cancela, sem perguntar.
+- Ao terminar, o **Resultado** mostra enviadas, falharam, não executadas e o tempo. Escolher uma linha (clique, ou Tab até ela e Enter ou Espaço) abre os detalhes logo abaixo dela: erro, verificações, testes e registros dos scripts de antes e de depois. Erros, segredos e registros aparecem já mascarados. Uma etapa sem verificação nem script diz isso; com script, os registros dele aparecem.
+- **Salvar relatório JSON…** e **Salvar relatório JUnit…** gravam o relatório, com os mesmos valores mascarados.
+- A tabela mostra até 200 linhas, com aviso quando há mais. No resultado, cada linha é um botão: alcança-se com Tab e escolhe-se com Enter ou Espaço. Durante a execução, as linhas só mostram o estado. O relatório salvo traz todas.
+- Execuções feitas pela janela **não entram no Histórico** nesta versão.
+
 ## Rede
 
 - Na barra lateral, **Rede** abre a aba **Rede** (item **Proxy e cookies**). Ela vale para os envios deste workspace.
