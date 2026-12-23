@@ -32,6 +32,9 @@ use url::Url;
 #[path = "transport/upload.rs"]
 mod upload;
 
+#[path = "transport/sse.rs"]
+mod sse;
+
 type BoxedBody = BoxBody<Bytes, std::convert::Infallible>;
 
 fn full_body(bytes: impl Into<Bytes>) -> BoxedBody {
