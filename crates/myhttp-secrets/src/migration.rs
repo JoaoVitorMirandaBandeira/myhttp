@@ -34,6 +34,19 @@ pub enum SecretLocation {
         path: String,
         auth_type: String,
     },
+    /// Linha de `headers` da coleção, herdada pelas requisições.
+    CollectionHeader {
+        collection_id: String,
+        collection_name: String,
+        header: String,
+    },
+    /// Linha de `headers` de uma pasta, herdada pelas requisições dela e das internas.
+    FolderHeader {
+        collection_id: String,
+        folder_id: String,
+        path: String,
+        header: String,
+    },
     FolderVariable {
         collection_id: String,
         folder_id: String,
@@ -411,20 +424,21 @@ impl Scan {
         Ok(())
     }
 
-    /// Procura credenciais no texto de `headers` de uma requisição, único formato que o envio lê.
+    /// Procura credenciais no texto de `headers` de uma requisição, coleção ou pasta, único formato
+    /// que o envio lê.
     fn headers(
         &mut self,
-        request: &Value,
+        node: &Value,
         path: &str,
         prefix: &str,
         inherited: &[String],
         location: impl Fn(&str) -> SecretLocation,
     ) -> Result<(), SecretError> {
-        let Some(text) = request["headers"].as_str() else {
+        let Some(text) = node["headers"].as_str() else {
             return Ok(());
         };
         let mut custom = inherited.to_vec();
-        if let Some(fields) = request.as_object() {
+        if let Some(fields) = node.as_object() {
             custom.extend(rule_names(fields, API_HEADER_RULE, None));
         }
         for (line, content) in text.split('\n').enumerate() {
@@ -520,6 +534,13 @@ fn scan_workspace(document: &Value) -> Result<(Vec<FoundSecret>, usize), SecretE
                 key: key.into(),
             },
         )?;
+        scan.headers(collection, &path, &format!("col:{col_id}"), &[], |header| {
+            SecretLocation::CollectionHeader {
+                collection_id: col_id.clone(),
+                collection_name: col_name.clone(),
+                header: header.into(),
+            }
+        })?;
 
         for (fi, folder) in items(&collection["folders"]) {
             let folder_id = str_or(folder.get("id"), &format!("folder-{fi}"));
@@ -539,6 +560,24 @@ fn scan_workspace(document: &Value) -> Result<(Vec<FoundSecret>, usize), SecretE
                     folder_id: folder_id.clone(),
                     path: folder_path.clone(),
                     key: key.into(),
+                },
+            )?;
+            // Os nomes de API key das pastas de cima valem para esta, como para as requisições.
+            let inherited: Vec<String> = collection
+                .as_object()
+                .into_iter()
+                .flat_map(|fields| rule_names(fields, API_HEADER_RULE, Some(folder_path.as_str())))
+                .collect();
+            scan.headers(
+                folder,
+                &format!("{path}/folders/{fi}"),
+                &format!("folder:{col_id}:{folder_path}"),
+                &inherited,
+                |header| SecretLocation::FolderHeader {
+                    collection_id: col_id.clone(),
+                    folder_id: folder_id.clone(),
+                    path: folder_path.clone(),
+                    header: header.into(),
                 },
             )?;
         }

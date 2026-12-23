@@ -1383,6 +1383,7 @@ pub fn import_curl(text: &str) -> Result<CurlImport, CurlError> {
         .join("\n");
 
     let mut request = Request {
+        disabled_inherited_headers: Vec::new(),
         id: new_id(),
         name: IMPORTED_NAME.into(),
         method,

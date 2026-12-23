@@ -197,7 +197,13 @@ impl BodyDraft {
             gql_format_error: None,
             binary: loaded.file_path.clone(),
             multipart: MultipartEditor::new(id, &loaded.multipart, window, cx),
-            urlencoded: PairEditor::new(id, PairKind::UrlEncoded, &loaded.urlencoded, window, cx),
+            urlencoded: PairEditor::new(
+                VariableTarget::Request(id),
+                PairKind::UrlEncoded,
+                &loaded.urlencoded,
+                window,
+                cx,
+            ),
             _subscriptions: subscriptions,
         }
     }

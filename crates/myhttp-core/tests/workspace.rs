@@ -165,6 +165,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
     let workspace = Workspace {
         collections: vec![
             Collection {
+                headers: String::new(),
                 auth_type: AuthType::Inherit,
                 auth_name: String::new(),
                 auth_value: String::new(),
@@ -178,6 +179,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                 ]),
                 requests: vec![
                     Request {
+                        disabled_inherited_headers: Vec::new(),
                         variables: Default::default(),
                         id: "req-none".into(),
                         name: "Ping".into(),
@@ -198,6 +200,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         extra: Default::default(),
                     },
                     Request {
+                        disabled_inherited_headers: Vec::new(),
                         variables: Default::default(),
                         id: "req-bearer".into(),
                         name: "Atualizar".into(),
@@ -218,6 +221,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         extra: Default::default(),
                     },
                     Request {
+                        disabled_inherited_headers: Vec::new(),
                         variables: Default::default(),
                         id: "req-basic".into(),
                         name: "Form".into(),
@@ -238,6 +242,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         extra: Default::default(),
                     },
                     Request {
+                        disabled_inherited_headers: Vec::new(),
                         variables: Default::default(),
                         id: "req-api-header".into(),
                         name: "Header Key".into(),
@@ -258,6 +263,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                         extra: Default::default(),
                     },
                     Request {
+                        disabled_inherited_headers: Vec::new(),
                         variables: Default::default(),
                         id: "req-api-query".into(),
                         name: "Query Key".into(),
@@ -280,6 +286,7 @@ fn round_trip_preserves_ids_folders_auth_bodies_and_drafts() {
                 ],
             },
             Collection {
+                headers: String::new(),
                 auth_type: AuthType::Inherit,
                 auth_name: String::new(),
                 auth_value: String::new(),
@@ -358,6 +365,7 @@ fn concurrent_saves_and_save_error_preserve_valid_workspace() {
 fn matches_python_core_preparation_equivalence() {
     let form_workspace = Workspace {
         collections: vec![Collection {
+            headers: String::new(),
             auth_type: AuthType::Inherit,
             auth_name: String::new(),
             auth_value: String::new(),
@@ -368,6 +376,7 @@ fn matches_python_core_preparation_equivalence() {
             extra: Default::default(),
             requests: vec![
                 Request {
+                    disabled_inherited_headers: Vec::new(),
                     variables: Default::default(),
                     id: "form-basic".into(),
                     name: "Form Basic".into(),
@@ -388,6 +397,7 @@ fn matches_python_core_preparation_equivalence() {
                     extra: Default::default(),
                 },
                 Request {
+                    disabled_inherited_headers: Vec::new(),
                     variables: Default::default(),
                     id: "api-key-empty".into(),
                     name: "Empty Key".into(),
@@ -445,6 +455,7 @@ fn upload_round_trips_without_reading_disk_and_resolves_variables() {
 
     let workspace = Workspace {
         collections: vec![Collection {
+            headers: String::new(),
             id: "col-1".into(),
             name: "Uploads".into(),
             folders: Vec::new(),
@@ -458,6 +469,7 @@ fn upload_round_trips_without_reading_disk_and_resolves_variables() {
             extra: BTreeMap::new(),
             requests: vec![
                 Request {
+                    disabled_inherited_headers: Vec::new(),
                     id: "req-file".into(),
                     name: "Arquivo único".into(),
                     method: "PUT".into(),
@@ -480,6 +492,7 @@ fn upload_round_trips_without_reading_disk_and_resolves_variables() {
                     extra: BTreeMap::new(),
                 },
                 Request {
+                    disabled_inherited_headers: Vec::new(),
                     id: "req-multipart".into(),
                     name: "Multipart".into(),
                     method: "POST".into(),
@@ -641,6 +654,7 @@ fn upload_rejects_unknown_fields_citing_the_key() {
 fn upload_validation_rejects_head_conflicts_and_missing_variables() {
     let mut workspace = Workspace {
         collections: vec![Collection {
+            headers: String::new(),
             id: "c1".into(),
             name: "Uploads".into(),
             folders: Vec::new(),
@@ -650,6 +664,7 @@ fn upload_validation_rejects_head_conflicts_and_missing_variables() {
             auth_value: String::new(),
             extra: BTreeMap::new(),
             requests: vec![Request {
+                disabled_inherited_headers: Vec::new(),
                 id: "r1".into(),
                 name: "Teste".into(),
                 method: "HEAD".into(),

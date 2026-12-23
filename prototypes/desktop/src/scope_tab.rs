@@ -13,7 +13,10 @@ use gpui_kit::{
 use crate::{
     TabKey, Workbench, action,
     auth::AuthInputs,
-    pairs::{fixed_cell, header_cell, input_cell, table, table_header, table_row},
+    completion::VariableTarget,
+    pairs::{
+        PairEditor, PairKind, fixed_cell, header_cell, input_cell, table, table_header, table_row,
+    },
     store::{NodeRef, ScopeForm, sensitive_name, variable_name_error},
     theme::*,
 };
@@ -24,6 +27,8 @@ pub struct ScopeTab {
     pub removed: bool,
     variables: Vec<ScopeRow>,
     pub auth: AuthInputs,
+    /// Cabeçalhos que as requisições herdam; a mesma tabela da requisição, sem descrição.
+    pub headers: PairEditor,
 }
 
 struct ScopeRow {
@@ -92,6 +97,8 @@ impl ScopeTab {
                 .collect(),
             auth: self.auth.kind,
             auth_fields: self.auth.fields(cx),
+            // Lote inválido não entra aqui: `save_scope` recusa antes de gravar.
+            headers: self.headers.snapshot(cx).unwrap_or_default(),
         }
     }
 
@@ -136,11 +143,19 @@ impl Workbench {
                     window,
                     cx,
                 );
+                let headers = PairEditor::new(
+                    VariableTarget::Scope(index),
+                    PairKind::Headers,
+                    &form.headers,
+                    window,
+                    cx,
+                );
                 self.scopes.push(ScopeTab {
                     node,
                     removed: false,
                     variables,
                     auth,
+                    headers,
                 });
                 index
             }
@@ -175,6 +190,12 @@ impl Workbench {
     pub fn save_scope(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
         let active = self.active_environment_change();
         let saves_active = active != crate::store::Active::Keep;
+        if self.scopes[id].headers.snapshot(cx).is_none() {
+            self.save_error =
+                Some("Corrija a edição em lote dos cabeçalhos antes de salvar.".to_owned());
+            cx.notify();
+            return false;
+        }
         let form = self.scopes[id].form(cx);
         let name = self.scope_name(id);
         let result = self
@@ -325,7 +346,12 @@ impl Workbench {
                                 this.scopes[id].variables.push(row);
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .child(div().text_color(rgb(TEXT_MUTED)).child(
+                        "Cabeçalhos que as requisições deste escopo herdam. Uma requisição \
+                         com o mesmo nome substitui o valor daqui.",
+                    ))
+                    .child(tab.headers.render(window, cx)),
             )
     }
 }

@@ -12,9 +12,9 @@ use std::{
 
 use http::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
 use myhttp_core::{
-    AuthType, BodyType, Collection, Environment, FAKE_KEYS, FAKE_PREFIX, GraphQl, PrepareError,
-    PreparedRequest, Request, Scope, Upload, UploadField, Workspace, fake_key, is_variable_name,
-    read_pair_lines, resolve_json_preview,
+    AuthType, BodyType, Collection, Environment, FAKE_KEYS, FAKE_PREFIX, GraphQl, HeaderState,
+    PrepareError, PreparedRequest, Request, Scope, Upload, UploadField, Workspace, fake_key,
+    is_variable_name, read_pair_lines, resolve_json_preview,
 };
 use myhttp_secrets::is_sensitive_variable_name;
 use regex::{Captures, Regex};
@@ -129,6 +129,21 @@ pub struct Inspected {
     pub auth: EffectiveAuth,
     pub upload: Option<UploadPreview>,
     pub graphql: Option<GraphQlPreview>,
+    /// Cabeçalhos que coleção e pastas acrescentam, com a origem de cada um.
+    pub headers: Vec<InheritedView>,
+}
+
+/// Cabeçalho herdado de coleção ou pasta, como a janela o mostra.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InheritedView {
+    pub name: String,
+    /// Valor como a coleção ou pasta o escreve, mascarado se o nome for de credencial.
+    pub value: String,
+    /// Coleção ou pasta que o define, em texto.
+    pub origin: String,
+    /// Para o botão que leva até a coleção ou pasta.
+    pub node: Option<NodeRef>,
+    pub state: HeaderState,
 }
 
 /// Consulta e variáveis GraphQL como o envio as manda, com os valores mascarados.
@@ -236,6 +251,7 @@ impl Store {
                 auth_type: collection.auth_type,
                 auth_name: collection.auth_name.clone(),
                 auth_value: collection.auth_value.clone(),
+                headers: collection.headers.clone(),
                 extra: BTreeMap::new(),
             },
             None => Collection {
@@ -247,6 +263,7 @@ impl Store {
                 auth_type: AuthType::Inherit,
                 auth_name: String::new(),
                 auth_value: String::new(),
+                headers: String::new(),
                 extra: BTreeMap::new(),
             },
         };
@@ -519,6 +536,19 @@ impl Scopes {
         workspace
     }
 
+    /// Como `with`, sem os cabeçalhos de coleção e pastas. Cada sondagem de campo os deixa de
+    /// fora: eles têm as sondagens próprias, e um nome ausente neles não pode esconder as outras
+    /// variáveis da requisição.
+    fn without_inherited(&self, request: Request) -> Workspace {
+        let mut workspace = self.with(request);
+        let collection = &mut workspace.collections[0];
+        collection.headers.clear();
+        for folder in &mut collection.folders {
+            folder.headers.clear();
+        }
+        workspace
+    }
+
     /// Recusa de um nome inválido do ambiente que a requisição usa, direta ou indiretamente.
     /// Quem diz o que é usado, e qual definição vence, é o núcleo.
     fn invalid_used(&self, workspace: &Workspace) -> Option<String> {
@@ -550,7 +580,7 @@ impl Scopes {
         let mut probe = blank(request);
         probe.url = "http://localhost/".to_owned();
         probe.body_type = BodyType::Text;
-        let mut probe = self.with(probe);
+        let mut probe = self.without_inherited(probe);
         self.sensitive(Some(request))
             .into_iter()
             // `faker` sem definição sorteia outro valor a cada resolução: não há segredo a guardar.
@@ -616,6 +646,26 @@ impl Scopes {
             .map(|folder| folder.auth_value.as_str())
             .chain([collection.auth_value.as_str()])
             .collect();
+        // Só resolve as variáveis se algum nome usar uma.
+        let values = LazyCell::new(|| self.values(false, None));
+        // Cabeçalhos de coleção e pastas valem para toda requisição, com ou sem uma aberta.
+        let inherited = collection
+            .headers
+            .lines()
+            .chain(
+                collection
+                    .folders
+                    .iter()
+                    .flat_map(|folder| folder.headers.lines()),
+            )
+            .filter_map(|line| line.split_once(':'));
+        fields.extend(
+            inherited
+                .filter(|(name, _)| {
+                    sensitive_header(name, |variable| values.get(variable).map(String::as_str))
+                })
+                .map(|(_, value)| value),
+        );
         if let Some(request) = request {
             fields.push(&request.auth_value);
             let form = (request.body_type == BodyType::Form)
@@ -634,8 +684,6 @@ impl Scopes {
                         .filter_map(|line| line.split_once('=')),
                 )
                 .chain(query_pairs(&request.url));
-            // Só resolve as variáveis se algum nome usar uma.
-            let values = LazyCell::new(|| self.values(false, None));
             let upload_pairs = match &request.upload {
                 Some(Upload::Multipart { fields }) => fields
                     .iter()
@@ -797,7 +845,7 @@ impl Scopes {
         let mut probe = blank(&scopes.request);
         probe.url = "http://localhost/".to_owned();
         probe.body_type = BodyType::Text;
-        let mut workspace = scopes.with(probe);
+        let mut workspace = scopes.without_inherited(probe);
         let mut found = HashMap::new();
         for name in names {
             workspace.collections[0].requests[0].body = format!("{{{{{name}}}}}");
@@ -862,7 +910,7 @@ impl Scopes {
         let mut probe = blank(&scopes.request);
         probe.url = "http://localhost/".to_owned();
         probe.body_type = BodyType::Text;
-        let mut workspace = scopes.with(probe);
+        let mut workspace = scopes.without_inherited(probe);
         names
             .into_iter()
             .filter_map(|name| {
@@ -948,6 +996,33 @@ impl Scopes {
         })
     }
 
+    /// Cabeçalhos herdados da requisição, na ordem do envio, com a origem. Não resolve valores:
+    /// uma variável que falta não esconde a lista.
+    pub fn inherited(&self, request: &Request) -> Vec<InheritedView> {
+        let workspace = self.with(request.clone());
+        let Ok(headers) = workspace.inherited_headers(PREVIEW_ID) else {
+            return Vec::new();
+        };
+        headers
+            .into_iter()
+            .map(|header| {
+                let (origin, node) = self.label(header.scope);
+                let masked = !header.value.is_empty() && sensitive_header(header.name, |_| None);
+                InheritedView {
+                    name: header.name.to_owned(),
+                    value: if masked {
+                        MASK.to_owned()
+                    } else {
+                        header.value.to_owned()
+                    },
+                    origin,
+                    node,
+                    state: header.state,
+                }
+            })
+            .collect()
+    }
+
     fn label(&self, scope: Scope<'_>) -> (String, Option<NodeRef>) {
         let id = self.workspace.collections[0].id.clone();
         match scope {
@@ -972,13 +1047,16 @@ impl Scopes {
         let mut probe = blank(request);
         probe.auth_type = request.auth_type;
         let mut workspace = self.with(probe);
-        // Sem textos, a regra aparece mesmo que eles citem uma variável ausente.
+        // Sem textos, a regra aparece mesmo que eles citem uma variável ausente. Os cabeçalhos
+        // herdados também saem: uma variável ausente neles não pode esconder a regra.
         let collection = &mut workspace.collections[0];
         collection.auth_name.clear();
         collection.auth_value.clear();
+        collection.headers.clear();
         for folder in &mut collection.folders {
             folder.auth_name.clear();
             folder.auth_value.clear();
+            folder.headers.clear();
         }
         let mut auth = EffectiveAuth {
             kind: AuthType::None,
@@ -1201,6 +1279,55 @@ impl Scopes {
             }
         }
 
+        // Cada cabeçalho herdado ativo que o envio usa tem a sua sondagem: só a linha dele, no texto
+        // da coleção ou da pasta de origem, com o mesmo número. Assim o erro sai com a linha e a
+        // origem certas, e nenhum outro herdado esconde as variáveis dele. O herdado que a
+        // autenticação em vigor substitui fica de fora, como no envio.
+        let replaced_by_auth = match auth.kind {
+            AuthType::Bearer | AuthType::Basic => Some("Authorization".to_owned()),
+            AuthType::ApiHeader => Some(auth_name.clone()),
+            _ => None,
+        };
+        let mut inherited_probes = Vec::new();
+        for header in self
+            .with(request.clone())
+            .inherited_headers(PREVIEW_ID)
+            .unwrap_or_default()
+        {
+            let target = match header.scope {
+                Scope::Collection(_) => None,
+                Scope::Folder(folder) => Some(folder.path.clone()),
+                _ => continue,
+            };
+            let replaced = replaced_by_auth
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(header.name));
+            if header.state != HeaderState::Active || replaced {
+                continue;
+            }
+            let text = format!(
+                "{}{}: {}",
+                "\n".repeat(header.line.saturating_sub(1)),
+                header.name,
+                header.value
+            );
+            let mut workspace = self.without_inherited(blank(request));
+            let collection = &mut workspace.collections[0];
+            match target {
+                None => collection.headers = text,
+                Some(path) => {
+                    if let Some(folder) = collection
+                        .folders
+                        .iter_mut()
+                        .find(|folder| folder.path == path)
+                    {
+                        folder.headers = text;
+                    }
+                }
+            }
+            inherited_probes.push(workspace);
+        }
+
         let mut effective = request.clone();
         effective.auth_value.clone_from(&auth_value);
         let sensitive = self.sensitive(Some(&effective));
@@ -1211,8 +1338,12 @@ impl Scopes {
         });
         let mut variables = BTreeMap::new();
         let mut errors: Vec<String> = Vec::new();
-        for probe in probes {
-            let workspace = self.with(probe);
+        let mut jobs: Vec<Workspace> = probes
+            .into_iter()
+            .map(|probe| self.without_inherited(probe))
+            .collect();
+        jobs.extend(inherited_probes);
+        for workspace in jobs {
             if let Some(error) = self.invalid_used(&workspace)
                 && !errors.contains(&error)
             {
@@ -1289,6 +1420,7 @@ impl Scopes {
             auth,
             upload,
             graphql,
+            headers: self.inherited(request),
         }
     }
 }

@@ -164,6 +164,7 @@ fn import_resources(resources: &[Resource<'_>], mut notes: Vec<ImportNote>) -> I
         }
         notes.append(&mut tree.walk.notes);
         items.push(ImportedItem::Collection(Collection {
+            headers: String::new(),
             id: new_id(),
             name: name.to_owned(),
             folders: tree.walk.folders,
@@ -358,6 +359,7 @@ impl Tree<'_> {
         template.report(&mut issues);
         self.walk.report(NoteScope::Folder, &label, issues);
         self.walk.folders.push(Folder {
+            headers: String::new(),
             id: new_id(),
             path: path.clone(),
             variables,
@@ -420,6 +422,7 @@ impl Tree<'_> {
         template.report(&mut issues);
         self.walk.report(NoteScope::Request, label, issues);
         self.walk.requests.push(Request {
+            disabled_inherited_headers: Vec::new(),
             id: new_id(),
             name: resource.name().unwrap_or("Sem nome").to_owned(),
             method: non_empty_str(request.get("method"))

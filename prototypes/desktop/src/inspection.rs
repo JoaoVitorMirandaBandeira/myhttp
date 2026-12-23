@@ -3,13 +3,14 @@
 use std::collections::HashMap;
 
 use gpui_kit::{prelude::*, *};
+use myhttp_core::HeaderState;
 
 use crate::{
     Workbench, action,
-    pairs::{flexible_cell, header_cell, table, table_header, table_row},
+    pairs::{fixed_cell, flexible_cell, header_cell, table, table_header, table_row},
     store::{
-        EffectiveAuth, FROM_VAULT, GraphQlPreview, Inspected, Scopes, Screen, auth_label,
-        fake_examples,
+        EffectiveAuth, FROM_VAULT, GraphQlPreview, InheritedView, Inspected, Scopes, Screen,
+        auth_label, fake_examples,
     },
     theme::*,
     upload::render_upload_preview,
@@ -90,6 +91,85 @@ impl Workbench {
         self.store.inspect(&edit, &self.screen(cx))
     }
 
+    /// Desativa, nesta requisição, ou reativa o cabeçalho herdado de mesmo nome.
+    pub fn toggle_inherited_header(&mut self, id: usize, name: &str, cx: &mut Context<Self>) {
+        let off = &mut self.drafts[id].inherited_off;
+        if off.iter().any(|item| item.eq_ignore_ascii_case(name)) {
+            // Tira todas as grafias do nome: um arquivo pode ter `X-A` e `x-a` ao mesmo tempo.
+            off.retain(|item| !item.eq_ignore_ascii_case(name));
+        } else {
+            off.push(name.to_owned());
+        }
+        self.touch(id, cx);
+        cx.notify();
+    }
+
+    /// Cabeçalhos herdados de coleção e pastas, só leitura, com a origem e a opção de desativar
+    /// cada um nesta requisição. Sem herdados, não há nada na tela, nem controle focável.
+    pub fn inherited_headers_panel(&self, id: usize, cx: &Context<Self>) -> Option<Div> {
+        let headers = self.inspection(id, cx).ok()?.headers;
+        if headers.is_empty() {
+            return None;
+        }
+        let rows = headers.into_iter().enumerate().map(|(row, header)| {
+            let name = header.name.clone();
+            let control = match header.state {
+                HeaderState::Replaced => None,
+                HeaderState::Active => Some("Desativar"),
+                HeaderState::Disabled => Some("Reativar"),
+            };
+            table_row(
+                ("inherited-header", row),
+                header.state != HeaderState::Disabled,
+            )
+            .font_family(MONO)
+            .child(
+                flexible_cell(1.)
+                    .text_color(rgb(ACCENT_TEXT))
+                    .child(header.name),
+            )
+            .child(flexible_cell(1.).child(shown_value(&header.value)))
+            .child(flexible_cell(1.4).child(format!(
+                "{} · {}",
+                header.origin,
+                state_label(header.state)
+            )))
+            .child(fixed_cell(110., true).when_some(control, |cell, label| {
+                cell.child(
+                    action("toggle-inherited-header")
+                        .px_2()
+                        .text_size(px(12.))
+                        .text_color(rgb(ACCENT_TEXT))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_inherited_header(id, &name, cx);
+                        })),
+                )
+            }))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pb_3()
+                .child(div().text_color(rgb(TEXT_MUTED)).child(
+                    "Herdados de coleção e pastas. Só leitura: a coleção ou a pasta é quem os edita.",
+                ))
+                .child(
+                    table()
+                        .child(
+                            table_header()
+                                .child(header_cell("Cabeçalho", 1.))
+                                .child(header_cell("Valor", 1.))
+                                .child(header_cell("Origem", 1.4))
+                                .child(fixed_cell(110., true)),
+                        )
+                        .children(rows),
+                ),
+        )
+    }
+
     /// Regra de autenticação em vigor, mesmo que o formulário não possa ser enviado.
     pub fn effective_rule(&self, id: usize, cx: &Context<Self>) -> Div {
         let draft = &self.drafts[id];
@@ -133,6 +213,7 @@ impl Workbench {
         };
         let content = content
             .child(rule_line(inspected.auth, cx))
+            .children(render_inherited_preview(inspected.headers, cx))
             .when_some(inspected.upload.as_ref(), |panel, upload| {
                 panel.child(render_upload_preview(upload))
             })
@@ -193,6 +274,72 @@ impl Workbench {
                 ),
         )
     }
+}
+
+/// Valor de um cabeçalho herdado na tela; vazio aparece como tal.
+fn shown_value(value: &str) -> String {
+    if value.is_empty() {
+        "(vazio)".to_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Estado de um cabeçalho herdado, em texto.
+fn state_label(state: HeaderState) -> &'static str {
+    match state {
+        HeaderState::Active => "enviado",
+        HeaderState::Replaced => "substituído por um nível mais perto",
+        HeaderState::Disabled => "desativado nesta requisição",
+    }
+}
+
+/// Cabeçalhos herdados na prévia, com a origem e o botão que leva até a coleção ou pasta.
+fn render_inherited_preview(headers: Vec<InheritedView>, cx: &Context<Workbench>) -> Option<Div> {
+    if headers.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("Cabeçalhos herdados"),
+            )
+            .children(headers.into_iter().enumerate().map(|(row, header)| {
+                let node = header.node.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .font_family(MONO)
+                    .text_color(rgb(TEXT_SECONDARY))
+                    .child(format!(
+                        "{}: {} · origem: {} · {}",
+                        header.name,
+                        shown_value(&header.value),
+                        header.origin,
+                        state_label(header.state)
+                    ))
+                    .when_some(node, |line, node| {
+                        line.child(
+                            action(("open-inherited-origin", row))
+                                .h(px(28.))
+                                .px_3()
+                                .border_1()
+                                .border_color(rgb(BORDER_STRONG))
+                                .text_color(rgb(ACCENT_TEXT))
+                                .child("Ir para a origem")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_scope(node.clone(), window, cx);
+                                })),
+                        )
+                    })
+            })),
+    )
 }
 
 /// Consulta e variáveis GraphQL, como o envio as manda, com os valores mascarados.

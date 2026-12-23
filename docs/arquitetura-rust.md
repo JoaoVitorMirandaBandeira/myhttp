@@ -50,7 +50,9 @@ Para cada variável vence a última definição nesta ordem crescente de priorid
 
 Coleção e pasta usam os mesmos campos `auth_type`, `auth_name` e `auth_value` da requisição. Nelas, a ausência de `auth_type` equivale a `Herdar`. A busca começa na requisição e sobe pelas pastas até a coleção. `Nenhuma` interrompe a busca. Sem regra, não se acrescenta credencial. O aplicativo Python rejeita `Herdar`.
 
-A autenticação substitui todos os cabeçalhos de mesmo nome, sem distinguir maiúsculas de minúsculas. A API key na URL substitui todas as ocorrências em `params` e na URL e aparece uma única vez. O nome do parâmetro é comparado após decodificar a URL, distinguindo maiúsculas de minúsculas.
+Coleção e pasta podem ter `headers`, com linhas `Nome: valor` como as da requisição. O preparo junta, nesta ordem, os cabeçalhos da coleção, os das pastas da mais externa para a mais interna e os da requisição. Os nomes comparam-se sem distinguir maiúsculas de minúsculas, e o nível mais próximo vence: um herdado com o mesmo nome de um mais próximo fica substituído e não é enviado. Uma linha `# ` nessas listas fica desativada, como na requisição. Para desativar só nesta requisição um cabeçalho herdado, ela guarda o nome em `disabled_inherited_headers`; o `# Nome: valor` da própria requisição não desativa herdados. Ambos os lugares são lidos pelo núcleo, que devolve cada herdado com a origem e o estado (ativo, substituído ou desativado) para a janela e para o envio; o cURL copiado usa o mesmo preparo. Uma requisição sem herdados não muda.
+
+A autenticação substitui todos os cabeçalhos de mesmo nome, herdados ou não, sem distinguir maiúsculas de minúsculas. A API key na URL substitui todas as ocorrências em `params` e na URL e aparece uma única vez. O nome do parâmetro é comparado após decodificar a URL, distinguindo maiúsculas de minúsculas.
 
 ## Linhas desativadas
 

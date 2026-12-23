@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -189,6 +189,38 @@ pub struct Inspection<'a> {
     pub auth_type: AuthType,
     /// Ausente só quando toda a cadeia herda, sem regra explícita.
     pub auth_origin: Option<Scope<'a>>,
+    /// Cabeçalhos herdados de coleção e pastas, com o estado de cada um nesta requisição.
+    pub headers: Vec<InheritedHeader<'a>>,
+}
+
+/// Situação de um cabeçalho herdado de coleção ou pasta, na requisição.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderState {
+    /// Entra no envio.
+    Active,
+    /// Um nível mais perto, ou a própria requisição, define o mesmo nome.
+    Replaced,
+    /// A requisição o desativa em `disabled_inherited_headers`.
+    Disabled,
+}
+
+/// Linha de cabeçalho de uma coleção ou pasta, sem variáveis resolvidas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InheritedHeader<'a> {
+    /// A coleção ou a pasta que define a linha.
+    pub scope: Scope<'a>,
+    /// Posição da linha no texto dela, a partir de 1.
+    pub line: usize,
+    pub name: &'a str,
+    pub value: &'a str,
+    pub state: HeaderState,
+}
+
+/// A requisição, o ambiente ativo e os escopos que ela herda, da própria requisição à coleção.
+struct Located<'a> {
+    request: &'a Request,
+    environment: Option<&'a Environment>,
+    scopes: Vec<Scope<'a>>,
 }
 
 type PreparedPair = (PreparedRequest, Option<PreparedUpload>);
@@ -235,12 +267,8 @@ impl Workspace {
         Ok(prepared.expect("preparação solicitada"))
     }
 
-    fn resolve_request(
-        &self,
-        request_id: &str,
-        preparing: bool,
-        mut secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
-    ) -> Result<(Option<PreparedPair>, Inspection<'_>), PrepareError> {
+    /// Localiza a requisição e monta a cadeia de escopos, sem resolver nada.
+    fn locate(&self, request_id: &str) -> Result<Located<'_>, PrepareError> {
         let mut matches = self.collections.iter().flat_map(|collection| {
             collection
                 .requests
@@ -272,12 +300,42 @@ impl Workspace {
         folders.sort_by_key(|f| std::cmp::Reverse(f.path.len()));
         scopes.extend(folders.into_iter().map(Scope::Folder));
         scopes.push(Scope::Collection(collection));
+        Ok(Located {
+            request,
+            environment,
+            scopes,
+        })
+    }
 
+    /// Cabeçalhos que as coleções e pastas acrescentam à requisição, com o estado de cada um.
+    /// Não resolve valores: serve à janela mesmo quando alguma variável falta.
+    pub fn inherited_headers(
+        &self,
+        request_id: &str,
+    ) -> Result<Vec<InheritedHeader<'_>>, PrepareError> {
+        let located = self.locate(request_id)?;
+        Ok(header_states(&located.scopes, located.request, |text| {
+            plain_name(text, &located.scopes)
+        }))
+    }
+
+    fn resolve_request(
+        &self,
+        request_id: &str,
+        preparing: bool,
+        mut secret: impl FnMut(&str) -> Result<Option<String>, PrepareError>,
+    ) -> Result<(Option<PreparedPair>, Inspection<'_>), PrepareError> {
+        let Located {
+            request,
+            environment,
+            scopes,
+        } = self.locate(request_id)?;
         let auth_origin = scopes
             .iter()
             .copied()
             .find(|scope| scope.auth().0 != AuthType::Inherit);
         let auth = auth_origin.map_or((AuthType::None, "", ""), Scope::auth);
+        let headers = header_states(&scopes, request, |text| plain_name(text, &scopes));
         let mut variables = BTreeMap::new();
         let mut lookup = |key: &str| {
             let mut matches = scopes.iter().filter_map(|&scope| {
@@ -292,7 +350,7 @@ impl Workspace {
             });
             Some((name.as_str(), value.as_str()))
         };
-        let prepared = resolve_fields(request, auth, preparing, |text, field, json| {
+        let prepared = resolve_fields(request, auth, &headers, preparing, |text, field, json| {
             resolve(text, field, json, &mut lookup, &mut secret)
         })?;
         Ok((
@@ -302,8 +360,96 @@ impl Workspace {
                 environment,
                 auth_type: auth.0,
                 auth_origin,
+                headers,
             },
         ))
+    }
+}
+
+/// Nome de cabeçalho resolvido só com variáveis, sem segredos e sem registrar o uso. `None` se
+/// faltar alguma: a precedência usa o texto como veio, e o envio acusa o erro depois.
+fn plain_name(text: &str, scopes: &[Scope<'_>]) -> Option<String> {
+    let mut lookup = |key: &str| {
+        scopes.iter().find_map(|scope| {
+            let (name, value) = scope.variables().get_key_value(key)?;
+            Some((name.as_str(), value.as_str()))
+        })
+    };
+    resolve(text, "cabeçalhos", false, &mut lookup, &mut |_: &str| {
+        Ok(None)
+    })
+    .ok()
+}
+
+/// Cabeçalhos das coleções e pastas da cadeia, na ordem em que o envio os põe: coleção, pastas da
+/// externa para a interna. Cada linha vale para a requisição se nenhum nível mais perto define o
+/// mesmo nome; repetidos no mesmo nível continuam valendo. Os nomes são comparados sem diferenciar
+/// maiúsculas, depois de resolvidos quando dá.
+fn header_states<'a>(
+    scopes: &[Scope<'a>],
+    request: &'a Request,
+    mut plain: impl FnMut(&str) -> Option<String>,
+) -> Vec<InheritedHeader<'a>> {
+    let mut key = |name: &str| {
+        plain(name)
+            .unwrap_or_else(|| name.to_owned())
+            .to_ascii_lowercase()
+    };
+    // A requisição define os nomes das linhas ativas dela; as desativadas não mudam nada.
+    let mut defined: BTreeSet<String> = read_pair_lines(&request.headers, ':')
+        .filter(|line| line.enabled && !line.name.is_empty())
+        .map(|line| key(line.name))
+        .collect();
+    let disabled: BTreeSet<String> = request
+        .disabled_inherited_headers
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    // Do mais perto para o mais longe, para que cada nível veja os de dentro.
+    let mut blocks = Vec::new();
+    for scope in scopes.iter().copied() {
+        let text = match scope {
+            Scope::Collection(collection) => collection.headers.as_str(),
+            Scope::Folder(folder) => folder.headers.as_str(),
+            Scope::Request(_) | Scope::Environment(_) => continue,
+        };
+        let mut block = Vec::new();
+        let mut level = Vec::new();
+        for line in read_pair_lines(text, ':').filter(|line| line.enabled) {
+            let resolved = (!line.name.is_empty()).then(|| key(line.name));
+            let state = match &resolved {
+                Some(name) if defined.contains(name) => HeaderState::Replaced,
+                Some(name)
+                    if disabled.contains(name)
+                        || disabled.contains(&line.name.to_ascii_lowercase()) =>
+                {
+                    HeaderState::Disabled
+                }
+                _ => HeaderState::Active,
+            };
+            if state == HeaderState::Active {
+                level.extend(resolved);
+            }
+            block.push(InheritedHeader {
+                scope,
+                line: line.number,
+                name: line.name,
+                value: line.value,
+                state,
+            });
+        }
+        // Só as linhas que entram no envio definem nomes para os níveis de fora.
+        defined.extend(level);
+        blocks.push(block);
+    }
+    blocks.into_iter().rev().flatten().collect()
+}
+
+/// Rótulo do escopo nas mensagens de erro.
+fn scope_label(scope: Scope<'_>) -> &'static str {
+    match scope {
+        Scope::Folder(_) => "cabeçalhos da pasta",
+        _ => "cabeçalhos da coleção",
     }
 }
 
@@ -564,9 +710,44 @@ fn parse_url(address: &str) -> Result<Url, PrepareError> {
     Ok(url)
 }
 
+/// Cabeçalhos herdados que entram no envio. A regra é a de `parse_pairs`: o valor que a
+/// autenticação substitui não é resolvido.
+fn resolve_inherited(
+    inherited: &[InheritedHeader<'_>],
+    preparing: bool,
+    replaced: Option<&str>,
+    resolve_field: &mut impl FnMut(&str, &str, bool) -> Result<String, PrepareError>,
+) -> Result<Vec<(String, String)>, PrepareError> {
+    inherited
+        .iter()
+        .filter(|header| header.state == HeaderState::Active)
+        .map(|header| {
+            let field = scope_label(header.scope);
+            if preparing && header.name.is_empty() {
+                return Err(PrepareError::Pair {
+                    field,
+                    line: header.line,
+                    separator: ':',
+                });
+            }
+            let location = format!("{field}, linha {}", header.line);
+            let name = resolve_field(header.name, &location, false)?;
+            let value = if replaced
+                .is_some_and(|other| !name.is_empty() && name.eq_ignore_ascii_case(other))
+            {
+                String::new()
+            } else {
+                resolve_field(header.value, &location, false)?
+            };
+            Ok((name, value))
+        })
+        .collect()
+}
+
 fn resolve_fields(
     request: &Request,
     (auth_type, auth_name, auth_value): (AuthType, &str, &str),
+    inherited: &[InheritedHeader<'_>],
     preparing: bool,
     // O terceiro argumento diz se o texto é um corpo JSON, onde `faker` precisa saber as aspas.
     mut resolve_field: impl FnMut(&str, &str, bool) -> Result<String, PrepareError>,
@@ -593,6 +774,8 @@ fn resolve_fields(
         AuthType::Bearer | AuthType::Basic => Some("Authorization"),
         _ => api_header.as_deref(),
     };
+    // Os herdados vêm antes: a requisição, por último, é quem vence no envio.
+    let mut headers = resolve_inherited(inherited, preparing, replaced, &mut resolve_field)?;
     let mut pairs = |text: &str, separator, field, replaced: Option<&str>| {
         parse_pairs(
             text,
@@ -603,7 +786,7 @@ fn resolve_fields(
             &mut resolve_field,
         )
     };
-    let mut headers = pairs(&request.headers, ':', "cabeçalhos", replaced)?;
+    headers.extend(pairs(&request.headers, ':', "cabeçalhos", replaced)?);
     let mut query = pairs(&request.params, '=', "parâmetros", None)?;
     let auth_name = match auth_type {
         AuthType::Basic | AuthType::ApiQuery => resolve_field(auth_name, "autenticação", false)?,

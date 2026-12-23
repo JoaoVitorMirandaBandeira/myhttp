@@ -38,8 +38,8 @@ pub use pairs::{PairError, PairLine, read_pair_lines, write_pair_line};
 pub use persistence::{Migration, MigrationError, SaveError, migrate_workspace};
 pub use reimport::{Duplicate, ReimportError};
 pub use request::{
-    Inspection, PrepareError, PreparedField, PreparedRequest, PreparedUpload, Scope,
-    is_variable_name, resolve_json_preview,
+    HeaderState, InheritedHeader, Inspection, PrepareError, PreparedField, PreparedRequest,
+    PreparedUpload, Scope, is_variable_name, resolve_json_preview,
 };
 pub use secret_refs::SECRET_REF_PREFIX;
 pub use workspace::{

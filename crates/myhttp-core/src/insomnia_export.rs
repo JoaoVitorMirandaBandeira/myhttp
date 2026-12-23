@@ -39,6 +39,7 @@ impl fmt::Debug for InsomniaExport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExportLoss {
     CollectionAuth,
+    InheritedHeaders,
     RequestVariables,
     ActiveEnvironment,
     SharedEnvironments,
@@ -61,6 +62,9 @@ impl fmt::Display for ExportLoss {
         formatter.write_str(match self {
             Self::CollectionAuth => {
                 "Coleções não têm autenticação no formato: ela foi copiada para as pastas e requisições da raiz que a herdavam."
+            }
+            Self::InheritedHeaders => {
+                "Cabeçalhos de coleções e pastas não são exportados: as requisições deixam de receber esses cabeçalhos."
             }
             Self::RequestVariables => "Variáveis de requisição não são exportadas.",
             Self::ActiveEnvironment => "A escolha do ambiente ativo não é exportada.",
@@ -99,6 +103,16 @@ pub fn export_insomnia(workspace: &Workspace) -> InsomniaExport {
         export.lose(ExportLoss::ActiveEnvironment);
     }
     export.check_extra(&workspace.extra);
+    let inherited_headers = workspace.collections.iter().any(|collection| {
+        !collection.headers.is_empty()
+            || collection
+                .folders
+                .iter()
+                .any(|folder| !folder.headers.is_empty())
+    });
+    if inherited_headers {
+        export.lose(ExportLoss::InheritedHeaders);
+    }
     let shadowed = workspace
         .collections
         .iter()

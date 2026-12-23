@@ -29,7 +29,7 @@ O fluxo em duas etapas evita sobrescrever credenciais sem revisão prévia:
 1. **`plan_workspace_migration`** (`myhttp-engine --workspace <arquivo> secrets plan`):
    - Lê o JSON (v1 ou v2) sem modificá-lo;
    - Identifica valores de `auth_value` em texto claro, inclusive os guardados em regras inativas, e variáveis com nomes sensíveis (`token`, `secret`, `password`, `senha`, `api_key`, `api-key` etc.) em coleções, pastas, ambientes, requisições e rascunhos.
-   - Identifica, em `headers` de requisições e rascunhos, os cabeçalhos sensíveis da lista abaixo e os nomeados por regras "API key no header", inclusive em linhas desativadas com `#`. O valor inteiro vai para o cofre (em `Authorization: Bearer xyz`, `Bearer xyz`) e a referência ocupa o lugar dele no próprio cabeçalho.
+   - Identifica, em `headers` de requisições, rascunhos, coleções e pastas, os cabeçalhos sensíveis da lista abaixo e os nomeados por regras "API key no header", inclusive em linhas desativadas com `#`. O valor inteiro vai para o cofre (em `Authorization: Bearer xyz`, `Bearer xyz`) e a referência ocupa o lugar dele no próprio cabeçalho.
    - Não propõe valores que tenham qualquer `{{variável}}`, como `{{prefixo}}-{{token}}`: o envio precisa continuar expandindo o texto, e quem deve ser migrado são as variáveis que o formam. Só são propostas as que têm nome sensível, e a parte literal de um valor como `abc{{x}}` continua no arquivo.
    - Exibe uma prévia mascarada (sem nenhum trecho do valor nos cabeçalhos) e uma referência ilustrativa;
    - Detecta arquivos de backup adjacentes (`.v1.bak`, `.bak` e `.N.bak`) e emite `BackupGuidance` explicando que backups antigos preservam valores em texto claro e orientando validação e limpeza segura após a migração.

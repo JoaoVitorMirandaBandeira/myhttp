@@ -39,6 +39,9 @@ pub struct Collection {
     pub auth_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub auth_value: String,
+    /// Cabeçalhos herdados pelas requisições, no mesmo formato de `Request::headers`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub headers: String,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -55,6 +58,9 @@ pub struct Folder {
     pub auth_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub auth_value: String,
+    /// Cabeçalhos herdados pelas requisições da pasta e das pastas internas.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub headers: String,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -89,6 +95,10 @@ pub struct Request {
     pub folder: String,
     #[serde(default, skip_serializing_if = "Variables::is_empty")]
     pub variables: Variables,
+    /// Cabeçalhos herdados de coleção e pastas que esta requisição desativa, pelo nome, sem
+    /// diferenciar maiúsculas. Não afeta os cabeçalhos da própria requisição.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_inherited_headers: Vec<String>,
     /// Script antes do envio. O núcleo só guarda o texto; quem executa é o motor de scripts.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub script_before: String,

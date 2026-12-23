@@ -33,8 +33,8 @@ pub use history::{
 pub use import::{Import, Summary, read_import, read_import_folder};
 pub use oauth::{FlowKind, Profile};
 pub use preview::{
-    EffectiveAuth, GraphQlPreview, Inspected, MASK, Scopes, Screen, UsedVariable, fake_examples,
-    sensitive_header, sensitive_name,
+    EffectiveAuth, GraphQlPreview, InheritedView, Inspected, MASK, Scopes, Screen, UsedVariable,
+    fake_examples, sensitive_header, sensitive_name,
 };
 pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
@@ -180,6 +180,9 @@ pub struct Form {
     pub url: String,
     pub params: Vec<Row>,
     pub headers: Vec<Row>,
+    /// Cabeçalhos herdados de coleção e pastas que a requisição desativa, pelo nome como está
+    /// no arquivo. Só os que a janela mostra como herdados são alterados por ela.
+    pub inherited_off: Vec<String>,
     pub body_kind: BodyKind,
     /// Índice do formato raw na janela: 0 é JSON e 1 é Texto.
     pub raw_format: usize,
@@ -489,6 +492,7 @@ pub fn new_request() -> Request {
         auth_value: String::new(),
         folder: String::new(),
         variables: BTreeMap::new(),
+        disabled_inherited_headers: Vec::new(),
         script_before: String::new(),
         script_after: String::new(),
         extra: BTreeMap::new(),
@@ -517,6 +521,7 @@ pub fn form_from_request(request: &Request) -> Form {
     describe(&mut params, request, "params");
     let mut headers = lines_to_rows(&request.headers, ':');
     describe(&mut headers, request, "headers");
+    let inherited_off = request.disabled_inherited_headers.clone();
     let mut urlencoded = Vec::new();
     let mut file_path = String::new();
     let mut multipart = Vec::new();
@@ -553,6 +558,7 @@ pub fn form_from_request(request: &Request) -> Form {
         url,
         params,
         headers,
+        inherited_off,
         body_kind,
         raw_format,
         raw,
@@ -760,6 +766,14 @@ pub fn apply_form(original: &Request, form: &Form) -> Result<Request, String> {
 
     if content(&form.headers) != content(&loaded.headers) {
         request.headers = write_rows(&form.headers, "cabeçalhos", ':')?;
+    }
+    if form.inherited_off != loaded.inherited_off {
+        request.disabled_inherited_headers = form
+            .inherited_off
+            .iter()
+            .filter(|name| !name.trim().is_empty())
+            .cloned()
+            .collect();
     }
 
     let kind_changed = form.body_kind != loaded.body_kind || form.raw_format != loaded.raw_format;

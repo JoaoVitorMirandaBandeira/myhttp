@@ -22,6 +22,7 @@ Este guia cobre a janela em `prototypes/desktop`, não o protótipo em Python ne
 - Use `{{nome}}` na URL, nos parâmetros, nos cabeçalhos, no corpo e na autenticação. A ordem de valor é: requisição, ambiente ativo, pastas da mais interna para a externa, coleção.
 - Uma variável que não existe fica em vermelho na URL, e o envio mostra **Variável não definida**, com o nome do ambiente usado.
 - Linhas desativadas em parâmetros, cabeçalhos e formulários (x-www-form-urlencoded) não são enviadas e ficam no arquivo.
+- Coleção e pastas têm a tabela **Cabeçalhos**, na configuração de cada uma. Na aba **Cabeçalhos** da requisição, os herdados aparecem antes da tabela, só para leitura, com o nome, o valor, a origem e o estado. Cada um ativo tem o botão **Desativar**, que vale só para esta requisição; desativado, o botão é **Reativar**. Um herdado substituído por um mais próximo não tem botão. Sem herdados, a aba não mostra nada a mais. Na **Prévia**, a seção **Cabeçalhos herdados** mostra os mesmos itens com a origem e o botão **Ir para a origem**.
 
 ## Corpo e arquivos
 
