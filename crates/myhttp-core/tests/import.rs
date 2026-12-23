@@ -763,6 +763,36 @@ fn request_scripts_are_kept_commented_and_never_run() {
         "// pm.test('ok', () => {})\n// c();\n// d();"
     );
     assert!(!request.script_before.contains("nao_entra"));
+    assert!(!request.script_after.contains("nao_entra"));
+}
+
+#[test]
+fn postman_joins_active_events_and_reports_unknown_listen() {
+    let data = json!({"item": [{
+        "name": "Pedido",
+        "event": [
+            {"listen": "test", "script": {"exec": "primeiro()"}},
+            {"listen": "outro", "script": {"exec": "desconhecido()"}},
+            {"listen": "test", "script": {"exec": ["segundo()"]}}
+        ],
+        "request": "https://example.com"
+    }]});
+    let imported = import_postman_value(&data).unwrap();
+    assert_eq!(
+        imported.notes,
+        [
+            note(NoteScope::Request, "Pedido", ImportIssue::DisabledScripts),
+            note(NoteScope::Request, "Pedido", ImportIssue::Scripts),
+        ]
+    );
+    let ImportedItem::Collection(collection) = imported.item else {
+        panic!("coleção esperada");
+    };
+    assert!(collection.requests[0].script_before.is_empty());
+    assert_eq!(
+        collection.requests[0].script_after,
+        "// primeiro()\n// segundo()"
+    );
 }
 
 #[test]

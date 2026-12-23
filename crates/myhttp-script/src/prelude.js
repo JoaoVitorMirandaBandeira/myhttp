@@ -1,4 +1,4 @@
-((variables, [method, url, rows, text, reason], response, faker, record, change) => {
+((variables, [method, url, rows, text, reason, json], response, faker, record, change) => {
     const {parse, stringify, rawJSON} = JSON;
     const readOnly = () => { throw new TypeError("Este campo é somente leitura."); };
     const fixed = {defineProperty: readOnly, setPrototypeOf: readOnly, preventExtensions: readOnly};
@@ -88,6 +88,8 @@
     // Marca só valores fora de strings. Uma chave sem aspas mantém o corpo como texto.
     function requestBody() {
         if (text === undefined) return {value: undefined};
+        // Corpo de texto nunca vira objeto, mesmo que o conteúdo seja JSON.
+        if (!json) return {value: text};
         const tokens = [];
         const marked = text.replace(/"(?:[^"\\]|\\.)*"|\{\{[^{}]+\}\}(?!\s*:)/g, part => {
             if (part.startsWith("{{")) return '"\\u007b' + (tokens.push(part) - 1) + '"';

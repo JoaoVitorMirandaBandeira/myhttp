@@ -20,6 +20,7 @@ mod import;
 mod oauth;
 mod preview;
 mod scopes;
+mod scripts;
 mod structure;
 mod upload;
 mod vault;
@@ -38,12 +39,16 @@ pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
     scope_target, uses_name,
 };
+pub use scripts::{
+    EnvChange, Phase, ScriptFailure, ScriptJob, ScriptPlan, ScriptReport, ScriptResult, ScriptRun,
+    apply_script_request, has_scripts, run_script, script_request,
+};
 pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef};
 pub use upload::{MultipartKind, MultipartRow, UploadPreview, UploadPreviewField, inspect_path};
 #[cfg(test)]
 pub use vault::test_vault;
 pub use vault::{
-    FROM_VAULT, Prepared, SaveError, can_save, from_session, from_vault, replace_saved,
+    FROM_VAULT, Outgoing, Prepared, SaveError, can_save, from_session, from_vault, replace_saved,
     save_literal, save_session, shared_keyring, shared_vault, system_vault,
 };
 

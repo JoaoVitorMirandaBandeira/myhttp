@@ -281,4 +281,11 @@ impl Outgoing {
             redactor,
         })
     }
+
+    /// Acrescenta valores que um script trouxe para o envio. A tela Detalhes os mascara, mesmo
+    /// que a requisição já não os referencie pelo nome.
+    pub fn with_secrets(mut self, values: Vec<String>) -> Self {
+        self.secrets.extend(values);
+        self
+    }
 }

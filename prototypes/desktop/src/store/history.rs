@@ -34,6 +34,12 @@ pub struct Dispatch {
 }
 
 impl Snapshot {
+    /// Acrescenta valores que um script trouxe para o envio: o histórico os apaga do registro.
+    pub fn with_secrets(mut self, values: Vec<String>) -> Self {
+        self.secrets.extend(values);
+        self
+    }
+
     pub fn record(
         &self,
         history: &History,
