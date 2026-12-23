@@ -235,6 +235,10 @@ impl Run<'_> {
             .chain(workspace.environments.iter().map(|item| &item.variables))
             .chain(collection.requests.iter().map(|request| &request.variables));
         for (name, value) in scopes.flatten() {
+            // Variável que começou como referência do cofre é segredo em qualquer escopo.
+            if value.contains(SECRET_REF_PREFIX) {
+                self.hidden_names.insert(name.clone());
+            }
             if is_sensitive_name(name) {
                 self.masker.add_guessed(value);
             }
@@ -392,9 +396,7 @@ impl Run<'_> {
     ) -> ScriptRun {
         let input = script_request(request);
         for (name, value) in &env {
-            if self.hidden(name) && !value.is_empty() && !SecretRef::is_reference(value) {
-                self.masker.add(value);
-            }
+            self.mask_value(name, value);
         }
         let cancel = self.cancel.clone();
         let variable_error: fn(&str) -> Option<String> = if self.has_environment {
@@ -414,20 +416,21 @@ impl Run<'_> {
             },
         );
 
-        let changes = outcome.env;
+        // Gravação igual ao valor que a etapa já via (por exemplo, uma extração) não é mudança para
+        // o motor, mas vale para as etapas e iterações seguintes: o valor é o que `env` recebeu.
+        let mut changes = outcome.env;
+        changes.extend(outcome.restored.into_iter().filter_map(|name| {
+            let value = env.iter().find(|(key, _)| key == &name)?.1.clone();
+            Some((name, Some(value)))
+        }));
         for (name, change) in &changes {
-            if let Some(value) = change
-                && self.hidden(name)
-                && !value.is_empty()
-            {
-                self.masker.add(value);
+            if let Some(value) = change {
+                self.mask_value(name, value);
             }
         }
         // Valores que o script sobrescreveu ou descartou também podem ter ido aos registros.
         for (name, value) in &outcome.discarded {
-            if self.hidden(name) && !value.is_empty() {
-                self.masker.add(value);
-            }
+            self.mask_value(name, value);
         }
 
         let cancelled = self.cancel.is_cancelled();
@@ -470,9 +473,17 @@ impl Run<'_> {
         }
     }
 
-    /// Nome cujo valor não pode aparecer nos relatórios.
-    fn hidden(&self, name: &str) -> bool {
-        self.hidden_names.contains(name) || is_sensitive_name(name)
+    /// Mascara um valor que o script leu, gravou ou descartou. Nome de segredo conhecido (ambiente
+    /// marcado como secreto ou referência do cofre) vale como certo. Um nome só sensível é palpite,
+    /// com a mesma regra dos dados: um valor curto como `author = "Ana"` não troca o relatório.
+    fn mask_value(&mut self, name: &str, value: &str) {
+        if self.hidden_names.contains(name) {
+            if !value.is_empty() && !SecretRef::is_reference(value) {
+                self.masker.add(value);
+            }
+        } else if is_sensitive_name(name) {
+            self.masker.add_guessed(value);
+        }
     }
 
     /// O workspace da etapa, com a requisição dada e o ambiente como os scripts o deixaram.
