@@ -1031,6 +1031,7 @@ version = "0.2.0"
 dependencies = [
  "base64",
  "myhttp-core",
+ "myhttp-script",
  "myhttp-secrets",
  "myhttp-transport",
  "serde",

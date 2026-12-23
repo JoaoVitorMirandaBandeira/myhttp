@@ -3,10 +3,10 @@
 use std::cell::LazyCell;
 use std::time::Duration;
 
+use myhttp_core::json_path::{self, Segment};
 use myhttp_transport::HttpResponse;
 use serde_json::Value;
 
-use crate::json_path::{self, Segment};
 use crate::mask::{REDACTED, hide_sensitive_keys, is_sensitive_name};
 use crate::plan::{Assertion, Extraction, Source};
 
