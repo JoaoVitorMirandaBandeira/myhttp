@@ -571,6 +571,95 @@ fn multipart_respeita_o_metodo_e_deixa_o_transporte_gerar_o_delimitador() {
 }
 
 #[test]
+fn form_sem_campo_aceito_nao_deixa_o_content_type_nem_o_dado_sem_aviso() {
+    let imported = import(
+        "curl https://x -H 'Content-Type: multipart/form-data; boundary=antigo' -F 'f=<texto' -d a=1",
+    );
+    assert_eq!(imported.request.method, "POST");
+    assert_eq!(imported.request.headers, "");
+    assert_eq!(imported.request.body_type, BodyType::None);
+    assert!(imported.request.body.is_empty());
+    assert_eq!(
+        imported.request.upload,
+        Some(Upload::Multipart { fields: vec![] })
+    );
+    assert!(imported.warnings.iter().any(|w| w.contains("-F")));
+    assert!(
+        imported
+            .warnings
+            .iter()
+            .any(|w| w.contains("todos ignorados"))
+    );
+    assert!(imported.warnings.iter().any(|w| w.contains("prevalece")));
+
+    let imported = import("curl https://x --form-string nome=");
+    assert_eq!(
+        imported.request.upload,
+        Some(Upload::Multipart {
+            fields: vec![UploadField::Text {
+                name: "nome".into(),
+                value: String::new()
+            }]
+        })
+    );
+    assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+}
+
+#[test]
+fn modificador_sem_valor_nao_descarta_o_arquivo() {
+    let cases: [(&str, Option<&str>, Option<&str>); 3] = [
+        (";", None, None),
+        (";type", None, None),
+        (";filename;type=text/plain", None, Some("text/plain")),
+    ];
+    for (modifiers, file_name, content_type) in cases {
+        let imported = import(&format!("curl https://x -F 'f=@/tmp/a.txt{modifiers}'"));
+        assert_eq!(
+            imported.request.upload,
+            Some(Upload::Multipart {
+                fields: vec![UploadField::File {
+                    name: "f".into(),
+                    path: "/tmp/a.txt".into(),
+                    file_name: file_name.map(Into::into),
+                    content_type: content_type.map(Into::into),
+                }],
+            }),
+            "{modifiers}"
+        );
+        assert!(!imported.warnings.is_empty(), "{modifiers}");
+    }
+
+    // Vários arquivos continuam recusados, e o campo inteiro fica de fora.
+    let imported = import("curl https://x -F 'f=@/tmp/a.txt;,/b'");
+    assert!(
+        imported
+            .warnings
+            .iter()
+            .any(|w| w.contains("vários arquivos"))
+    );
+    assert_eq!(
+        imported.request.upload,
+        Some(Upload::Multipart { fields: vec![] })
+    );
+}
+
+#[test]
+fn caminho_relativo_avisa_sem_citar_o_caminho() {
+    let imported = import("curl https://x -F 'f=@foto-segredo.jpg'");
+    assert!(imported.warnings.iter().any(|w| w.contains("relativo")));
+    assert!(!imported.warnings.join(" ").contains("foto-segredo"));
+    // Uma variável no meio do caminho não o torna absoluto.
+    let imported = import("curl https://x -F 'f=@fotos/{{nome}}.jpg'");
+    assert!(imported.warnings.iter().any(|w| w.contains("relativo")));
+    for command in [
+        "curl https://x -F 'f=@/tmp/foto.jpg'",
+        "curl https://x -F 'f=@{{pasta}}/foto.jpg'",
+    ] {
+        clean(command);
+    }
+}
+
+#[test]
 fn avisa_sobre_curingas_e_referencias_de_segredo() {
     assert!(import("curl 'http://x/[1-3]'").warnings[0].contains("curinga"));
     assert!(import("curl 'http://x/{a,b}'").warnings[0].contains("curinga"));
