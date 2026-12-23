@@ -1,7 +1,8 @@
 //! Relatório JUnit XML: uma suíte por iteração e um caso por etapa.
 
-use myhttp_runner::{Report, StepReport, StepStatus};
+use crate::{Report, StepReport, StepStatus};
 
+/// Relatório JUnit XML. Usa os textos já mascarados do [`Report`].
 pub fn to_junit(report: &Report) -> String {
     let steps = report
         .iterations
@@ -48,8 +49,8 @@ pub fn to_junit(report: &Report) -> String {
     xml
 }
 
-/// Falha de preparo, de envio ou de script de antes é `error`; asserção, extração, teste ou script
-/// de depois é `failure`.
+/// Falha de preparo, de envio ou de script antes do envio é `error`; asserção, extração, teste ou
+/// script depois do envio não atendido é `failure`.
 fn outcome(step: &StepReport) -> Option<String> {
     match step.status {
         StepStatus::Sent => None,
@@ -124,7 +125,7 @@ fn escape(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use myhttp_runner::{CheckReport, IterationReport, ScriptReport, TestReport};
+    use crate::{CheckReport, IterationReport, ScriptReport, TestReport};
 
     use super::*;
 

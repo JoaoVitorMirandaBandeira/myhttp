@@ -1,6 +1,6 @@
 # Execução de coleções
 
-O crate `crates/myhttp-runner` (issues `#24` e `#25`) envia uma sequência de requisições, uma por vez, com o preparo do núcleo, o `myhttp-transport` e os scripts antes e depois de cada requisição (`myhttp-script`, descritos em [Scripts](#scripts)). O comando `myhttp-engine run` (issue `#26`) o usa no terminal e em CI; a janela ainda não executa coleções.
+O crate `crates/myhttp-runner` (issues `#24` e `#25`) envia uma sequência de requisições, uma por vez, com o preparo do núcleo, o `myhttp-transport` e os scripts antes e depois de cada requisição (`myhttp-script`, descritos em [Scripts](#scripts)). O comando `myhttp-engine run` (issue `#26`) o usa no terminal e em CI. A janela também executa coleções e pastas pelo menu **Executar…**, com o mesmo runner e tela de progresso; veja [Executar coleções](guia-janela-rust.md#executar-coleções) no guia da janela.
 
 ## Linha de comando
 
@@ -219,7 +219,7 @@ A prévia mascara, além do que tem nome de credencial, as variáveis e colunas 
 - Um valor secreto curto ou comum pode mascarar texto que não é segredo. A regra por nome é ampla: `$.author.name` contém `auth` e sai mascarado.
 - Objetos extraídos são serializados de novo (ordem e formatação podem mudar) e inteiros além de 64 bits perdem precisão.
 - O valor esperado de uma asserção é literal: não aceita `{{variaveis}}`.
-- Sem paralelismo ou cookies entre etapas.
+- Sem paralelismo. A linha de comando não guarda cookies entre etapas; a janela envia com os cookies da aba **Rede**, e as etapas compartilham esses cookies.
 - `run` bloqueia e a linha de comando não mostra progresso ao vivo; chame fora da thread da interface e de um runtime assíncrono. `run_with_progress` avisa o início e o fim de cada etapa executada, só com posição, status, status HTTP, duração e contagem de testes, sem textos.
 - Um script não consegue `async`/`await` nem promessas: falha se deixar uma pendente.
 - O comando trata Ctrl+C (`SIGINT`), não `SIGTERM`.

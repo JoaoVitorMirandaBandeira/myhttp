@@ -197,7 +197,7 @@ impl Workbench {
         match target {
             TabKey::Request(id) => Some(&mut self.drafts[id].auth),
             TabKey::Scope(id) => Some(&mut self.scopes[id].auth),
-            TabKey::Environment(_) | TabKey::Network => None,
+            TabKey::Environment(_) | TabKey::Network | TabKey::Run => None,
         }
     }
 
