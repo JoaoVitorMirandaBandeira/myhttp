@@ -3,7 +3,7 @@
 //! a requisição e o que aparece dos avisos.
 
 use gpui_kit::{prelude::*, *};
-use myhttp_core::{CurlError, CurlImport, Request, import_curl};
+use myhttp_core::{CurlError, CurlImport, Request, Upload, UploadField, import_curl};
 
 use crate::{
     Draft, Workbench, action,
@@ -26,7 +26,28 @@ fn read(text: &str) -> Option<Result<CurlImport, CurlError>> {
     // Uma URL que termina em `/curl` não é o programa: ela tem `://` ou fica sem argumentos.
     let is_curl = program == "curl"
         || (program.ends_with("/curl") && !program.contains("://") && !rest.trim().is_empty());
-    is_curl.then(|| import_curl(text))
+    is_curl.then(|| {
+        import_curl(text).map(|mut imported| {
+            warn_line_breaks(&mut imported);
+            imported
+        })
+    })
+}
+
+/// A tabela Multipart tem um campo de uma linha por valor: a quebra de um valor importado se perde.
+fn warn_line_breaks(imported: &mut CurlImport) {
+    let Some(Upload::Multipart { fields }) = &imported.request.upload else {
+        return;
+    };
+    let broken = fields.iter().any(
+        |field| matches!(field, UploadField::Text { value, .. } if value.contains(['\r', '\n'])),
+    );
+    if broken {
+        imported.warnings.push(
+            "Um campo Multipart tinha quebra de linha no valor; ela foi perdida, porque a tabela usa um campo de uma linha."
+                .into(),
+        );
+    }
 }
 
 /// O formulário não tem nada além do que uma requisição nova já traz. O nome não conta,
@@ -257,7 +278,7 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use myhttp_core::{AuthType, BodyType, CurlError, Request};
+    use myhttp_core::{AuthType, BodyType, CurlError, Request, Upload, UploadField};
 
     use super::{fill, is_blank, read};
     use crate::body::BodyKind;
@@ -391,7 +412,9 @@ mod tests {
     fn multipart_preenche_a_aba_e_impede_sobrescrita_mesmo_com_metodo_e_url_iniciais() {
         let (request, warnings) =
             import("curl -X GET '{{baseUrl}}/' -F tag=um -F 'tag=@a;filename=b;type=text/plain'");
-        assert!(warnings.is_empty());
+        // O caminho `a` é relativo; o aviso existe, mas o campo fica.
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("relativo"));
         let form = form_from_request(&request);
         assert_eq!(form.body_kind, BodyKind::FormData);
         assert_eq!(
@@ -406,6 +429,33 @@ mod tests {
             apply_form(&new_request(), &form).unwrap().upload,
             request.upload
         );
+    }
+
+    #[test]
+    fn uma_quebra_de_linha_em_campo_multipart_gera_aviso_sem_expor_o_valor() {
+        let (request, warnings) =
+            import("curl https://exemplo.test --form-string 'linhas=um\ndois' -F tag=x");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("quebra de linha"));
+        assert!(!warnings[0].contains("dois"));
+        // O valor chega à requisição importada; a tabela, que tem uma linha, é que o perde.
+        assert_eq!(
+            request.upload,
+            Some(Upload::Multipart {
+                fields: vec![
+                    UploadField::Text {
+                        name: "linhas".into(),
+                        value: "um\ndois".into()
+                    },
+                    UploadField::Text {
+                        name: "tag".into(),
+                        value: "x".into()
+                    },
+                ]
+            })
+        );
+        let (_, warnings) = import("curl https://exemplo.test -F tag=x");
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
