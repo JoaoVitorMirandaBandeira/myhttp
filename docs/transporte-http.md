@@ -83,6 +83,38 @@ Motivações principais:
 
 Limites: não há proxy com autenticação nem chave protegida por senha; cookies de sessão somem ao fechar e, sem lista de sufixos, não são compartilhados com subdomínios; mover o workspace deixa as preferências para trás; com duas janelas no mesmo workspace, a última gravação vence; o formulário não salvo se perde ao fechar a janela, como o de ambientes.
 
+## Respostas `text/event-stream` em partes (`#183`)
+
+### O que existe no transporte
+- **API**: `TransportClient::send_events` e `send_upload_events` (e `HttpRuntime::spawn_events`, que devolve `InFlightDelivery`) recebem um callback `FnMut(SseEvent) + Send`. `send` e `send_upload` não mudaram.
+- **Quando entrega em partes**: só com status 2xx e media type `text/event-stream` (com ou sem parâmetros, sem diferenciar maiúsculas), e método diferente de `HEAD`. Qualquer outra resposta volta como `Delivery::Complete`, igual a `send`, inclusive um `404` com `text/event-stream`.
+- **Tempo limite**: o total (30 s por padrão) vale até os cabeçalhos, com os redirecionamentos. Depois disso, o corpo do stream não tem limite de tempo; quem decide o fim é o servidor, ou o cancelamento. O de conexão continua valendo. Na resposta comum, o total continua cobrindo o corpo.
+- **Tamanho**: `max_body_bytes` não vale para o stream. Quem usa o callback decide quanto guardar.
+- **Fim**: `EventStream::finished()` devolve sempre um `StreamEnd`: `received_bytes` (bytes do corpo lidos da rede), `total` (desde o início do envio no transporte até o fim) e `error` (`None` no fim normal; motivo da queda ou `Cancelled`). Os eventos já entregues valem nos dois casos, e `rest` traz o texto do bloco que não chegou a uma linha em branco.
+- **Cancelamento**: `CancelHandle::cancel` encerra a leitura logo, mesmo com o servidor em silêncio (o teste de integração exige menos de 500 ms).
+- **Arquivo**: o envio com `UploadBody` segura os arquivos enquanto o corpo do stream é lido.
+
+### O leitor de eventos (`src/sse.rs`)
+- Função pura `SseParser::push(bytes) -> Vec<SseEvent>`, que aceita pedaços de qualquer tamanho. Cobre `\n`, `\r\n` e `\r` (um `\r` no fim do pedaço já fecha a linha, e o `\n` seguinte é ignorado), BOM no começo do fluxo, linhas de comentário, `event`, `id` (persistente entre eventos, sem NUL), `retry` (ignorado: não há reconexão) e campos sem `:`.
+- Um bloco só vira evento se tiver algum `data`, como manda a especificação. Um bloco sem linha em branco no fim do fluxo não vira evento: `finish()` o devolve como texto (`rest`), e ele entra só no texto de Copiar e Salvar.
+- Cada evento guarda o texto bruto que chegou (`raw`): as linhas, com `\n` no lugar de `\r\n` e `\r`, o BOM removido e a linha em branco final. Comentários e campos desconhecidos continuam no bruto.
+- Limites: `MAX_EVENT_BYTES` (256 KiB) para os dados e para o texto bruto de um evento, e `MAX_LINE_BYTES` (256 KiB + 1 KiB) por linha, para que um JSON de uma linha só caiba. O que passa disso é cortado no limite de caractere UTF-8, e o evento sai com `truncated = true`. Um bloco só de comentários não cresce além do limite do bruto.
+
+### Na janela
+- A resposta fica em `ResponseState::Sending` com `LiveStream` enquanto chega, e mostra **Recebendo** com a contagem e a lista. Depois do fim, vira `Complete`, com o mesmo modo de lista.
+- O registro (`prototypes/desktop/src/event_log.rs`) guarda até 1.000 eventos ou 1 MiB, contando o texto bruto, os dados, o tipo e o id de cada um (um id grande que se repete conta em cada evento). O que sai conta em `dropped` e em bytes, e a tela avisa. A lista desenha os últimos 200 eventos guardados, também com aviso.
+- O redesenho roda a cada 150 ms e só quando chegou evento. A tela guarda uma foto da lista. Com a rolagem no fim (com 24 px de folga), a foto acompanha os eventos novos; ao subir, só a lista para, e a tela mostra "N evento(s) novo(s) abaixo" com o botão **Ir para o fim**. Os números (recebidos, guardados, descartados, cortados) seguem o registro mesmo com a lista parada, então o aviso de descarte aparece na hora. Mudar a altura da área (por exemplo, ao abrir um evento) não tira o acompanhamento. Ao terminar, a foto é trocada uma última vez pelo registro completo.
+- Ao abrir um evento, os dados aparecem formatados se forem JSON válido. O corte é de 16 KiB.
+- **Cancelar** encerra a conexão e mantém o que chegou, com o motivo. A resposta fica como `Complete`, com o corpo parcial.
+- **Copiar corpo** e **Salvar corpo…** usam o texto recebido: o bruto de cada evento guardado, na ordem, mais o bloco final sem fim, se houver. Eventos que saíram da memória não entram, e a tela avisa. Eventos cortados ao chegar também são avisados, porque o texto sai cortado. O aviso do último salvamento aparece também no stream.
+- O **script de depois** roda só num fim normal. `res.text` é o texto recebido (o mesmo de Copiar), e o script ganha uma nota se houve descarte. Cancelado ou com queda, o script não roda, como não roda quando o corpo de uma resposta comum falha.
+- O histórico registra um envio só, ao terminar: `Outcome::Response` com o status e `size` igual a `received_bytes` (bytes da rede), e a duração igual a `total`. Vale também quando a resposta caiu ou foi cancelada depois dos cabeçalhos. Antes dos cabeçalhos, vale o desfecho de falha, como sempre. O tempo do script de antes não entra na duração.
+
+### Limites atuais
+- Reconexão automática, `Last-Event-ID` em nova conexão, WebSocket e gRPC ficam fora.
+- A lista da tela mostra no máximo 200 eventos de uma vez; os demais guardados aparecem só no texto copiado ou salvo.
+- Enquanto o stream chega, não há abas **Cabeçalhos** e **Detalhes**; depois do fim, elas aparecem com os dados da resposta, como em qualquer outra.
+
 ## Envio de arquivo e multipart (`#17`)
 
 ### O que existe no transporte
@@ -117,5 +149,6 @@ A suíte de integração em `crates/myhttp-transport/tests/transport.rs` e `crat
 - Timeout (`ErrorKind::Timeout`), cancelamento prévio e em voo (`ErrorKind::Cancelled`) sem bloquear a thread chamadora;
 - Limite de corpo por `Content-Length` e por streaming chunked (`ErrorKind::BodyTooLarge`), além de `HEAD` sem corpo;
 - Envio de arquivo e multipart (`tests/transport/upload.rs`): bytes exatos, campos repetidos, nomes com acento, aspas e quebra de linha, MIME, arquivo vazio e maior que o bloco, HTTP/1.1, HTTP/2, proxy em forma absoluta e `CONNECT`, reabertura em `307`/`308`, arquivo inutilizável antes de conectar, mudança de tamanho, cancelamento, tempo limite e resposta antecipada;
+- Stream `text/event-stream` (`tests/transport/sse.rs`): eventos entregues um a um, com o stream passando de um limite total reduzido para 300 ms (o padrão é 30 s) sem cair; timeout nos cabeçalhos e no envio comum; `send` comum seguindo o corpo inteiro; status de erro com `text/event-stream` como resposta comum; cancelamento com servidor em silêncio mantendo o que chegou (menos de 500 ms); queda no meio com o motivo; bloco final sem linha em branco como `rest`; e envio com arquivo entregando eventos da resposta. O leitor puro (linhas de 100 KiB sem corte, limites, BOM, CR/LF divididos) é coberto pelos testes de `src/sse.rs`. Na janela, `live_http` abre um stream num servidor local e `event_log`, `response_stream` cobrem registro, descarte, rolagem e contagem pendente;
 - Respostas `401`/`403` preservadas como `HttpResponse` inspecionável separadas de falhas `Connect`, `Dns` e `Proxy`;
 - Execução ponta a ponta do comando `myhttp-engine send --json` sem expor segredos no `stdout`/`stderr`.

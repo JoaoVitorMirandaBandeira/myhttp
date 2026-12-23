@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use http::{HeaderName, HeaderValue, Method};
 use http_body_util::BodyExt;
+use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -12,16 +13,40 @@ use rustls::RootCertStore;
 use rustls::crypto::SecureRandom;
 use rustls::server::ParsedCertificate;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::sync::oneshot;
 use url::Url;
 
 use crate::alert::{AlertConnector, OpenedConnection};
 use crate::config::{CancelHandle, RedirectPolicy, TlsOptions, TransportOptions};
 use crate::error::{TransportError, classify_client_error, classify_hyper_error};
 use crate::proxy::{CompiledProxy, TransportConnector};
-use crate::response::{HttpResponse, HttpVersion, RedirectHop, ResponseTiming};
-use crate::upload::{self, RequestBody, UploadBody, UploadFailure};
+use crate::response::{
+    Delivery, EventStream, HttpResponse, HttpVersion, RedirectHop, ResponseTiming, StreamEnd,
+};
+use crate::sse::{SseEvent, SseParser};
+use crate::upload::{self, RequestBody, UploadBody, UploadFailure, UploadGuard};
 
 type HyperClient = Client<AlertConnector<HttpsConnector<TransportConnector>>, RequestBody>;
+
+/// Quem recebe cada evento de um stream, na ordem em que chegam.
+pub(crate) type EventSink = Box<dyn FnMut(SseEvent) + Send>;
+
+/// Resposta com cabeçalhos recebidos, cujo corpo `text/event-stream` ainda será lido.
+pub(crate) struct StreamStep {
+    head: HttpResponse,
+    body: Incoming,
+    failure: UploadFailure,
+    /// Mantém os arquivos do envio abertos enquanto o corpo ainda é lido.
+    guard: Option<UploadGuard>,
+    events: EventSink,
+    started: Instant,
+}
+
+/// Resultado de um salto até o corpo: resposta comum já lida, ou stream a ser lido.
+enum Step {
+    Complete(HttpResponse),
+    Stream(StreamStep),
+}
 
 /// Cliente HTTP/HTTPS reutilizável apoiado por `hyper` + `rustls`.
 #[derive(Clone)]
@@ -76,7 +101,9 @@ impl TransportClient {
         request: &PreparedRequest,
         cancel: CancelHandle,
     ) -> Result<HttpResponse, TransportError> {
-        self.exchange(request, None, cancel).await
+        self.exchange(request, None, cancel, None)
+            .await?
+            .into_response()
     }
 
     /// Como [`Self::send`], com o corpo lido de arquivos durante o envio.
@@ -89,17 +116,39 @@ impl TransportClient {
         upload: &UploadBody,
         cancel: CancelHandle,
     ) -> Result<HttpResponse, TransportError> {
-        if request.method == Method::HEAD {
-            return Err(TransportError::invalid_request(
-                "HEAD não tem corpo; use outro método para enviar arquivo ou formulário.",
-            ));
-        }
-        if request.body.is_some() {
-            return Err(TransportError::invalid_request(
-                "A requisição já tem um corpo; remova-o para enviar arquivo ou formulário.",
-            ));
-        }
-        self.exchange(request, Some(upload), cancel).await
+        check_upload_request(request)?;
+        self.exchange(request, Some(upload), cancel, None)
+            .await?
+            .into_response()
+    }
+
+    /// Como [`Self::send`], mas entrega cada evento a `on_event` à medida que chega quando a
+    /// resposta é `text/event-stream` com 2xx.
+    ///
+    /// Nesse caso, o limite total de tempo só vale até os cabeçalhos; o de conexão continua
+    /// valendo, e o corpo pode durar o quanto o servidor quiser até o cancelamento. Qualquer
+    /// outra resposta volta como [`Delivery::Complete`], igual a `send`.
+    pub async fn send_events(
+        &self,
+        request: &PreparedRequest,
+        cancel: CancelHandle,
+        on_event: impl FnMut(SseEvent) + Send + 'static,
+    ) -> Result<Delivery, TransportError> {
+        self.exchange(request, None, cancel, Some(Box::new(on_event)))
+            .await
+    }
+
+    /// Como [`Self::send_events`], com o corpo lido de arquivos, como [`Self::send_upload`].
+    pub async fn send_upload_events(
+        &self,
+        request: &PreparedRequest,
+        upload: &UploadBody,
+        cancel: CancelHandle,
+        on_event: impl FnMut(SseEvent) + Send + 'static,
+    ) -> Result<Delivery, TransportError> {
+        check_upload_request(request)?;
+        self.exchange(request, Some(upload), cancel, Some(Box::new(on_event)))
+            .await
     }
 
     async fn exchange(
@@ -107,19 +156,26 @@ impl TransportClient {
         request: &PreparedRequest,
         upload: Option<&UploadBody>,
         cancel: CancelHandle,
-    ) -> Result<HttpResponse, TransportError> {
+        events: Option<EventSink>,
+    ) -> Result<Delivery, TransportError> {
         if cancel.is_cancelled() {
             return Err(TransportError::cancelled());
         }
 
-        let exchange = self.send_with_redirects(request, upload, &cancel);
-        tokio::select! {
+        // O limite total cobre os cabeçalhos e, na resposta comum, o corpo. O stream sai do
+        // `timeout` logo depois dos cabeçalhos, e o corpo dele é lido fora dele.
+        let exchange = self.send_with_redirects(request, upload, &cancel, events);
+        let step = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(TransportError::cancelled()),
             timed = tokio::time::timeout(self.options.timeout, exchange) => match timed {
                 Ok(result) => result,
                 Err(_) => Err(TransportError::timeout()),
             }
+        }?;
+        match step {
+            Step::Complete(response) => Ok(Delivery::Complete(response)),
+            Step::Stream(stream) => Ok(start_stream(stream, &cancel)),
         }
     }
 
@@ -128,7 +184,8 @@ impl TransportClient {
         initial: &PreparedRequest,
         mut upload: Option<&UploadBody>,
         cancel: &CancelHandle,
-    ) -> Result<HttpResponse, TransportError> {
+        mut events: Option<EventSink>,
+    ) -> Result<Step, TransportError> {
         let started = Instant::now();
         let mut method = initial.method.clone();
         let mut current_url = initial.url.clone();
@@ -157,7 +214,7 @@ impl TransportClient {
 
             // Os arquivos são reabertos a cada salto. A guarda vale até o fim dele e abandona o
             // que não tiver sido enviado, inclusive em cancelamento e tempo limite.
-            let (payload, failure, _upload_guard) = match upload {
+            let (payload, failure, upload_guard) = match upload {
                 Some(upload) => {
                     let opened = upload::open(upload, self.random).await?;
                     opened.apply_headers(hop_headers.get_or_insert_with(|| headers.clone()));
@@ -256,6 +313,33 @@ impl TransportClient {
                 .map(ToString::to_string)
                 .filter(|value| !value.is_empty());
 
+            // Só o stream de eventos sai daqui sem ler o corpo: resposta 2xx `text/event-stream`
+            // para quem pediu eventos. Os demais casos seguem como antes.
+            let streamable = method != Method::HEAD
+                && (200..300).contains(&status)
+                && is_event_stream(content_type.as_deref());
+            if streamable && let Some(events) = events.take() {
+                let head = HttpResponse {
+                    status,
+                    reason,
+                    version,
+                    final_url: current_url,
+                    redirects,
+                    headers: response_headers,
+                    body: Vec::new(),
+                    content_type,
+                    timing: ResponseTiming { ttfb, total: ttfb },
+                };
+                return Ok(Step::Stream(StreamStep {
+                    head,
+                    body: response.into_body(),
+                    failure,
+                    guard: upload_guard,
+                    events,
+                    started,
+                }));
+            }
+
             let response_body = if method == Method::HEAD {
                 Vec::new()
             } else {
@@ -273,7 +357,7 @@ impl TransportClient {
             }
 
             let total = started.elapsed();
-            return Ok(HttpResponse {
+            return Ok(Step::Complete(HttpResponse {
                 status,
                 reason,
                 version,
@@ -283,9 +367,106 @@ impl TransportClient {
                 body: response_body,
                 content_type,
                 timing: ResponseTiming { ttfb, total },
-            });
+            }));
         }
     }
+}
+
+/// Confere o que `send_upload` e `send_upload_events` exigem antes de abrir qualquer arquivo.
+fn check_upload_request(request: &PreparedRequest) -> Result<(), TransportError> {
+    if request.method == Method::HEAD {
+        return Err(TransportError::invalid_request(
+            "HEAD não tem corpo; use outro método para enviar arquivo ou formulário.",
+        ));
+    }
+    if request.body.is_some() {
+        return Err(TransportError::invalid_request(
+            "A requisição já tem um corpo; remova-o para enviar arquivo ou formulário.",
+        ));
+    }
+    Ok(())
+}
+
+/// `text/event-stream`, com ou sem parâmetros (`charset`), sem diferenciar maiúsculas.
+fn is_event_stream(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// Entrega o stream: o corpo passa a ser lido numa tarefa própria, que não tem limite total.
+fn start_stream(step: StreamStep, cancel: &CancelHandle) -> Delivery {
+    let (end_sender, end_receiver) = oneshot::channel();
+    tokio::spawn(pump_events(
+        step.body,
+        step.failure,
+        step.guard,
+        cancel.clone(),
+        step.events,
+        step.started,
+        end_sender,
+    ));
+    Delivery::Stream(EventStream {
+        head: step.head,
+        end: end_receiver,
+    })
+}
+
+/// Lê o corpo até o fim e entrega os eventos. O resultado final vai por `end`.
+async fn pump_events(
+    mut body: Incoming,
+    failure: UploadFailure,
+    // Só fica vivo até o fim do corpo: segura os arquivos do envio.
+    _guard: Option<UploadGuard>,
+    cancel: CancelHandle,
+    mut events: EventSink,
+    started: Instant,
+    end: oneshot::Sender<StreamEnd>,
+) {
+    let (received_bytes, rest, error) =
+        read_events(&mut body, &failure, &cancel, &mut events).await;
+    let _ = end.send(StreamEnd {
+        received_bytes,
+        total: started.elapsed(),
+        error,
+        rest,
+    });
+}
+
+/// Lê o corpo até o fim, a queda ou o cancelamento. Devolve sempre os bytes recebidos, o texto
+/// que não formou evento e o motivo do fim, se houve um.
+async fn read_events(
+    body: &mut Incoming,
+    failure: &UploadFailure,
+    cancel: &CancelHandle,
+    events: &mut EventSink,
+) -> (u64, String, Option<TransportError>) {
+    let mut parser = SseParser::new();
+    let mut received = 0_u64;
+    let error = loop {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break Some(TransportError::cancelled()),
+            error = failure.wait() => break Some(error),
+            frame = body.frame() => frame,
+        };
+        let Some(frame) = next else {
+            break None;
+        };
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(err) => break Some(classify_hyper_error(&err)),
+        };
+        if let Some(chunk) = frame.data_ref() {
+            received = received.saturating_add(chunk.len() as u64);
+            for event in parser.push(chunk) {
+                events(event);
+            }
+        }
+    };
+    // Igual à resposta comum: uma falha de arquivo registrada no envio vence o fim do corpo.
+    let error = error.or_else(|| failure.error());
+    (received, parser.finish(), error)
 }
 
 fn build_tls_config(tls: &TlsOptions) -> Result<rustls::ClientConfig, TransportError> {
