@@ -32,7 +32,8 @@ impl Output {
         text.shrink_to_fit();
         let out = &mut self.outcome;
         if let Some(passed) = passed {
-            out.tests_truncated |= cut || out.tests.len() >= limits.max_tests;
+            // Só um teste perdido pelo limite conta; um nome cortado ainda está registrado.
+            out.tests_truncated |= out.tests.len() >= limits.max_tests;
             if out.tests.len() < limits.max_tests {
                 out.tests.push(Test { name: text, passed });
             }

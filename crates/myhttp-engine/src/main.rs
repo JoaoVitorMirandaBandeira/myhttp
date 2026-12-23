@@ -427,7 +427,7 @@ fn warn_scripts(workspace: &Workspace, selected: impl Fn(&str) -> bool) {
                 && selected(&request.id)
         })
     {
-        eprintln!("Aviso: o myhttp-engine não executa os scripts das requisições.");
+        eprintln!("Aviso: o comando `send` não executa os scripts das requisições.");
     }
 }
 
