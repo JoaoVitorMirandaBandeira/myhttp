@@ -13,7 +13,12 @@ use myhttp_core::{read_pair_lines, write_pair_line};
 use crate::store::{
     Row, carry_bare, continued, keep_origins, query_parts, query_string, sensitive_header,
 };
-use crate::{Workbench, action, completion, field, theme::*};
+use crate::{
+    Workbench, action,
+    completion::{self, CompletionSource, VariableTarget},
+    field,
+    theme::*,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PairKind {
@@ -220,19 +225,8 @@ impl PairEditor {
                         this.pair_editor_mut(request, kind)
                             .mark_typed(input.entity_id(), cx);
                         this.pairs_changed(request, kind, window, cx);
-                        match (kind, column) {
-                            (PairKind::Headers, 0) => {
-                                this.completion_header_key_changed(request, input, cx);
-                            }
-                            (PairKind::Headers, 1) => {
-                                this.completion_header_value_changed(
-                                    request, input, &key_state, cx,
-                                );
-                            }
-                            (_, 0 | 1) => {
-                                this.completion_variables_changed(request, input, cx);
-                            }
-                            _ => {}
+                        if let Some(source) = pair_source(request, kind, column, &key_state) {
+                            this.completion_input_changed(&source, input, cx);
                         }
                     }
                     InputEvent::Focus => cx.notify(),
@@ -536,26 +530,38 @@ impl PairEditor {
                                     })),
                             ),
                         )
-                        .child(completion_input_cell(&row.key, 1., true, window, cx))
+                        .child(completion_input_cell(
+                            &row.key,
+                            1.,
+                            true,
+                            pair_source(request, kind, 0, &row.key),
+                            window,
+                            cx,
+                        ))
                         .child(
-                            completion_input_cell(&row.value, 1., true, window, cx).when(
-                                row.masked || row.revealed,
-                                |cell| {
-                                    cell.child(
-                                        action("show-header")
-                                            .flex_none()
-                                            .px_1()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(ACCENT_TEXT))
-                                            .child(if row.revealed { "Ocultar" } else { "Mostrar" })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let editor = this.pair_editor_mut(request, kind);
-                                                editor.rows[i].revealed = !editor.rows[i].revealed;
-                                                cx.notify();
-                                            })),
-                                    )
-                                },
-                            ),
+                            completion_input_cell(
+                                &row.value,
+                                1.,
+                                true,
+                                pair_source(request, kind, 1, &row.key),
+                                window,
+                                cx,
+                            )
+                            .when(row.masked || row.revealed, |cell| {
+                                cell.child(
+                                    action("show-header")
+                                        .flex_none()
+                                        .px_1()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(ACCENT_TEXT))
+                                        .child(if row.revealed { "Ocultar" } else { "Mostrar" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let editor = this.pair_editor_mut(request, kind);
+                                            editor.rows[i].revealed = !editor.rows[i].revealed;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                         )
                         .child(input_cell(&row.description, 1.2, false, window, cx))
                         .child(
@@ -668,10 +674,33 @@ pub fn input_cell(
         )
 }
 
+/// A fonte de sugestões de uma célula de par, pela coluna: cabeçalhos têm nomes e valores, os
+/// outros pares têm só variáveis, e a descrição não tem sugestões. O valor do cabeçalho precisa da
+/// chave da mesma linha.
+fn pair_source(
+    request: usize,
+    kind: PairKind,
+    column: u8,
+    key: &Entity<InputState>,
+) -> Option<CompletionSource> {
+    match (kind, column) {
+        (PairKind::Headers, 0) => Some(CompletionSource::HeaderKey { request }),
+        (PairKind::Headers, 1) => Some(CompletionSource::HeaderValue {
+            request,
+            key: key.clone(),
+        }),
+        (_, 0 | 1) => Some(CompletionSource::Variables(VariableTarget::Request(
+            request,
+        ))),
+        _ => None,
+    }
+}
+
 fn completion_input_cell(
     state: &Entity<InputState>,
     weight: f32,
     mono: bool,
+    source: Option<CompletionSource>,
     window: &Window,
     cx: &Context<Workbench>,
 ) -> Div {
@@ -681,6 +710,7 @@ fn completion_input_cell(
         })
         .child(completion::input_with_completion(
             state,
+            source,
             cx,
             Input::new(state)
                 .appearance(false)

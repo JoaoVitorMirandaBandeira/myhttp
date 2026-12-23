@@ -91,6 +91,24 @@ fn a_new_request_keeps_the_scripts_from_the_window() {
 }
 
 #[test]
+fn script_so_com_espacos_nao_conta_mas_o_texto_fica_salvo() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    let mut store = open(&dir.file());
+
+    let mut form = form_from_request(&new_request());
+    form.url = "http://localhost/espacos".into();
+    form.script_before = " \n\t ".into();
+    assert!(!has_scripts(&form));
+    let (collection, index) = store.save_request(None, &form, Active::Keep).unwrap();
+
+    let reopened = open(&dir.file());
+    let saved = &reopened.workspace().collections[collection].requests[index];
+    assert_eq!(saved.script_before, " \n\t ");
+    assert!(!has_scripts(&form_from_request(saved)));
+}
+
+#[test]
 fn multiline_scripts_keep_indentation_accents_and_braces_through_draft_and_save() {
     // O texto vem do editor da aba: várias linhas, indentação de 4 espaços, acentos e `{{x}}`,
     // que no script não é referência de variável.

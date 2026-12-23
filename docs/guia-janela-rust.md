@@ -135,7 +135,7 @@ teste("responde em menos de 1 s", res.tempo < 1000);
 console.log("tempo:", res.tempo, "ms");
 ```
 
-**Autocompletar.** Ao digitar `env.`, `req.`, `res.` (só em **Depois da resposta**), `faker.` ou o começo de um nome de topo (`env`, `req`, `res`, `teste`, `faker`, `console.log`), a lista aparece. `env.` mostra as variáveis em vigor, com o valor mascarado quando for segredo. ↑ e ↓ escolhem, **Enter** ou **Tab** aceitam, **Esc** fecha. Não sugere dentro de aspas nem em comentário. Dentro de script, `{{nome}}` é texto comum: escreva `env.nome`.
+**Autocompletar.** Ao digitar `env.`, `req.`, `res.` (só em **Depois da resposta**), `faker.` ou o começo de um nome de topo (`env`, `req`, `res`, `teste`, `faker`, `console.log`), a lista aparece. `env.` mostra as variáveis em vigor, com o valor mascarado quando for segredo. ↑ e ↓ escolhem, **Enter** ou **Tab** aceitam, **Esc** fecha. **Ctrl+Espaço** abre a lista quando ela não apareceu sozinha: no editor vazio ou no começo de uma palavra, mostra os nomes de topo; com o nome já completo, mostra o que combina. Não sugere dentro de aspas nem em comentário. Dentro de script, `{{nome}}` é texto comum: escreva `env.nome`.
 
 **Editor.** Números de linha, cores de JavaScript e indentação de 4 espaços. Um editor vazio mostra um exemplo de uma linha.
 
@@ -250,6 +250,7 @@ Ao importar do Postman, coleções, pastas e requisições entram, mas os **scri
 - **Ctrl+W**: fecha a aba ativa. Pergunta se há alterações, exceto na aba **Rede**, que fecha sem perguntar.
 - **Ctrl+Tab** e **Ctrl+Shift+Tab**: próxima e anterior aba.
 - **Ctrl+K**: foca a busca. Com ela focada, ↑ e ↓ selecionam o resultado anterior ou seguinte na árvore, e **Enter** abre o selecionado.
+- **Ctrl+Espaço** num campo de texto (URL, parâmetros, cabeçalhos, autenticação, corpo e scripts): abre as sugestões do ponto do cursor, mesmo sem texto novo. Não digita espaço nem altera a requisição.
 - **Esc**: fecha diálogo, menu ou popover; cancela verbo personalizado; volta da tela OAuth 2.
 - **F2** renomeia e **Delete** exclui na árvore; **Menu** ou **Shift+F10** abre o menu.
 - Com a tela OAuth 2 aberta, os atalhos das abas não valem. Use **Salvar configuração**.

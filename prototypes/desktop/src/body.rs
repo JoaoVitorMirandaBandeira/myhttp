@@ -12,7 +12,7 @@ use gpui_kit::{
 
 use crate::{
     Choice, ChoiceState, Workbench, action, choice,
-    completion::editor_with_completion,
+    completion::{CompletionSource, VariableTarget, editor_with_completion},
     environments::pending_message,
     json_format::{apply_format, diagnose_json, format_pasted_json, missing_json_variables},
     pairs::{PairEditor, PairKind},
@@ -402,7 +402,13 @@ impl Workbench {
                     .flex_col()
                     .flex_grow(1.)
                     .flex_shrink_0()
-                    .child(code_box("Corpo raw", &body.raw, body.raw_format == 0, cx))
+                    .child(code_box(
+                        "Corpo raw",
+                        &body.raw,
+                        body.raw_format == 0,
+                        request,
+                        cx,
+                    ))
                     .when_some(
                         (body.raw_format == 0)
                             .then(|| body.raw_format_error.clone())
@@ -446,7 +452,7 @@ impl Workbench {
                                         .text_color(rgb(TEXT_MUTED))
                                         .child("Query"),
                                 )
-                                .child(code_box("Query", &body.gql_query, false, cx)),
+                                .child(code_box("Query", &body.gql_query, false, request, cx)),
                         )
                         .child(
                             div()
@@ -493,6 +499,7 @@ impl Workbench {
                                     "Variáveis GraphQL (JSON)",
                                     &body.gql_variables,
                                     true,
+                                    request,
                                     cx,
                                 )),
                         ),
@@ -548,9 +555,11 @@ fn code_box(
     label: &'static str,
     state: &Entity<EditorState>,
     format_paste: bool,
+    request: usize,
     cx: &Context<Workbench>,
 ) -> Div {
-    code_field(label, state, format_paste, false, cx)
+    let source = CompletionSource::Variables(VariableTarget::Request(request));
+    code_field(label, state, format_paste, false, Some(source), cx)
 }
 
 /// O campo de `code_box`, com os números de linha quando `line_numbers` for verdadeiro.
@@ -559,6 +568,7 @@ pub fn code_field(
     state: &Entity<EditorState>,
     format_paste: bool,
     line_numbers: bool,
+    source: Option<CompletionSource>,
     cx: &Context<Workbench>,
 ) -> Div {
     let gutter = if line_numbers {
@@ -602,7 +612,7 @@ pub fn code_field(
         .border_1()
         .border_color(rgb(BORDER_STRONG))
         .child(
-            editor_with_completion(state, cx, input)
+            editor_with_completion(state, source, cx, input)
                 .absolute()
                 .inset_0(),
         )

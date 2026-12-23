@@ -80,6 +80,21 @@ fn the_command_comes_from_the_unsaved_screen() {
 }
 
 #[test]
+fn script_so_com_espacos_nao_gera_aviso_no_curl() {
+    let (_dir, store) = plain();
+    let mut form = form_at(&store, 0, 0);
+    form.script_before = " \n\t".into();
+    form.script_after = "  ".into();
+    let copied = copy(&store, form.clone());
+    assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
+
+    // Controle: um script com texto avisa.
+    form.script_after = "// depois".into();
+    let copied = copy(&store, form);
+    assert!(has(&copied.warnings, "scripts"), "{:?}", copied.warnings);
+}
+
+#[test]
 fn a_request_that_was_never_saved_can_be_copied() {
     let (_dir, store) = plain();
     let mut form = form_from_request(&new_request());

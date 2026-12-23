@@ -13,7 +13,8 @@ use gpui_kit::{
 use crate::{
     Draft, Workbench,
     body::{code_editor, code_field},
-    store::Phase,
+    completion::CompletionSource,
+    store::{Phase, is_blank_script},
     theme::*,
 };
 
@@ -81,7 +82,7 @@ impl Draft {
     pub fn script_count(&self, cx: &App) -> usize {
         [Phase::Before, Phase::After]
             .into_iter()
-            .filter(|&phase| !self.script_editor(phase).read(cx).value().is_empty())
+            .filter(|&phase| !is_blank_script(&self.script_editor(phase).read(cx).value()))
             .count()
     }
 }
@@ -103,7 +104,7 @@ impl Workbench {
             .children([Phase::Before, Phase::After].into_iter().enumerate().map(
                 |(index, phase)| {
                     let checked = shown == phase;
-                    let filled = !draft.script_editor(phase).read(cx).value().is_empty();
+                    let filled = !is_blank_script(&draft.script_editor(phase).read(cx).value());
                     let title = phase_title(phase);
                     let label = if filled {
                         format!("{title} (com script)")
@@ -135,6 +136,10 @@ impl Workbench {
                 draft.script_editor(shown),
                 false,
                 true,
+                Some(CompletionSource::Script {
+                    request,
+                    after: shown == Phase::After,
+                }),
                 cx,
             ))
     }
