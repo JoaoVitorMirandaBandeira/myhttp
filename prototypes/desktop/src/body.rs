@@ -374,23 +374,25 @@ impl Workbench {
                 &environment_name,
             )
         };
+        // Com script de antes e ambiente ativo, variável sem valor nos JSONs pode vir dele: o aviso
+        // fica neutro e a análise de sintaxe espera, porque ela só se faz com as variáveis definidas.
+        let script_defines = self.script_may_define(request, cx);
+        let gql_pending = if script_defines {
+            missing_json_variables(&body.gql_variables.read(cx).value(), &user_variables)
+        } else {
+            Vec::new()
+        };
         let content = match body.kind {
             BodyKind::None => div()
                 .py_2()
                 .text_color(rgb(TEXT_MUTED))
                 .child("Esta requisição não envia corpo."),
-            BodyKind::FormData => body.multipart.render(&variables, window, cx),
+            BodyKind::FormData => body
+                .multipart
+                .render(&variables, script_defines, window, cx),
             BodyKind::UrlEncoded => body.urlencoded.render(window, cx),
             BodyKind::Raw => {
-                // Com script de antes, variável sem valor no JSON pode vir dele: o aviso fica neutro
-                // e a análise de sintaxe espera, porque ela só se faz com as variáveis definidas.
-                let pending = if body.raw_format == 0
-                    && !self.drafts[request]
-                        .script_before
-                        .read(cx)
-                        .value()
-                        .is_empty()
-                {
+                let pending = if body.raw_format == 0 && script_defines {
                     missing_json_variables(&body.raw.read(cx).value(), &user_variables)
                 } else {
                     Vec::new()
@@ -414,12 +416,7 @@ impl Workbench {
                         |area, err| area.child(validation_error(err)),
                     )
                     .when(!pending.is_empty(), |area| {
-                        area.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(TEXT_MUTED))
-                                .child(pending_message(&pending)),
-                        )
+                        area.child(pending_note(&pending))
                     })
             }
             BodyKind::GraphQl => div()
@@ -504,10 +501,18 @@ impl Workbench {
                     area.child(validation_error(err))
                 })
                 .when_some(
-                    validation(&body.gql_variables, "JSON das variáveis"),
+                    gql_pending
+                        .is_empty()
+                        .then(|| validation(&body.gql_variables, "JSON das variáveis"))
+                        .flatten(),
                     |area, err| area.child(validation_error(err)),
-                ),
-            BodyKind::Binary => render_file_body(request, &body.binary, &variables, cx),
+                )
+                .when(!gql_pending.is_empty(), |area| {
+                    area.child(pending_note(&gql_pending))
+                }),
+            BodyKind::Binary => {
+                render_file_body(request, &body.binary, &variables, script_defines, cx)
+            }
         };
         div()
             .when(fill, |root| {
@@ -524,6 +529,14 @@ fn validation_error(error: String) -> Div {
         .text_size(px(12.))
         .text_color(rgb(DANGER))
         .child(error)
+}
+
+/// Aviso neutro das variáveis que o script de antes pode definir; não é erro.
+fn pending_note(pending: &[String]) -> Div {
+    div()
+        .text_size(px(12.))
+        .text_color(rgb(TEXT_MUTED))
+        .child(pending_message(pending))
 }
 
 /// Altura mínima do campo; abaixo dela o painel rola.

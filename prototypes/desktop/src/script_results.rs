@@ -227,7 +227,7 @@ pub fn message_with_scripts(
 
 #[cfg(test)]
 mod tests {
-    use super::scripts_label;
+    use super::{failure_text, report_view, scripts_label};
     use crate::store::{ScriptFailure, ScriptReport, ScriptRun, ScriptTest};
 
     fn test(name: &str, passed: bool) -> ScriptTest {
@@ -293,5 +293,42 @@ mod tests {
             after: None,
         };
         assert_eq!(scripts_label(&run), Some((String::new(), false)));
+    }
+
+    #[test]
+    fn falha_mostra_a_linha_so_quando_o_motor_a_sabe() {
+        let with_line = ScriptFailure {
+            message: "x".to_owned(),
+            line: Some(3),
+        };
+        assert_eq!(failure_text(&with_line), "Linha 3: x");
+        let without_line = ScriptFailure {
+            message: "x".to_owned(),
+            line: None,
+        };
+        assert_eq!(failure_text(&without_line), "x");
+    }
+
+    #[test]
+    fn falha_sem_registros_some_quando_nao_e_mostrada() {
+        let failing = report(Vec::new(), true);
+        let mut order = 0;
+        // A mensagem do envio já traz a falha: sem registros, a seção não aparece.
+        assert!(report_view("Antes de enviar", &failing, 1, false, &mut order).is_none());
+        assert_eq!(order, 0);
+        assert!(report_view("Antes de enviar", &failing, 1, true, &mut order).is_some());
+        assert_eq!(order, 1);
+    }
+
+    #[test]
+    fn falha_com_registros_fica_de_fora_quando_nao_e_mostrada() {
+        let failing = report(vec![test("a", true)], true);
+        let mut order = 0;
+        assert!(report_view("Antes de enviar", &failing, 1, false, &mut order).is_some());
+        // Só o teste entra na lista: a falha fica de fora.
+        assert_eq!(order, 1);
+        let mut order = 0;
+        assert!(report_view("Antes de enviar", &failing, 1, true, &mut order).is_some());
+        assert_eq!(order, 2);
     }
 }

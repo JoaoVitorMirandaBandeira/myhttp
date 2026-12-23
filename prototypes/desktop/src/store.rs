@@ -46,7 +46,9 @@ pub use scripts::{
     apply_script_request, has_scripts, run_script, script_request,
 };
 pub use structure::{Change, Destination, Direction, MovedFolder, NodeRef, tree_path};
-pub use upload::{MultipartKind, MultipartRow, UploadPreview, UploadPreviewField, inspect_path};
+pub use upload::{
+    MultipartKind, MultipartRow, UploadPathIssue, UploadPreview, UploadPreviewField, inspect_path,
+};
 #[cfg(test)]
 pub use vault::test_vault;
 pub use vault::{

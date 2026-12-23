@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import tomllib
 
@@ -20,6 +21,8 @@ GUIDE = "docs/instalacao-linux.md"
 LICENSE_FILE = "LICENSE"
 LICENSE_DOCUMENT = "licencas.md"
 LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT")
+# Código-fonte com nome parecido com o de licença (`license.rs`) não é texto de licença.
+SOURCE_SUFFIXES = (".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".py", ".js", ".ts", ".go", ".java")
 IGNORED_LICENSE_DIRS = ("target", "tests", "examples", "benches")
 PACKAGE = "myhttp-desktop"
 CRATE_BINARY = "myhttp-desktop-prototype"
@@ -251,6 +254,13 @@ def inventory(metadata):
     ]
 
 
+def _has_license_name(path):
+    """Se o nome é de licença, e não de código-fonte com nome parecido."""
+    if path.suffix.lower() in SOURCE_SUFFIXES:
+        return False
+    return path.name.upper().startswith(LICENSE_PREFIXES)
+
+
 def _license_files(package):
     """Arquivos de licença na pasta do crate e em subpastas imediatas, em ordem estável."""
     manifest = package.get("manifest_path")
@@ -272,7 +282,7 @@ def _license_files(package):
             found.setdefault(relative, path)
 
     for path in directory.iterdir():
-        if path.name.upper().startswith(LICENSE_PREFIXES):
+        if _has_license_name(path):
             add(path)
     license_file = package.get("license_file")
     if license_file:
@@ -292,7 +302,7 @@ def _license_files(package):
         ):
             continue
         for path in folder.iterdir():
-            if not path.is_symlink() and path.name.upper().startswith(LICENSE_PREFIXES):
+            if not path.is_symlink() and _has_license_name(path):
                 add(path)
     return [found[key] for key in sorted(found)]
 
@@ -316,6 +326,7 @@ def _is_explicit_license(package, path, display_name):
 
 
 def _read_license_text(path, package, display_name, strict_utf8):
+    """Texto normalizado do arquivo, ou None se uma subpasta traz algo que não é texto."""
     raw = path.read_bytes()
     try:
         text = raw.decode("utf-8")
@@ -325,23 +336,19 @@ def _read_license_text(path, package, display_name, strict_utf8):
                 f"texto de licença não é UTF-8 no crate {package['name']} "
                 f"{package['version']}, arquivo {display_name}"
             ) from error
-        # Subpastas de código embutido podem trazer texto legado (ISO-8859-1/cp1252)
-        # ou binários com nome parecido; decodifica texto legível e ignora o resto.
-        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-            try:
-                text = raw.decode("utf-16")
-            except UnicodeDecodeError:
-                return None
-        else:
-            try:
-                text = raw.decode("cp1252")
-            except UnicodeDecodeError:
-                return None
-    if not strict_utf8:
-        if any((ord(ch) < 32 and ch not in "\t\n\r\f") or ord(ch) == 127 for ch in text):
+        # Subpastas de código embutido podem trazer texto legado (UTF-16 com BOM ou cp1252)
+        # ou binários com nome parecido; decodifica o que for legível e ignora o resto.
+        encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "cp1252"
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError:
             return None
-        return _normalize_license_text(text) or None
-    return _normalize_license_text(text)
+    if not strict_utf8 and any(
+        (ord(ch) < 32 and ch not in "\t\n\r\f") or ord(ch) == 127 for ch in text
+    ):
+        return None
+    text = _normalize_license_text(text)
+    return text if strict_utf8 else text or None
 
 
 def _normalize_license_text(text):
@@ -369,21 +376,31 @@ def render_license_texts(metadata):
     """Monta os textos das licenças das dependências, sem repetir texto igual."""
     groups = {}
     missing = []
+    # Crates cujo texto vem só de subpasta: o próprio crate não tem arquivo de licença.
+    embedded = set()
     for package in reachable_packages(metadata):
-        files = _license_files(package)
-        had_text = False
-        for path in files:
+        key = (package["name"], package["version"])
+        own_text = False
+        for path in _license_files(package):
             display_name = _license_display_name(package, path)
             strict_utf8 = _is_explicit_license(package, path, display_name)
             text = _read_license_text(path, package, display_name, strict_utf8)
             if text is None:
+                if not strict_utf8:
+                    print(
+                        f"aviso: texto de subpasta descartado no crate {key[0]} {key[1]}, "
+                        f"arquivo {display_name}: sem texto legível",
+                        file=sys.stderr,
+                    )
                 continue
-            had_text = True
+            if strict_utf8:
+                own_text = True
+            else:
+                embedded.add(key)
             refs = groups.setdefault(text, {})
-            key = (package["name"], package["version"])
             entry = refs.setdefault(key, {"package": package, "files": set()})
             entry["files"].add(display_name)
-        if not had_text and package.get("source") is not None:
+        if not own_text and package.get("source") is not None:
             missing.append(package)
 
     ordered_groups = sorted(
@@ -418,9 +435,14 @@ def render_license_texts(metadata):
             "",
         ]
         for package in missing:
+            embedded_note = (
+                " (textos de subpastas aparecem acima)"
+                if (package["name"], package["version"]) in embedded
+                else ""
+            )
             lines.append(
                 f"- `{package['name']}` {package['version']} — licença declarada: "
-                f"{declared_license(package)}{_source_note(package)}"
+                f"{declared_license(package)}{embedded_note}{_source_note(package)}"
             )
     else:
         lines.append("Nenhum crate ficou sem arquivo de texto de licença.")
