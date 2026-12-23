@@ -990,6 +990,7 @@ impl<'a> Importer<'a> {
             body_type: BodyType::None,
             body: String::new(),
             upload: None,
+            graphql: None,
             auth_type: AuthType::Inherit,
             auth_name: String::new(),
             auth_value: String::new(),

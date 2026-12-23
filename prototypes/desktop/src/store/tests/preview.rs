@@ -253,9 +253,201 @@ fn methods_and_bodies_of_the_core_are_sent_and_the_others_explain_why() {
     );
     assert_eq!(header(&sent, "content-type"), "application/json");
 
+    // GraphQL: POST JSON com a consulta e as variáveis resolvidas.
     post.form.body_kind = BodyKind::GraphQl;
+    post.form.graphql_query = "{ viewer { id } }".into();
+    post.form.graphql_variables = "{\"host\": \"{{host}}\"}".into();
+    let sent = store.prepare(&post, &screen(&store)).ok().unwrap().request;
+    let body: serde_json::Value = serde_json::from_slice(sent.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"query": "{ viewer { id } }", "variables": {"host": "ambiente.test"}})
+    );
+    assert_eq!(header(&sent, "content-type"), "application/json");
+
+    // Com GET a recusa vem do núcleo, com o motivo.
+    post.form.method = "GET".into();
     let error = refusal(&store, &post, &screen(&store));
-    assert!(error.detail.contains("GraphQL"), "{}", error.detail);
+    assert!(error.detail.contains("GET"), "{}", error.detail);
+}
+
+#[test]
+fn graphql_preview_resolves_both_fields_and_masks_secrets() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    let secret = screen
+        .environment
+        .as_mut()
+        .unwrap()
+        .variables
+        .iter_mut()
+        .find(|variable| variable.name == "cracha")
+        .unwrap();
+    secret.secret = true;
+    let mut edit = tab(&store, 0);
+    edit.form.body_kind = BodyKind::GraphQl;
+    edit.form.graphql_query = "query { viewer(host: \"{{host}}\") { id } }".into();
+    edit.form.graphql_variables =
+        "{\"host\": \"{{host}}\", \"token\": \"{{host}}\", \"nota\": \"{{cracha}}\"}".into();
+
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert!(inspected.errors.is_empty(), "{:?}", inspected.errors);
+    let graphql = inspected.graphql.expect("prévia do GraphQL");
+    assert_eq!(
+        graphql.query,
+        "query { viewer(host: \"ambiente.test\") { id } }"
+    );
+    // Chave de nome sensível sai mascarada; o segredo da variável também.
+    assert!(
+        graphql.variables.contains("\"host\": \"ambiente.test\""),
+        "{}",
+        graphql.variables
+    );
+    assert!(
+        graphql
+            .variables
+            .contains(&format!("\"token\": \"{MASK}\"")),
+        "{}",
+        graphql.variables
+    );
+    assert!(
+        graphql.variables.contains(&format!("\"nota\": \"{MASK}\"")),
+        "{}",
+        graphql.variables
+    );
+    assert!(!graphql.variables.contains("abc"), "{}", graphql.variables);
+
+    // Variáveis vazias aparecem como objeto vazio.
+    edit.form.graphql_variables = String::new();
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert_eq!(inspected.graphql.unwrap().variables, "{}");
+
+    // JSON incompleto não é recusado na prévia: sai como texto, como ficou.
+    edit.form.graphql_variables = "{\"host\": \"{{host}}\"".into();
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert!(inspected.errors.is_empty(), "{:?}", inspected.errors);
+    assert_eq!(
+        inspected.graphql.unwrap().variables,
+        "{\"host\": \"ambiente.test\""
+    );
+
+    // Variável que não existe aparece como erro da inspeção.
+    edit.form.graphql_variables = "{\"id\": \"{{ausente}}\"}".into();
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert!(!inspected.errors.is_empty());
+}
+
+#[test]
+fn graphql_variables_with_fake_data_outside_quotes_are_json_and_masked_like_the_send() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    let environment = screen.environment.as_mut().unwrap();
+    // `nome` vale outra referência, que vale dados falsos: a prévia resolve a cadeia como o envio.
+    let mut chained = environment
+        .variables
+        .iter()
+        .find(|variable| variable.name == "host")
+        .unwrap()
+        .clone();
+    chained.name = "nome".into();
+    chained.value = "{{faker.nome}}".into();
+    environment.variables.push(chained);
+    let mut edit = tab(&store, 0);
+    edit.form.body_kind = BodyKind::GraphQl;
+    edit.form.graphql_query = "{ viewer { id } }".into();
+
+    // O exemplo da issue: dados falsos fora de aspas e uma senha literal.
+    edit.form.graphql_variables = r#"{"nome": {{faker.nome}}, "senha": "literal"}"#.into();
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert!(inspected.errors.is_empty(), "{:?}", inspected.errors);
+    let variables = inspected.graphql.unwrap().variables;
+    assert!(!variables.contains("literal"), "{variables}");
+    assert!(
+        variables.contains(&format!("\"senha\": \"{MASK}\"")),
+        "{variables}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&variables)
+        .unwrap_or_else(|error| panic!("prévia deveria ser JSON: {error}\n{variables}"));
+    assert!(parsed["nome"].is_string(), "{variables}");
+    assert!(variables.contains('\n'), "{variables}");
+
+    // Referência fora de aspas que aponta para dados falsos sai entre aspas, como no envio.
+    edit.form.graphql_variables = r#"{"nome": {{nome}}, "senha": "literal"}"#.into();
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    assert!(inspected.errors.is_empty(), "{:?}", inspected.errors);
+    let variables = inspected.graphql.unwrap().variables;
+    assert!(!variables.contains("literal"), "{variables}");
+    let parsed: serde_json::Value = serde_json::from_str(&variables)
+        .unwrap_or_else(|error| panic!("prévia deveria ser JSON: {error}\n{variables}"));
+    assert!(parsed["nome"].is_string(), "{variables}");
+
+    // Ciclo: a resolução do núcleo falha, mas a senha continua mascarada.
+    let environment = screen.environment.as_mut().unwrap();
+    let mut cycle = environment
+        .variables
+        .iter()
+        .find(|variable| variable.name == "host")
+        .unwrap()
+        .clone();
+    cycle.name = "ciclo".into();
+    cycle.value = "{{ciclo}}".into();
+    environment.variables.push(cycle);
+    edit.form.graphql_variables = r#"{"id": "{{ciclo}}", "senha": "literal"}"#.into();
+    let inspected = store.inspect(&edit, &screen).unwrap();
+    let variables = inspected.graphql.unwrap().variables;
+    assert!(!variables.contains("literal"), "{variables}");
+    assert!(
+        variables.contains(&format!("\"senha\": \"{MASK}\"")),
+        "{variables}"
+    );
+}
+
+#[test]
+fn a_secret_used_only_in_graphql_is_collected_and_masked_in_the_preview() {
+    let (_dir, store) = scoped();
+    let mut screen = screen(&store);
+    // Segredo que nenhuma autenticação ou cabeçalho usa: só a consulta ou só as variáveis.
+    let environment = screen.environment.as_mut().unwrap();
+    let mut secret = environment
+        .variables
+        .iter()
+        .find(|variable| variable.name == "cracha")
+        .unwrap()
+        .clone();
+    secret.name = "sigilo".into();
+    secret.value = "sintetico-gql".into();
+    secret.secret = true;
+    environment.variables.push(secret);
+
+    for (query, variables) in [
+        ("{ viewer(id: \"{{sigilo}}\") { id } }", "{}"),
+        ("{ viewer { id } }", "{\"id\": \"{{sigilo}}\"}"),
+    ] {
+        let mut edit = tab(&store, 0);
+        edit.form.method = "POST".into();
+        edit.form.auth = AuthType::None;
+        edit.form.body_kind = BodyKind::GraphQl;
+        edit.form.graphql_query = query.into();
+        edit.form.graphql_variables = variables.into();
+
+        let prepared = store.prepare(&edit, &screen).ok().unwrap();
+        assert!(
+            prepared.secrets.contains(&"sintetico-gql".to_owned()),
+            "{:?}",
+            prepared.secrets
+        );
+        let graphql = store.inspect(&edit, &screen).unwrap().graphql.unwrap();
+        assert!(
+            !graphql.query.contains("sintetico-gql"),
+            "{}",
+            graphql.query
+        );
+        assert!(
+            !graphql.variables.contains("sintetico-gql"),
+            "{}",
+            graphql.variables
+        );
+    }
 }
 
 #[test]

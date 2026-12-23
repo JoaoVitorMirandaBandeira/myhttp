@@ -13,7 +13,7 @@ use myhttp_transport::CancelHandle;
 
 use crate::{
     Workbench,
-    body::size_label,
+    body::{BodyKind, size_label},
     demo::{Exchange, SendError},
     live_http,
     redaction::{Redactor, SentRequest},
@@ -240,10 +240,12 @@ impl Workbench {
                         });
                     }
                 }
+                let graphql = edit.form.body_kind == BodyKind::GraphQl;
                 let response = cx
                     .background_executor()
                     .spawn(async move {
-                        let prepared = response_model::Prepared::new(&exchange, sent, &masker);
+                        let prepared =
+                            response_model::Prepared::new(&exchange, sent, &masker, graphql);
                         (Arc::new(exchange), prepared)
                     })
                     .await;
@@ -458,6 +460,18 @@ impl Workbench {
                         .child(size_label(exchange.body_len() as u64)),
                 );
             panel = panel.child(heading);
+            if inspection.graphql_errors() {
+                panel = panel.child(
+                    div()
+                        .px_5()
+                        .pt_2()
+                        .text_size(px(12.))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(
+                            "A resposta do GraphQL traz \"errors\" com status 200. Os detalhes estão no corpo.",
+                        ),
+                );
+            }
             return panel.child(match draft.response_tab {
                 ResponseTab::Body => self
                     .response_body(exchange, inspection, cx)

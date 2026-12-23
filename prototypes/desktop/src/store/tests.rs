@@ -397,7 +397,7 @@ fn params_are_shown_in_the_url_without_changing_what_is_sent() {
 fn content_that_the_file_cannot_represent_is_refused() {
     let original = new_request();
     let base = form_from_request(&original);
-    let refused: [fn(&mut Form); 5] = [
+    let refused: [fn(&mut Form); 4] = [
         |form| form.headers = vec![Row::new("", "sem nome")],
         // Seria lido de volta como desativado.
         |form| form.headers = vec![Row::new("# a", "1")],
@@ -405,7 +405,6 @@ fn content_that_the_file_cannot_represent_is_refused() {
             form.body_kind = BodyKind::FormData;
             form.multipart = vec![MultipartRow::text("", "sem nome")];
         },
-        |form| form.body_kind = BodyKind::GraphQl,
         |form| {
             form.body_kind = BodyKind::Raw;
             form.raw_format = 2;
@@ -422,6 +421,64 @@ fn content_that_the_file_cannot_represent_is_refused() {
     form.url = "http://localhost/?a=x&y".into();
     form.params = vec![Row::new("a", "x&y")];
     assert!(apply_form(&original, &form).is_err());
+}
+
+#[test]
+fn graphql_is_saved_and_comes_back_on_reopen() {
+    let mut original = new_request();
+    original.url = "http://localhost/".into();
+    let mut form = form_from_request(&original);
+    form.body_kind = BodyKind::GraphQl;
+    form.graphql_query = "query($id: ID) { item(id: $id) { nome } }".into();
+    form.graphql_variables = "{\"id\": \"{{id}}\"}".into();
+    let saved = apply_form(&original, &form).unwrap();
+    assert_eq!(saved.body_type, BodyType::None);
+    assert!(saved.body.is_empty());
+    assert_eq!(form_from_request(&saved), form);
+
+    // Sair do GraphQL leva a consulta junto.
+    let mut raw = form_from_request(&saved);
+    raw.body_kind = BodyKind::Raw;
+    raw.raw = "{}".into();
+    let back = apply_form(&saved, &raw).unwrap();
+    assert!(back.graphql.is_none());
+    assert_eq!(back.body_type, BodyType::Json);
+}
+
+#[test]
+fn graphql_without_variables_reopens_with_an_empty_object() {
+    let mut original = new_request();
+    original.url = "http://localhost/".into();
+    original.graphql = Some(myhttp_core::GraphQl {
+        query: "{ a }".into(),
+        ..Default::default()
+    });
+    let form = form_from_request(&original);
+    assert_eq!(form.body_kind, BodyKind::GraphQl);
+    assert_eq!(form.graphql_variables, "{}");
+    // Sem mudança, salvar devolve a requisição como estava.
+    assert_eq!(apply_form(&original, &form).unwrap(), original);
+}
+
+#[test]
+fn graphql_draft_keeps_the_query_and_unfinished_variables() {
+    let dir = TempDir::new();
+    write(&dir.file(), &document());
+    let mut store = open(&dir.file());
+    let mut tab = edit(Some((0, 0)), form_at(&store, 0, 0));
+    tab.form.body_kind = BodyKind::GraphQl;
+    tab.form.graphql_query = "{ item { nome } }".into();
+    // Variáveis ainda incompletas são rascunho: o erro só aparece no envio.
+    tab.form.graphql_variables = "{\"id\": ".into();
+    let states = store.store_drafts(std::slice::from_ref(&tab)).unwrap();
+    assert_eq!(states, [DraftState::Stored], "{states:?}");
+
+    let recovered = open(&dir.file()).recover_drafts().0;
+    assert_eq!(recovered.len(), 1);
+    let form = form_from_request(&recovered[0].request);
+    assert_eq!(form.body_kind, BodyKind::GraphQl);
+    assert_eq!(form.graphql_query, "{ item { nome } }");
+    assert_eq!(form.graphql_variables, "{\"id\": ");
 }
 
 #[test]

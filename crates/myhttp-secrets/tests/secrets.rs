@@ -1136,6 +1136,28 @@ fn export_removes_credentials_embedded_in_urls() {
 }
 
 #[test]
+fn export_keeps_graphql_query_and_variables_as_written() {
+    // Consulta e variáveis não são campos de formulário: saem como estão, referências inclusive.
+    let graphql = json!({
+        "query": "query($id: ID) { item(id: $id) { nome } }",
+        "variables": "{\"id\": \"{{id}}\", \"token\": \"myhttp-secret://env/X\"}"
+    });
+    let request = json!({"body_type": "Nenhum", "body": "", "graphql": graphql});
+    let doc = json!({
+        "collections": [{"requests": [request.clone()]}],
+        "drafts": [{"request": request}]
+    });
+
+    let export = sanitize_workspace_for_export(&doc);
+    for pointer in ["/collections/0/requests/0", "/drafts/0/request"] {
+        assert_eq!(
+            export.document.pointer(pointer).unwrap()["graphql"],
+            graphql
+        );
+    }
+}
+
+#[test]
 fn export_cleans_sensitive_form_fields_only_in_form_bodies() {
     let body = "nome=visivel\nsenha=sintetico-um\n# api_key=sintetico-dois\ntoken={{token}}\nsecret=myhttp-secret://env/X";
     let request = |body_type: &str| json!({"body_type": body_type, "body": body});

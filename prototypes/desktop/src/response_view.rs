@@ -108,6 +108,11 @@ struct PathFilter {
 }
 
 impl Inspection {
+    /// A resposta de GraphQL trouxe `errors` com status 200. Calculado quando a resposta chega.
+    pub fn graphql_errors(&self) -> bool {
+        self.data.graphql_errors
+    }
+
     pub fn new(mut data: Prepared) -> Self {
         let tree = data.json.take().map(|json| {
             TreeView::new(
@@ -1293,6 +1298,7 @@ mod tests {
             sent,
             final_url: None,
             redirects: Vec::new(),
+            graphql_errors: false,
         })
     }
 

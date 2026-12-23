@@ -6,6 +6,8 @@ use std::sync::LazyLock;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderName, HeaderValue, Method};
 use regex::Regex;
+use serde::Serialize;
+use serde_json::{Value, value::RawValue};
 use thiserror::Error;
 use url::{Url, form_urlencoded};
 
@@ -140,6 +142,14 @@ pub enum PrepareError {
     BodyAndUpload,
     #[error("A requisição envia arquivo ou multipart e requer preparação de upload.")]
     UploadRequiresStreaming,
+    #[error("As variáveis GraphQL precisam ser um objeto JSON válido.")]
+    GraphQlVariables,
+    #[error(
+        "GraphQL não pode ser enviado com GET ou HEAD: escolha um método que leve corpo, como POST."
+    )]
+    GraphQlMethod,
+    #[error("A requisição GraphQL não pode combinar corpo comum ou upload.")]
+    GraphQlWithBody,
 }
 
 /// A pasta é identificada pelo caminho completo, mesmo quando o ID se repete.
@@ -629,8 +639,29 @@ fn resolve_fields(
         )),
     };
     let upload = resolve_upload(request.upload.as_ref(), &mut resolve_field)?;
+    // A consulta é texto; as variáveis seguem a regra de JSON, dentro e fora de aspas.
+    let graphql = match &request.graphql {
+        Some(graphql) => Some((
+            resolve_field(&graphql.query, "GraphQL, consulta", false)?,
+            resolve_field(&graphql.variables, "GraphQL, variáveis", true)?,
+        )),
+        None => None,
+    };
     let Some((method, mut url)) = target else {
         return Ok(None);
+    };
+    // O envelope só é montado ao preparar: a janela também resolve sem enviar.
+    let body = match graphql {
+        Some((query, variables)) => {
+            if body.is_some() || upload.is_some() {
+                return Err(PrepareError::GraphQlWithBody);
+            }
+            if matches!(method, Method::GET | Method::HEAD) {
+                return Err(PrepareError::GraphQlMethod);
+            }
+            Some((graphql_envelope(&query, &variables)?, "application/json"))
+        }
+        None => body,
     };
 
     let auth = match auth_type {
@@ -760,4 +791,32 @@ fn resolve_upload(
             PreparedUpload::Multipart(resolved)
         }
     }))
+}
+
+/// Envelope `{"query", "variables"}` do GraphQL. A consulta entra como texto e o serializador a
+/// escapa. As variáveis, já resolvidas, precisam ser um objeto JSON e vão como foram escritas,
+/// para não mudar números nem a ordem das chaves. Vazias valem `{}`.
+fn graphql_envelope(query: &str, variables: &str) -> Result<String, PrepareError> {
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        query: &'a str,
+        variables: &'a RawValue,
+    }
+
+    let text = if variables.trim().is_empty() {
+        "{}"
+    } else {
+        variables
+    };
+    // A mensagem não cita as variáveis, que podem ter credenciais.
+    if !matches!(serde_json::from_str::<Value>(text), Ok(Value::Object(_))) {
+        return Err(PrepareError::GraphQlVariables);
+    }
+    let variables =
+        RawValue::from_string(text.to_owned()).map_err(|_| PrepareError::GraphQlVariables)?;
+    serde_json::to_string(&Envelope {
+        query,
+        variables: &variables,
+    })
+    .map_err(|_| PrepareError::GraphQlVariables)
 }

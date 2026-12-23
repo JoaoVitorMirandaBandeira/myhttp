@@ -40,7 +40,7 @@ pub(crate) fn script_text(text: &str) -> Option<&str> {
 }
 
 /// `req` como o script o vê: a URL com a consulta ativa, só os cabeçalhos ativos e o corpo como
-/// o arquivo o guarda. Upload não tem corpo para o script.
+/// o arquivo o guarda. Upload e GraphQL não têm corpo para o script.
 pub(crate) fn script_request(request: &Request) -> ScriptRequest {
     ScriptRequest {
         method: request.method.clone(),
@@ -56,6 +56,10 @@ pub(crate) fn script_request(request: &Request) -> ScriptRequest {
 fn script_body(request: &Request) -> Body {
     if request.upload.is_some() {
         return Body::Unavailable("arquivo ou multipart".to_owned());
+    }
+    // Como na janela: a consulta e as variáveis GraphQL não são corpo para o script.
+    if request.graphql.is_some() {
+        return Body::Unavailable("GraphQL".to_owned());
     }
     match request.body_type {
         BodyType::None => Body::Absent,

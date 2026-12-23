@@ -17,6 +17,7 @@ struct Recorder {
     status: u16,
     body: &'static str,
     urls: Mutex<Vec<String>>,
+    requests: Mutex<Vec<PreparedRequest>>,
 }
 
 impl Recorder {
@@ -29,11 +30,16 @@ impl Recorder {
             status,
             body,
             urls: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
         }
     }
 
     fn urls(&self) -> Vec<String> {
         self.urls.lock().unwrap().clone()
+    }
+
+    fn requests(&self) -> Vec<PreparedRequest> {
+        self.requests.lock().unwrap().clone()
     }
 }
 
@@ -44,6 +50,7 @@ impl Sender for Recorder {
         _cancel: CancelHandle,
     ) -> Result<HttpResponse, TransportError> {
         self.urls.lock().unwrap().push(request.url.to_string());
+        self.requests.lock().unwrap().push(request.clone());
         Ok(HttpResponse {
             status: self.status,
             reason: None,
@@ -375,6 +382,78 @@ fn a_failed_test_fails_the_step_but_the_request_is_sent() {
     assert!(!script.tests[1].passed);
     let blank = &report.iterations[0].steps[1];
     assert!(blank.script_before.is_none() && blank.script_after.is_none());
+}
+
+#[test]
+fn graphql_body_is_unavailable_to_scripts_and_nothing_is_sent() {
+    // Como na janela: ler ou gravar `req.body` numa requisição GraphQL é erro do script.
+    for text in ["console.log(req.body);", "req.body = '{\"x\": 1}';"] {
+        let workspace = workspace(
+            json!({}),
+            vec![request(
+                "g",
+                "http://example.invalid/graphql",
+                json!({
+                    "method": "POST",
+                    "graphql": {"query": "{ viewer { id } }", "variables": "{}"},
+                    "script_before": text
+                }),
+            )],
+        );
+        let sender = Recorder::new(200);
+
+        let report = execute(&plan(vec![step("g")]), &workspace, &sender);
+
+        assert_eq!(statuses(&report), [[StepStatus::Failed]], "{text}");
+        assert!(sender.urls().is_empty(), "{text}");
+        let message = report.iterations[0].steps[0]
+            .script_before
+            .as_ref()
+            .and_then(|script| script.error.clone())
+            .unwrap();
+        assert!(
+            message.contains("Corpo indisponível em GraphQL"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn graphql_script_that_fails_to_write_body_still_sends_the_envelope_with_its_header_change() {
+    // A gravação falha dentro do script, que a captura. O cabeçalho muda e segue; o corpo é o
+    // envelope original, com a consulta e as variáveis como foram escritas.
+    let workspace = workspace(
+        json!({}),
+        vec![request(
+            "g",
+            "http://example.invalid/graphql",
+            json!({
+                "method": "POST",
+                "graphql": {"query": "{ viewer { id } }", "variables": "{\"pagina\": 2}"},
+                "script_before": "try { req.body = '{\"x\": 1}'; } catch (e) {} req.headers['X-Teste'] = 'ok';"
+            }),
+        )],
+    );
+    let sender = Recorder::new(200);
+
+    let report = execute(&plan(vec![step("g")]), &workspace, &sender);
+
+    assert_eq!(statuses(&report), [[StepStatus::Sent]]);
+    let sent = sender.requests();
+    assert_eq!(sent.len(), 1);
+    let body: Value = serde_json::from_slice(sent[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({"query": "{ viewer { id } }", "variables": {"pagina": 2}})
+    );
+    assert!(
+        sent[0]
+            .headers
+            .iter()
+            .any(|(name, value)| name.as_str() == "x-teste" && value.as_bytes() == b"ok"),
+        "{:?}",
+        sent[0].headers
+    );
 }
 
 #[test]

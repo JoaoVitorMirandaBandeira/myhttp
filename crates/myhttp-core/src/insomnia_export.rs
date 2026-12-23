@@ -48,6 +48,7 @@ pub enum ExportLoss {
     IncompatibleLines,
     InactiveBody,
     Upload,
+    GraphQl,
     DuplicateFolders,
     VariableNames,
     VariablePrecedence,
@@ -78,6 +79,7 @@ impl fmt::Display for ExportLoss {
             Self::Upload => {
                 "O campo upload (arquivo ou multipart) não é suportado e não foi exportado."
             }
+            Self::GraphQl => "O corpo GraphQL não é exportado e ficou de fora.",
             Self::DuplicateFolders => "Pastas com o mesmo caminho foram unidas na primeira delas.",
             Self::VariableNames => "Há nomes de variáveis que o Insomnia não aceita.",
             Self::VariablePrecedence => {
@@ -352,6 +354,9 @@ impl Export {
         }
         if request.upload.is_some() {
             self.lose(ExportLoss::Upload);
+        }
+        if request.graphql.is_some() {
+            self.lose(ExportLoss::GraphQl);
         }
         let url = self.without_user_info(&request.url);
         let url = self.text(&url);

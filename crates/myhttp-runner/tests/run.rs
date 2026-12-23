@@ -894,6 +894,65 @@ fn review_shows_order_values_and_policy_without_secrets() {
 }
 
 #[test]
+fn graphql_is_reviewed_and_sent_as_an_envelope_without_plain_variables_as_credentials() {
+    let server = Server::new(|_| reply(200, "ok"));
+    let workspace = workspace(
+        json!({"filtro": "ativos", "pagina": "3", "acesso": "token-literal-555"}),
+        vec![request(
+            "r",
+            &format!("{}/graphql", server.url),
+            json!({
+                "method": "POST",
+                "auth_type": "Bearer",
+                "auth_value": "{{acesso}}",
+                "graphql": {
+                    "query": "{ viewer(filtro: \"{{filtro}}\") { id } }",
+                    "variables": "{\"pagina\": {{pagina}}}"
+                }
+            }),
+        )],
+    );
+    let plan = plan(vec![step("r")]);
+
+    let summary = review(&plan, &workspace).unwrap();
+
+    assert_eq!(summary.steps[0].problem, None);
+    let variables: Vec<_> = summary.steps[0]
+        .variables
+        .iter()
+        .map(|v| (v.name.as_str(), v.value.as_deref()))
+        .collect();
+    // Só a credencial da autenticação sai mascarada; o que está só na consulta e nas variáveis não.
+    assert_eq!(
+        variables,
+        [
+            ("acesso", Some("[REDACTED]")),
+            ("filtro", Some("ativos")),
+            ("pagina", Some("3")),
+        ]
+    );
+
+    let report = execute(&plan, &workspace, &CancelHandle::new());
+
+    assert_eq!(statuses(&report), [[StepStatus::Sent]]);
+    let received = server.received();
+    let (head, body) = received[0].split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("POST /graphql "), "{head}");
+    assert!(
+        head.contains("authorization: Bearer token-literal-555\r\n"),
+        "{head}"
+    );
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "query": "{ viewer(filtro: \"ativos\") { id } }",
+            "variables": {"pagina": 3}
+        })
+    );
+}
+
+#[test]
 fn review_masks_variables_used_by_authentication() {
     let mut workspace = workspace(
         json!({"chave": "{{interna}}", "interna": "token-literal-777", "usuario": "ana",

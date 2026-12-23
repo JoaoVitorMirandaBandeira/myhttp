@@ -618,11 +618,13 @@ fn a_recovered_draft_can_return_to_the_authentication_of_the_file() {
 fn what_cannot_be_saved_does_not_become_a_draft() {
     let (dir, mut store) = opened();
     let bytes = fs::read(dir.file()).unwrap();
-    let mut graphql = changed(&store, (0, 0));
-    graphql.form.body_kind = BodyKind::GraphQl;
+    // Raw XML continua sem representação no arquivo.
+    let mut xml = changed(&store, (0, 0));
+    xml.form.body_kind = BodyKind::Raw;
+    xml.form.raw_format = 2;
     let mut nameless = changed(&store, (0, 1));
     nameless.form.headers[0].key.clear();
-    let states = store.store_drafts(&[graphql, nameless]).unwrap();
+    let states = store.store_drafts(&[xml, nameless]).unwrap();
     assert!(
         states
             .iter()
