@@ -10,6 +10,7 @@ use url::Url;
 
 use crate::{
     auth_response::{known_scheme, masker},
+    json_format::format_json,
     store::{MASK, sensitive_name},
 };
 
@@ -173,14 +174,16 @@ impl Redactor {
     }
 
     fn body(&self, text: &str, form: bool) -> String {
+        const OMITTED: &str = "Corpo JSON omitido: não foi possível mascará-lo com segurança.";
         if serde_json::from_str::<Value>(text).is_ok() {
             // O filtro vem antes da leitura, que mudaria a forma de um segredo com escapes ou
             // com um trecho de JSON.
-            return serde_json::from_str::<Value>(&(self.matcher)(text))
-                .and_then(|value| pretty_json(&self.json(&value)))
-                .unwrap_or_else(|_| {
-                    "Corpo JSON omitido: não foi possível mascará-lo com segurança.".to_owned()
-                });
+            let masked = (self.matcher)(text);
+            // `Value` ainda decide o que é JSON: recusa números fora de `f64`, que a cópia aceitaria.
+            return serde_json::from_str::<Value>(&masked)
+                .ok()
+                .and_then(|_| self.json_text(&masked))
+                .unwrap_or_else(|| OMITTED.to_owned());
         }
         if form {
             self.pairs(text)
@@ -189,49 +192,185 @@ impl Redactor {
         }
     }
 
-    fn json(&self, value: &Value) -> Value {
-        match value {
-            Value::Null => Value::Null,
-            Value::Bool(_) | Value::Number(_) => {
-                let text = value.to_string();
-                if self.text(&text) == text {
-                    value.clone()
-                } else {
-                    Value::String(MASK.to_owned())
-                }
-            }
-            Value::String(text) => Value::String(self.text(text)),
-            Value::Array(items) => Value::Array(items.iter().map(|item| self.json(item)).collect()),
-            Value::Object(entries) => Value::Object(
-                entries
-                    .iter()
-                    .map(|(key, item)| {
-                        let empty = item.is_null() || item.as_str() == Some("");
-                        let item = if sensitive_name(key) && !empty {
-                            Value::String(MASK.to_owned())
-                        } else {
-                            self.json(item)
-                        };
-                        (self.text(key), item)
-                    })
-                    .collect(),
-            ),
+    /// O JSON já filtrado, reindentado. Números, chaves repetidas e a ordem saem como foram
+    /// escritos, o que a leitura como `Value` não preserva.
+    fn json_text(&self, masked: &str) -> Option<String> {
+        let mut walk = Rewrite {
+            redactor: self,
+            src: masked,
+            at: 0,
+            out: String::with_capacity(masked.len()),
+        };
+        walk.value()?;
+        walk.skip_ws();
+        if walk.at != masked.len() {
+            return None;
         }
+        format_json(&walk.out).ok()
     }
 }
 
-fn pretty_json(value: &Value) -> Result<String, serde_json::Error> {
-    let pretty = serde_json::to_string_pretty(value)?;
-    let mut out = String::with_capacity(pretty.len() * 2);
-    for (index, line) in pretty.split('\n').enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        let indent = line.bytes().take_while(|byte| *byte == b' ').count();
-        out.extend(std::iter::repeat_n(' ', indent * 2));
-        out.push_str(&line[indent..]);
+/// Copia um JSON já filtrado, token a token, mascarando o que a máscara manda. Só roda depois de
+/// `serde_json` aceitar o texto, então não confere a sintaxe de novo.
+struct Rewrite<'a, 'r> {
+    redactor: &'r Redactor,
+    src: &'a str,
+    at: usize,
+    out: String,
+}
+
+impl<'a> Rewrite<'a, '_> {
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.at).copied()
     }
-    Ok(out)
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    /// Consome `byte`, depois dos espaços, se for o próximo.
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip_ws();
+        let found = self.peek() == Some(byte);
+        if found {
+            self.at += 1;
+        }
+        found
+    }
+
+    /// Lê a string na posição atual e devolve o texto decodificado.
+    fn string(&mut self) -> Option<String> {
+        self.skip_ws();
+        let start = self.at;
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.at += 1;
+        loop {
+            match self.peek()? {
+                b'\\' => self.at += 2,
+                b'"' => break,
+                _ => self.at += 1,
+            }
+        }
+        self.at += 1;
+        serde_json::from_str(&self.src[start..self.at]).ok()
+    }
+
+    /// Lê um número, `true`, `false` ou `null` na posição atual.
+    fn word(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        let src = self.src;
+        let start = self.at;
+        while matches!(self.peek(), Some(byte) if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'.'))
+        {
+            self.at += 1;
+        }
+        (self.at > start).then(|| &src[start..self.at])
+    }
+
+    fn push_json_string(&mut self, text: &str) -> Option<()> {
+        self.out.push_str(&serde_json::to_string(text).ok()?);
+        Some(())
+    }
+
+    fn value(&mut self) -> Option<()> {
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.object(),
+            b'[' => self.array(),
+            b'"' => {
+                let text = self.string()?;
+                let shown = self.redactor.text(&text);
+                self.push_json_string(&shown)
+            }
+            _ => self.scalar(),
+        }
+    }
+
+    /// Um número sai como foi escrito só se a máscara não o altera, nem na escrita nem na forma que
+    /// `serde_json` lhe dá: um segredo `100000.0` também acha `1E5`.
+    fn number_is_shown(&self, literal: &str) -> bool {
+        let normal = serde_json::from_str::<Value>(literal).map(|value| value.to_string());
+        self.redactor.text(literal) == literal
+            && normal.is_ok_and(|normal| self.redactor.text(&normal) == normal)
+    }
+
+    fn scalar(&mut self) -> Option<()> {
+        let literal = self.word()?;
+        let shown = match literal {
+            "null" => true,
+            "true" | "false" => self.redactor.text(literal) == literal,
+            _ => self.number_is_shown(literal),
+        };
+        if shown {
+            self.out.push_str(literal);
+            Some(())
+        } else {
+            self.push_json_string(MASK)
+        }
+    }
+
+    fn object(&mut self) -> Option<()> {
+        self.at += 1;
+        self.out.push('{');
+        if self.eat(b'}') {
+            self.out.push('}');
+            return Some(());
+        }
+        loop {
+            let key = self.string()?;
+            let shown_key = self.redactor.text(&key);
+            self.push_json_string(&shown_key)?;
+            if !self.eat(b':') {
+                return None;
+            }
+            self.out.push(':');
+            self.skip_ws();
+            let start = self.at;
+            let mark = self.out.len();
+            self.value()?;
+            // Chave sensível esconde o valor inteiro, até um objeto aninhado. `null` e `""` não têm
+            // o que esconder e continuam como estão.
+            let raw = &self.src[start..self.at];
+            if sensitive_name(&key) && raw != "null" && raw != "\"\"" {
+                self.out.truncate(mark);
+                self.push_json_string(MASK)?;
+            }
+            if self.eat(b',') {
+                self.out.push(',');
+                continue;
+            }
+            if !self.eat(b'}') {
+                return None;
+            }
+            self.out.push('}');
+            return Some(());
+        }
+    }
+
+    fn array(&mut self) -> Option<()> {
+        self.at += 1;
+        self.out.push('[');
+        if self.eat(b']') {
+            self.out.push(']');
+            return Some(());
+        }
+        loop {
+            self.value()?;
+            if self.eat(b',') {
+                self.out.push(',');
+                continue;
+            }
+            if !self.eat(b']') {
+                return None;
+            }
+            self.out.push(']');
+            return Some(());
+        }
+    }
 }
 
 pub struct SentRequest {
@@ -559,5 +698,45 @@ mod tests {
         );
         assert_eq!(sent.body, None);
         assert_eq!(sent.url, "http://localhost/");
+    }
+
+    fn sent_body(text: &str, redactor: &Redactor) -> String {
+        SentRequest::new(&request("http://localhost/", &[], Some(text)), redactor)
+            .body
+            .unwrap()
+    }
+
+    #[test]
+    fn sent_json_keeps_numbers_keys_and_order_as_written() {
+        let body = sent_body(
+            r#"{"z":123456789012345678901234567890,"a":1E5,"z":[-0.50]}"#,
+            &Redactor::new(&[], &[]),
+        );
+        assert_eq!(
+            body,
+            "{\n    \"z\": 123456789012345678901234567890,\n    \"a\": 1E5,\n    \"z\": [\n        -0.50\n    ]\n}"
+        );
+    }
+
+    #[test]
+    fn sensitive_keys_hide_every_repeat_and_nested_values() {
+        let body = sent_body(
+            r#"{"password":"a","password":"b","token":{"x":[1,2]},"vazio":"","nulo":null}"#,
+            &Redactor::new(&[], &[]),
+        );
+        assert_eq!(
+            body,
+            "{\n    \"password\": \"••••\",\n    \"password\": \"••••\",\n    \"token\": \"••••\",\n    \"vazio\": \"\",\n    \"nulo\": null\n}"
+        );
+    }
+
+    #[test]
+    fn secret_found_only_in_the_normalized_form_of_a_number_hides_it() {
+        // `1E5` não contém o segredo, mas `serde_json` o lê como `100000.0`.
+        let body = sent_body(
+            r#"{"taxa":1E5,"outra":2}"#,
+            &Redactor::new(&owned(&["100000.0"]), &[]),
+        );
+        assert_eq!(body, "{\n    \"taxa\": \"••••\",\n    \"outra\": 2\n}");
     }
 }

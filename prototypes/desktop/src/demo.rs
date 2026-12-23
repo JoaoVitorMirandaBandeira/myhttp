@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use myhttp_transport::{DEFAULT_PREVIEW_BYTES, HttpResponse, RedirectHop};
 
+use crate::response_model::formatted_view;
+
 pub const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
 pub struct Example {
@@ -87,19 +89,12 @@ impl Exchange {
         let preview = response.preview(DEFAULT_PREVIEW_BYTES);
         let original = preview.text.unwrap_or_default();
         let is_json = preview.pretty_json.is_some();
-        let mut formatted = preview.pretty_json.map_or_else(
-            || original.clone(),
-            |pretty| crate::json_format::format_json(&pretty).unwrap_or(pretty),
-        );
-        let format_clipped = is_json
-            && formatted
-                .match_indices('\n')
-                .nth(1_999)
-                .map(|(offset, _)| offset)
-                .is_some_and(|offset| {
-                    formatted.truncate(offset);
-                    true
-                });
+        // O Formatado sai do texto original, não do `to_string_pretty`: este perderia os números.
+        let (formatted, format_clipped) = if is_json {
+            formatted_view(&original)
+        } else {
+            (original.clone(), false)
+        };
         let status_text = response
             .reason
             .filter(|text| !text.is_empty())
@@ -208,5 +203,31 @@ mod tests {
         );
         assert_eq!(exchange.formatted, "{\n    \"ready\": true\n}");
         assert_eq!(exchange.bytes, body);
+    }
+
+    #[test]
+    fn formatado_da_resposta_mantem_numeros_chaves_repetidas_e_ordem() {
+        let body = r#"{"z":123456789012345678901234567890,"a":1E5,"z":[true],"m":"ç\u00e7"}"#
+            .as_bytes()
+            .to_vec();
+        let exchange = Exchange::from_http(HttpResponse {
+            status: 200,
+            reason: None,
+            version: HttpVersion::Http11,
+            final_url: "http://localhost/".parse().unwrap(),
+            redirects: Vec::new(),
+            headers: Vec::new(),
+            body,
+            content_type: Some("application/json".into()),
+            timing: ResponseTiming {
+                ttfb: Duration::from_millis(5),
+                total: Duration::from_millis(9),
+            },
+        });
+        assert_eq!(
+            exchange.formatted,
+            "{\n    \"z\": 123456789012345678901234567890,\n    \"a\": 1E5,\n    \"z\": [\n        true\n    ],\n    \"m\": \"ç\\u00e7\"\n}"
+        );
+        assert!(!exchange.clipped);
     }
 }

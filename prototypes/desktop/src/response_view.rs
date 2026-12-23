@@ -13,7 +13,6 @@ use std::{
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{base::ToggleGroup, prelude::*, *};
 use myhttp_transport::inspect::{HexRow, search_text};
-use serde_json::Value;
 
 use crate::{
     Icon, IconName, Workbench, action,
@@ -21,8 +20,8 @@ use crate::{
     demo::Exchange,
     response::{ResponseState, ResponseView},
     response_model::{
-        FilteredBody, MAX_HEX_BYTES, MAX_MATCHES, MAX_TREE_ROWS, Picked, Prepared, ROWS_PER_BLOCK,
-        TextRow, Tree, pick, repeated_headers, row_of, tree_rows,
+        FilteredBody, JsonDoc, MAX_HEX_BYTES, MAX_MATCHES, MAX_TREE_ROWS, Picked, Prepared,
+        ROWS_PER_BLOCK, TextRow, Tree, pick, repeated_headers, row_of, tree_rows,
     },
     response_select::{BodyContext, BodySelection, line_highlights, selectable, text_line},
     theme::*,
@@ -42,7 +41,7 @@ pub(crate) fn next_serial() -> u64 {
 /// Uma árvore JSON, com o que está recolhido. A resposta inteira e o trecho escolhido pelo filtro
 /// têm cada um a sua.
 pub struct TreeView {
-    json: Arc<Value>,
+    json: Arc<JsonDoc>,
     /// Caminho da raiz: `$` na resposta inteira, ou o do trecho. Os caminhos copiados saem dele.
     base: String,
     collapsed: BTreeSet<String>,
@@ -52,7 +51,7 @@ pub struct TreeView {
 }
 
 impl TreeView {
-    fn new(json: Arc<Value>, base: String, tree: Tree) -> Self {
+    fn new(json: Arc<JsonDoc>, base: String, tree: Tree) -> Self {
         Self {
             json,
             base,
@@ -114,9 +113,9 @@ impl Inspection {
     }
 
     pub fn new(mut data: Prepared) -> Self {
-        let tree = data.json.take().map(|json| {
+        let tree = data.json.take().map(|doc| {
             TreeView::new(
-                Arc::new(json),
+                Arc::new(doc),
                 "$".to_owned(),
                 std::mem::take(&mut data.tree),
             )
@@ -434,26 +433,39 @@ impl Workbench {
         problem: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let mut changed = false;
         if let Some((_, _, inspection)) = self.inspected(id)
             && let Some(filter) = &mut inspection.filter
         {
-            match picked {
-                Some(picked) => {
-                    let base = picked.body.path.clone();
-                    filter.shown = Some(Arc::new(picked.body));
-                    filter.tree = Some(TreeView::new(picked.json, base, picked.tree));
-                }
-                None => {
-                    filter.shown = None;
-                    filter.tree = None;
+            // Um caminho que ainda não alcança valor, sem trecho antes nem depois, não mexe na tela.
+            changed = match (&filter.shown, &picked) {
+                (None, None) => false,
+                (Some(shown), Some(picked)) => !shown.same_as(&picked.body),
+                _ => true,
+            };
+            if changed {
+                match picked {
+                    Some(picked) => {
+                        let base = picked.body.path.clone();
+                        filter.shown = Some(Arc::new(picked.body));
+                        filter.tree = Some(TreeView::new(picked.json, base, picked.tree));
+                    }
+                    None => {
+                        filter.shown = None;
+                        filter.tree = None;
+                    }
                 }
             }
             filter.problem = problem;
             filter.task = None;
-            inspection.reset_body();
+            if changed {
+                inspection.reset_body();
+            }
         }
-        // Os intervalos da busca apontavam para o texto anterior.
-        self.run_search(id, cx);
+        if changed {
+            // Os intervalos da busca apontavam para o texto anterior.
+            self.run_search(id, cx);
+        }
         cx.notify();
     }
 
