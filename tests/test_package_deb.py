@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import os
 from pathlib import Path
 from shutil import which
@@ -419,6 +421,71 @@ class LicenseTextTests(unittest.TestCase):
             self.assertIn("Copyright © 2020 Autor.", text)
             self.assertNotIn("IHDR", text)
             self.assertIn("- `so-binario` 1.0.0 — licença declarada: MIT", text)
+            # UTF-16 com BOM e binários descartados não entram no documento, nem como texto.
+            self.assertNotIn("assets/NOTICE", text)
+            self.assertNotIn("assets/LICENSE.png", text)
+            self.assertNotIn("ÿþ", text)
+
+    def test_source_file_with_license_name_is_not_license_text(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "codigo")
+            (root / "codigo" / "src").mkdir()
+            (root / "codigo" / "src" / "license.rs").write_text(
+                "fn main() {}\n", encoding="utf-8"
+            )
+            text = render_license_texts(license_metadata(root, [package]))
+            self.assertNotIn("fn main()", text)
+            self.assertNotIn("`src/license.rs`", text)
+            self.assertIn("- `codigo` 1.0.0 — licença declarada: MIT", text)
+
+    def test_crate_with_license_only_in_subfolder_is_still_without_own_file(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "embutido")
+            (root / "embutido" / "quickjs").mkdir()
+            (root / "embutido" / "quickjs" / "LICENSE").write_text(
+                "Licença do QuickJS.\n", encoding="utf-8"
+            )
+            text = render_license_texts(license_metadata(root, [package]))
+            self.assertIn("Licença do QuickJS.", text)
+            self.assertIn("- `embutido` 1.0.0 (`quickjs/LICENSE`)", text)
+            self.assertIn(
+                "- `embutido` 1.0.0 — licença declarada: MIT "
+                "(textos de subpastas aparecem acima)",
+                text,
+            )
+
+    def test_subfolder_license_file_must_be_utf8(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "estrito", license_file="quickjs/LICENSE")
+            (root / "estrito" / "quickjs").mkdir()
+            (root / "estrito" / "quickjs" / "LICENSE").write_bytes(b"Licen\xe7a\n")
+            with self.assertRaises(ValueError) as context:
+                render_license_texts(license_metadata(root, [package]))
+            self.assertIn("quickjs/LICENSE", str(context.exception))
+
+    def test_discarded_subfolder_text_is_reported_on_stderr(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = crate_with_manifest(root, "embutido")
+            (root / "embutido" / "quickjs").mkdir()
+            (root / "embutido" / "quickjs" / "LICENSE").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (root / "embutido" / "alfa").mkdir()
+            (root / "embutido" / "alfa" / "LICENSE").write_text(
+                "Texto aproveitado.\n", encoding="utf-8"
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                text = render_license_texts(license_metadata(root, [package]))
+            self.assertIn(
+                "aviso: texto de subpasta descartado no crate embutido 1.0.0, "
+                "arquivo quickjs/LICENSE",
+                stderr.getvalue(),
+            )
+            self.assertNotIn("alfa/LICENSE", stderr.getvalue())
+            self.assertIn("Texto aproveitado.", text)
 
 
 @unittest.skipUnless(which("dpkg-deb"), "dpkg-deb ausente")
