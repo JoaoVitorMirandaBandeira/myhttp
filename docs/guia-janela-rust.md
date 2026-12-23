@@ -231,12 +231,20 @@ Ao importar do Postman, coleções, pastas e requisições entram, mas os **scri
 
 ## Importar e exportar
 
-- **Importar…** fica no cabeçalho da seção **Coleções**. Aceita Postman (coleção ou ambiente), Insomnia (exportação JSON v4) e OpenAPI 3.0 ou 3.1, em JSON ou YAML. O YAML do Insomnia é recusado.
+- **Importar…** e **Exportar…** ficam abaixo do título da seção **Coleções**.
+- **Importar…** pergunta de onde vem: **Arquivo**, que aceita Postman (coleção ou ambiente), Insomnia (exportação JSON v4) e OpenAPI 3.0 ou 3.1, em JSON ou YAML (o YAML do Insomnia é recusado); ou **Pasta do Git**, uma exportação em pasta, como a da [coleção em arquivos](colecoes-em-arquivos.md). Se a pasta escolhida não é uma exportação, a janela usa a subpasta `myhttp-colecoes` dentro dela.
+- **Exportar…** pergunta o formato: **Pasta para o Git** ou **Arquivo do Insomnia**.
+  - **Pasta para o Git** grava o formato de [coleções em arquivos](colecoes-em-arquivos.md). Se a pasta escolhida já é uma exportação, ela é atualizada; senão, a janela cria a subpasta `myhttp-colecoes` dentro dela. Exportar de novo sem alterações não muda nenhum arquivo.
+  - **Arquivo do Insomnia** grava um JSON v4 novo. Um arquivo que já existe é recusado, sem substituição.
+  - A exportação lê o **arquivo salvo**. Alterações não salvas não entram, e a confirmação avisa quando há alguma: salve antes para levá-las.
+  - Antes de gravar, a confirmação mostra o destino, o aviso do que não é limpo, quantos valores sensíveis são removidos da exportação e onde estavam, sem mostrar o valor. Mostra também as referências ao cofre mantidas: na pasta, o valor continua no cofre deste computador; no Insomnia, o texto da referência fica sem efeito. Nada é gravado antes de **Exportar**.
+  - Pasta que já é uma exportação é atualizada: os arquivos listados são sobrescritos pelo workspace salvo. A janela não mescla mudanças do Git; faça commit antes de exportar.
+  - Depois de gravar, o rodapé mostra o destino. Uma falha aparece no topo, com o caminho que causou o erro.
 - Scripts importados entram na aba **Scripts** comentados, linha a linha com `//`, e a janela pede a reescrita. Veja [Scripts](#scripts).
 - Antes de gravar, a janela mostra o que entra e pede **Importar** ou **Cancelar**.
 - O que entra vira cópia, numa única gravação. Nada existente é substituído, e o ambiente ativo não muda.
 - Duplicatas: requisições que parecem já existir (mesmo método, URL, pasta e nome) e ambientes com o mesmo nome aparecem desmarcados. Marque cada uma, ou use **Marcar todas** e **Desmarcar todas**. Só as marcadas entram, como cópias.
-- A janela não exporta coleções nem ambientes. Para levar uma requisição para fora, use **Copiar como cURL**.
+- Para levar uma única requisição para fora, use **Copiar como cURL**.
 - **Copiar como cURL** não roda os scripts da requisição: o comando sai sem o que eles mudariam, e a janela avisa. Veja [Scripts](#scripts).
 - **Copiar como cURL**, no cabeçalho da requisição, copia a requisição como está na tela, mesmo sem salvar, para a área de transferência, com o mesmo preparo do envio: variáveis e referências `myhttp-secret://` resolvidas, autenticação herdada e credenciais reais (`Authorization`, cookie, API key e demais segredos). **O comando copiado contém as credenciais em texto claro**; confira antes de compartilhar. Se faltar variável ou o cofre não responder, nada é copiado e a janela avisa o motivo. Cookies guardados de respostas anteriores não entram no comando. Em **Multipart**, o comando inclui os campos na ordem da tela e usa os caminhos dos arquivos; caminho relativo sai relativo, e a janela avisa que o terminal o resolve pela pasta dele, não pela do app. A janela avisa quando o corpo fica de fora por ser **Multipart** sem campos, **Arquivo** ou **GraphQL**.
 - **Colar cURL**: cole um comando que começa por `curl`, ou por um caminho que termina em `/curl`, como `/usr/bin/curl`, no campo de URL (Ctrl+V). Comentários `#` antes do comando são pulados. Se a aba estiver vazia, ela é preenchida; se não, abre outra aba. As opções `-F` (`--form`) e `--form-string` viram campos **Multipart**; `-F` com `@caminho` vira campo de arquivo. Um campo que o Multipart não representa (sem `=`, com `-` como entrada padrão ou com vários arquivos) é ignorado com aviso, e o aviso também cobre caminho relativo e quebra de linha perdida num valor. Opções desconhecidas são listadas como avisos. Nada é executado nem lido do disco.
@@ -265,7 +273,11 @@ Ao importar do Postman, coleções, pastas e requisições entram, mas os **scri
 - Depois do primeiro aviso, o segundo pedido fecha sem perguntar de novo, se nada for editado ou salvo no meio.
 - Fora da tela OAuth 2, segredos novos no cofre só são criados por **Guardar no cofre**.
 - Respostas mostram credenciais como vieram, sem mascarar.
-- Não há exportação de coleções. Corpos GraphQL, raw XML, HTML e JavaScript não são salvos nem enviados.
+- Corpos GraphQL, raw XML, HTML e JavaScript não são salvos nem enviados.
+- A exportação passa pela mesma limpeza do motor (`export-files`), que também tira linhas vazias do texto dos cabeçalhos. Corpos, variáveis de nome comum e scripts não são limpos: revise antes de compartilhar.
+- A janela não mescla. Exportar para uma pasta que já é exportação sobrescreve os arquivos listados; para trazer mudanças do Git, importe a pasta como cópia ou, no terminal, use `import-files` antes de exportar.
+- A importação de uma pasta não traz os perfis OAuth nem as demais configurações do arquivo; a prévia avisa quais. Os itens entram como cópias, com IDs novos.
+- A janela não exporta para o Postman e não tem comandos do Git.
 - Scripts são de requisição só: não há scripts de pasta nem de coleção. Limites e diferenças do Postman estão em [Scripts](#scripts).
 - Mover o workspace deixa as preferências de rede para trás. Com duas janelas no mesmo workspace, a última gravação dessas preferências vence.
 - Fechar a janela durante um pedido OAuth pode deixar um token no cofre cujos dados não foram gravados no arquivo.

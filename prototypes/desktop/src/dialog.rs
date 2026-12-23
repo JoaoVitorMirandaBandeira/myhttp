@@ -1,6 +1,6 @@
 //! Caixas de nome, de exclusão, de fechamento de aba e de importação.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui_kit::{
     component::input::{Escape as InputEscape, Input, InputEvent, InputState},
@@ -11,7 +11,10 @@ use gpui_kit::{
 use crate::{
     TabKey, Workbench, action,
     import::{Stop, stop, stops, summary_view},
-    store::{Change, Import, NodeRef, Summary},
+    store::{
+        Change, Import, NodeRef, Summary,
+        export::{Kind, Prepared},
+    },
     theme::*,
 };
 
@@ -40,6 +43,13 @@ pub enum NameTarget {
     Rename(NodeRef),
 }
 
+/// Ação que começa com a escolha do formato, antes do seletor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transfer {
+    Import,
+    Export,
+}
+
 pub enum Dialog {
     Name {
         target: NameTarget,
@@ -64,6 +74,18 @@ pub enum Dialog {
         /// Rolagem da lista de duplicatas.
         scroll: ScrollHandle,
     },
+    /// Qual formato importar ou exportar; a escolha abre o seletor de arquivo ou de pasta.
+    Choose {
+        transfer: Transfer,
+        highlighted: usize,
+    },
+    /// O que a exportação grava, já preparado; só é gravado se for confirmado.
+    Export {
+        export: Arc<Prepared>,
+        /// Há alterações não salvas, que a exportação não leva.
+        unsaved: bool,
+        highlighted: usize,
+    },
 }
 
 impl Dialog {
@@ -75,6 +97,15 @@ impl Dialog {
             Self::Close { .. } => &["Salvar", "Descartar", "Cancelar"],
             Self::Import { summary, .. } if summary.is_empty() => &["Cancelar"],
             Self::Import { .. } => &["Cancelar", "Importar"],
+            Self::Choose {
+                transfer: Transfer::Import,
+                ..
+            } => &["Cancelar", "Arquivo", "Pasta do Git"],
+            Self::Choose {
+                transfer: Transfer::Export,
+                ..
+            } => &["Cancelar", "Pasta para o Git", "Arquivo do Insomnia"],
+            Self::Export { .. } => &["Cancelar", "Exportar"],
         }
     }
 }
@@ -124,11 +155,18 @@ impl Workbench {
         );
     }
 
-    /// Fecha a caixa. A pergunta de fechar a aba e a de importação, que abre sozinha depois
-    /// da leitura, não levam o foco à árvore, onde Delete agiria sobre o item selecionado.
+    /// Fecha a caixa. A pergunta de fechar a aba, a de importação (que abre sozinha depois da
+    /// leitura) e as de importar e exportar não levam o foco à árvore, onde Delete agiria sobre o
+    /// item selecionado.
     pub fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let previous = self.return_focus.take();
-        if let Some(Dialog::Close { .. } | Dialog::Import { .. }) = self.dialog.take() {
+        if let Some(
+            Dialog::Close { .. }
+            | Dialog::Import { .. }
+            | Dialog::Choose { .. }
+            | Dialog::Export { .. },
+        ) = self.dialog.take()
+        {
             previous
                 .unwrap_or_else(|| self.focus.clone())
                 .focus(window, cx);
@@ -194,6 +232,21 @@ impl Workbench {
                 self.close_dialog(window, cx);
                 self.apply_import(&import, &skipped, window, cx);
             }
+            Dialog::Choose { transfer, .. } if choice > 0 => {
+                let transfer = *transfer;
+                self.close_dialog(window, cx);
+                match (transfer, choice) {
+                    (Transfer::Import, 1) => self.pick_import(false, window, cx),
+                    (Transfer::Import, _) => self.pick_import(true, window, cx),
+                    (Transfer::Export, 1) => self.pick_export(Kind::Folder, window, cx),
+                    (Transfer::Export, _) => self.pick_export(Kind::Insomnia, window, cx),
+                }
+            }
+            Dialog::Export { export, .. } if choice == 1 => {
+                let export = export.clone();
+                self.close_dialog(window, cx);
+                self.write_export(export, cx);
+            }
             _ => self.close_dialog(window, cx),
         }
     }
@@ -229,7 +282,9 @@ impl Workbench {
         };
         if let Dialog::Delete { highlighted, .. }
         | Dialog::Close { highlighted, .. }
-        | Dialog::Import { highlighted, .. } = dialog
+        | Dialog::Import { highlighted, .. }
+        | Dialog::Choose { highlighted, .. }
+        | Dialog::Export { highlighted, .. } = dialog
         {
             *highlighted = (*highlighted + if forward { 1 } else { length - 1 }) % length;
             cx.notify();
@@ -274,6 +329,20 @@ impl Workbench {
                 },
                 *highlighted,
             ),
+            Dialog::Choose {
+                transfer,
+                highlighted,
+            } => (
+                match transfer {
+                    Transfer::Import => "Importar de onde?",
+                    Transfer::Export => "Exportar para onde?",
+                }
+                .to_owned(),
+                *highlighted,
+            ),
+            Dialog::Export { highlighted, .. } => {
+                ("Exportar o workspace?".to_owned(), *highlighted)
+            }
             &Dialog::Close { tab, highlighted } => {
                 let name = match tab {
                     TabKey::Request(id) => self.drafts[id].name.read(cx).value().to_string(),
@@ -337,7 +406,10 @@ impl Workbench {
             Dialog::Delete { loss, .. } => {
                 card.child(div().text_color(rgb(TEXT_SECONDARY)).child(loss.clone()))
             }
-            Dialog::Close { .. } => card,
+            Dialog::Close { .. } | Dialog::Choose { .. } => card,
+            Dialog::Export {
+                export, unsaved, ..
+            } => card.child(crate::export::export_summary_view(export, *unsaved)),
             Dialog::Import {
                 summary, scroll, ..
             } => card
