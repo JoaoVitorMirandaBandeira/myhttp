@@ -14,6 +14,7 @@ fn tree() -> (TempDir, Store) {
     let mut value = document();
     value["environments"][0]["variables"]["segredo"] = "abc".into();
     value["environments"][0]["variables"]["indireta"] = "valor-da-indireta".into();
+    value["environments"][0]["variables"]["neutro"] = "valor-neutro-7".into();
     write(&dir.file(), &value);
     let store = open(&dir.file());
     (dir, store)
@@ -416,6 +417,115 @@ fn a_variable_in_an_inherited_header_name_is_listed() {
             .any(|variable| variable.name == "indireta"),
         "{:?}",
         inspected.variables
+    );
+}
+
+#[test]
+fn a_scope_edited_in_the_table_and_saved_is_not_unsaved() {
+    let (dir, mut store) = tree();
+    let mut form = store.scope_form(&folder()).unwrap();
+    // Como a tabela fica depois de digitar: espaços, descrição, origem da linha e a marca de digitada.
+    form.headers = vec![Row {
+        key: " X-Pasta ".into(),
+        value: " p ".into(),
+        description: "nota da tabela".into(),
+        enabled: true,
+        from_table: true,
+        bare: true,
+    }];
+    store.save_scope(&folder(), &form, Active::Keep).unwrap();
+
+    let reopened = open(&dir.file());
+    let saved = reopened.scope_form(&folder()).unwrap();
+    assert!(!scope_unsaved(&saved, &Ok(form)));
+}
+
+#[test]
+fn a_batch_error_is_unsaved_whatever_the_file_holds() {
+    let (_dir, store) = tree_with_headers();
+    let saved = store.scope_form(&folder()).unwrap();
+    assert!(scope_unsaved(
+        &saved,
+        &Err("Corrija a edição em lote.".into())
+    ));
+    // Uma linha desativada muda o que é gravado, então também não é igual ao arquivo.
+    let mut disabled = saved.clone();
+    disabled.headers[0].enabled = false;
+    assert!(scope_unsaved(&saved, &Ok(disabled)));
+}
+
+#[test]
+fn an_inherited_fake_and_a_valid_variable_beside_an_undefined_one_are_listed() {
+    let (_dir, mut store) = tree();
+    let mut form = store.scope_form(&collection()).unwrap();
+    form.headers = vec![
+        Row::new("X-Gerado", "{{faker.nome}}"),
+        Row::new("X-Misto", "{{sumiu}}{{indireta}}"),
+    ];
+    store
+        .save_scope(&collection(), &form, Active::Keep)
+        .unwrap();
+
+    let inspected = store
+        .inspect(&inside_folder(&store), &screen(&store))
+        .unwrap();
+    let fake = inspected
+        .variables
+        .iter()
+        .find(|variable| variable.name == "faker.nome")
+        .unwrap_or_else(|| panic!("{:?}", inspected.variables));
+    assert_eq!(fake.origin, crate::store::preview::FAKE_ORIGIN);
+    let indireta = inspected
+        .variables
+        .iter()
+        .find(|variable| variable.name == "indireta")
+        .unwrap_or_else(|| panic!("{:?}", inspected.variables));
+    assert_eq!(indireta.value, "valor-da-indireta");
+    assert!(
+        inspected
+            .errors
+            .iter()
+            .any(|error| error.contains("sumiu") && error.contains("linha 2")),
+        "{:?}",
+        inspected.errors
+    );
+}
+
+#[test]
+fn a_replaced_inherited_header_does_not_hide_the_basic_password_or_read_the_vault() {
+    let (_dir, mut store) = tree();
+    let mut form = store.scope_form(&collection()).unwrap();
+    form.headers = vec![
+        Row::new("X-A", "{{sumiu}}"),
+        Row::new("X-Cofre", "myhttp-secret://env/OUTRO"),
+    ];
+    store
+        .save_scope(&collection(), &form, Active::Keep)
+        .unwrap();
+
+    let mut edit = inside_folder(&store);
+    edit.form.auth = AuthType::Basic;
+    edit.form.auth_name = "ana".into();
+    // Texto literal: sem variável, a senha só chega aos segredos pela própria autenticação.
+    edit.form.auth_value = "senha-literal-9".into();
+    edit.form.headers = vec![Row::new("X-A", "ok"), Row::new("X-Cofre", "ok")];
+    let (prepared, reads) = send_reading(
+        &store,
+        &edit,
+        &screen(&store),
+        &vault(&[("OUTRO", "valor-do-cofre")]),
+    );
+    assert_eq!(sent_values(&prepared.request, "x-a"), ["ok"]);
+    // A senha do Basic continua mascarada mesmo com o herdado quebrado por baixo.
+    assert!(
+        prepared.credentials.contains(&"senha-literal-9".to_owned()),
+        "{:?}",
+        prepared.credentials
+    );
+    // Substituída pela requisição, a referência da coleção não é lida do cofre.
+    assert!(
+        !reads.iter().any(|read| read.contains("OUTRO")),
+        "{reads:?}"
     );
 }
 

@@ -17,9 +17,12 @@ use crate::{
     pairs::{
         PairEditor, PairKind, fixed_cell, header_cell, input_cell, table, table_header, table_row,
     },
-    store::{NodeRef, ScopeForm, sensitive_name, variable_name_error},
+    store::{NodeRef, ScopeForm, scope_unsaved, sensitive_name, variable_name_error},
     theme::*,
 };
+
+/// Texto da edição em lote de cabeçalhos que não cabe na tabela.
+const BATCH_INVALID: &str = "Corrija a edição em lote dos cabeçalhos";
 
 pub struct ScopeTab {
     pub node: NodeRef,
@@ -83,8 +86,14 @@ impl ScopeRow {
 }
 
 impl ScopeTab {
-    pub fn form(&self, cx: &App) -> ScopeForm {
-        ScopeForm {
+    /// O que a aba mostra. Uma edição em lote inválida é erro, nunca uma lista vazia: sem ele, os
+    /// cabeçalhos sumiriam do envio, da prévia e do cURL sem aviso.
+    pub fn form(&self, cx: &App) -> Result<ScopeForm, String> {
+        let headers = self
+            .headers
+            .snapshot(cx)
+            .ok_or_else(|| format!("{BATCH_INVALID}."))?;
+        Ok(ScopeForm {
             variables: self
                 .variables
                 .iter()
@@ -97,9 +106,8 @@ impl ScopeTab {
                 .collect(),
             auth: self.auth.kind,
             auth_fields: self.auth.fields(cx),
-            // Lote inválido não entra aqui: `save_scope` recusa antes de gravar.
-            headers: self.headers.snapshot(cx).unwrap_or_default(),
-        }
+            headers,
+        })
     }
 
     /// Mascara o valor assim que o nome passa a ser de credencial.
@@ -149,7 +157,8 @@ impl Workbench {
                     &form.headers,
                     window,
                     cx,
-                );
+                )
+                .without_description();
                 self.scopes.push(ScopeTab {
                     node,
                     removed: false,
@@ -169,7 +178,23 @@ impl Workbench {
             && self
                 .store
                 .scope_form(&tab.node)
-                .is_some_and(|saved| saved.normalized() != tab.form(cx).normalized())
+                .is_some_and(|saved| scope_unsaved(&saved, &tab.form(cx)))
+    }
+
+    /// Primeira aba de escopo aberta com edição em lote inválida. Enquanto ela existir, envio,
+    /// cópia e prévia param com este motivo, pois o que está digitado não entraria neles.
+    pub fn scope_batch_error(&self, cx: &App) -> Option<String> {
+        let id = (0..self.scopes.len())
+            .find(|&id| !self.scopes[id].removed && self.scopes[id].form(cx).is_err())?;
+        let of = if self.scope_kind(id) == "Pasta" {
+            "da pasta"
+        } else {
+            "da coleção"
+        };
+        Some(format!(
+            "{BATCH_INVALID} {of} \"{}\" antes de continuar.",
+            self.scope_name(id)
+        ))
     }
 
     pub fn scope_name(&self, id: usize) -> String {
@@ -190,13 +215,14 @@ impl Workbench {
     pub fn save_scope(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
         let active = self.active_environment_change();
         let saves_active = active != crate::store::Active::Keep;
-        if self.scopes[id].headers.snapshot(cx).is_none() {
-            self.save_error =
-                Some("Corrija a edição em lote dos cabeçalhos antes de salvar.".to_owned());
-            cx.notify();
-            return false;
-        }
-        let form = self.scopes[id].form(cx);
+        let form = match self.scopes[id].form(cx) {
+            Ok(form) => form,
+            Err(_) => {
+                self.save_error = Some(format!("{BATCH_INVALID} antes de salvar."));
+                cx.notify();
+                return false;
+            }
+        };
         let name = self.scope_name(id);
         let result = self
             .store

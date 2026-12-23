@@ -213,10 +213,10 @@ impl Workbench {
             return;
         }
         let screen = self.screen(cx);
-        let outgoing = match self.drafts[id]
-            .edit(cx)
-            .and_then(|edit| self.store.curl_outgoing(&edit, &screen))
-        {
+        let edit = self
+            .scope_batch_error(cx)
+            .map_or_else(|| self.drafts[id].edit(cx), Err);
+        let outgoing = match edit.and_then(|edit| self.store.curl_outgoing(&edit, &screen)) {
             Ok(outgoing) => outgoing,
             Err(error) => {
                 self.drafts[id].curl_notice = vec![format!("Comando cURL não copiado. {error}")];

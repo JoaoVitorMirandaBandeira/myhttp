@@ -442,7 +442,14 @@ pub(super) fn collect_credentials(
             probe.url = "http://localhost/".to_owned();
             probe.body_type = BodyType::Text;
             let mut workspace = outgoing.workspace.clone();
-            workspace.collections[0].requests = vec![probe];
+            let collection = &mut workspace.collections[0];
+            collection.requests = vec![probe];
+            // Só o campo de autenticação é resolvido aqui: os cabeçalhos herdados ficam de fora,
+            // para uma variável ausente neles não impedir a máscara nem ler o cofre à toa.
+            collection.headers.clear();
+            for folder in &mut collection.folders {
+                folder.headers.clear();
+            }
             let name = resolve_text(&mut workspace, outgoing.auth_name.clone(), &mut *secret);
             if kind == AuthType::Basic {
                 credentials.extend(name);
@@ -1305,27 +1312,30 @@ impl Scopes {
             if header.state != HeaderState::Active || replaced {
                 continue;
             }
-            let text = format!(
-                "{}{}: {}",
-                "\n".repeat(header.line.saturating_sub(1)),
-                header.name,
-                header.value
-            );
-            let mut workspace = self.without_inherited(blank(request));
-            let collection = &mut workspace.collections[0];
-            match target {
-                None => collection.headers = text,
-                Some(path) => {
-                    if let Some(folder) = collection
-                        .folders
-                        .iter_mut()
-                        .find(|folder| folder.path == path)
-                    {
-                        folder.headers = text;
+            let indent = "\n".repeat(header.line.saturating_sub(1));
+            // Uma sonda por referência, no nome e no valor: uma ausente não esconde as outras da
+            // mesma linha. A linha mantém o número, então o erro cita a linha certa.
+            for reference in references(header.name).chain(references(header.value)) {
+                if fake_key(reference).is_some() {
+                    fakes.insert(reference.to_owned());
+                }
+                let text = format!("{indent}X: {{{{{reference}}}}}");
+                let mut workspace = self.without_inherited(blank(request));
+                let collection = &mut workspace.collections[0];
+                match &target {
+                    None => collection.headers = text,
+                    Some(path) => {
+                        if let Some(folder) = collection
+                            .folders
+                            .iter_mut()
+                            .find(|folder| folder.path == *path)
+                        {
+                            folder.headers = text;
+                        }
                     }
                 }
+                inherited_probes.push(workspace);
             }
-            inherited_probes.push(workspace);
         }
 
         let mut effective = request.clone();

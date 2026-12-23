@@ -108,7 +108,8 @@ pub struct ScopeForm {
 }
 
 impl ScopeForm {
-    /// Só o que é gravado: sem linhas em branco nem campos que o tipo não usa.
+    /// Só o que é gravado: sem linhas em branco, sem espaços das pontas e sem campos que o tipo
+    /// não usa. Descrição, origem da linha e a marca de digitada não entram: o arquivo não as guarda.
     pub fn normalized(&self) -> Self {
         let mut form = self.clone();
         let mut name = String::new();
@@ -118,8 +119,27 @@ impl ScopeForm {
         form.variables
             .retain(|(name, value)| !name.is_empty() || !value.is_empty());
         form.variables.sort();
-        form.headers.retain(|row| !row.is_blank());
+        form.headers = self
+            .headers
+            .iter()
+            .filter(|row| !(row.key.trim().is_empty() && row.value.trim().is_empty()))
+            .map(|row| Row {
+                key: row.key.trim().to_owned(),
+                value: row.value.trim().to_owned(),
+                enabled: row.enabled,
+                ..Row::default()
+            })
+            .collect();
         form
+    }
+}
+
+/// Uma aba de coleção ou pasta está não salva se o que mostra não é o que o arquivo tem. Uma
+/// edição em lote inválida (`Err`) nunca é igual ao arquivo.
+pub fn scope_unsaved(saved: &ScopeForm, shown: &Result<ScopeForm, String>) -> bool {
+    match shown {
+        Ok(shown) => saved.normalized() != shown.normalized(),
+        Err(_) => true,
     }
 }
 

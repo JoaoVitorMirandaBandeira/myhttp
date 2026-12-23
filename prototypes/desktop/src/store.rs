@@ -38,7 +38,7 @@ pub use preview::{
 };
 pub use scopes::{
     AUTH_KINDS, AuthFields, ScopeForm, apply_scope, auth_label, collect_variables, recall_auth,
-    scope_target, uses_name,
+    scope_target, scope_unsaved, uses_name,
 };
 #[cfg(test)]
 pub use scripts::ScriptTest;

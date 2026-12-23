@@ -37,6 +37,8 @@ pub struct PairEditor {
     confirm_bulk: bool,
     owner: VariableTarget,
     kind: PairKind,
+    /// Mostra a coluna Descrição. As tabelas de escopo não a têm: o arquivo não guarda descrição.
+    described: bool,
     _raw_subscription: Subscription,
 }
 
@@ -84,6 +86,7 @@ impl PairEditor {
             confirm_bulk: false,
             owner,
             kind,
+            described: true,
             _raw_subscription: raw_subscription,
         };
         editor.rows = data
@@ -104,10 +107,19 @@ impl PairEditor {
         editor
     }
 
+    /// Sem a coluna Descrição, como nas tabelas de escopo.
+    pub fn without_description(mut self) -> Self {
+        self.described = false;
+        self
+    }
+
     /// Linhas como estão na tela, incluindo as desativadas; `None` se a edição em lote
     /// for inválida.
     pub fn snapshot(&self, cx: &App) -> Option<Vec<Row>> {
         let description = |index: usize| {
+            if !self.described {
+                return String::new();
+            }
             self.rows
                 .get(index)
                 .map(|row| row.description.read(cx).value().to_string())
@@ -513,7 +525,9 @@ impl PairEditor {
                         .child(fixed_cell(40., false))
                         .child(header_cell("Chave", 1.))
                         .child(header_cell("Valor", 1.))
-                        .child(header_cell("Descrição", 1.2))
+                        .when(self.described, |header| {
+                            header.child(header_cell("Descrição", 1.2))
+                        })
                         .child(fixed_cell(40., true)),
                 )
                 .children(self.rows.iter().enumerate().map(|(i, row)| {
@@ -563,7 +577,9 @@ impl PairEditor {
                                 )
                             }),
                         )
-                        .child(input_cell(&row.description, 1.2, false, window, cx))
+                        .when(self.described, |line| {
+                            line.child(input_cell(&row.description, 1.2, false, window, cx))
+                        })
                         .child(
                             fixed_cell(40., true).child(
                                 action("remove")

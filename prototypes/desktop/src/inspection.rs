@@ -28,9 +28,13 @@ impl Workbench {
         Screen {
             environment: environment.map(|id| self.environments[id].form(cx)),
             environment_slot: environment.and_then(|id| self.environments[id].slot),
+            // Uma aba com edição em lote inválida não tem formulário: quem chama a barra antes,
+            // com o motivo (`scope_batch_error`).
             scopes: (0..self.scopes.len())
                 .filter(|&id| self.scope_dirty(id, cx))
-                .map(|id| (self.scopes[id].node.clone(), self.scopes[id].form(cx)))
+                .filter_map(|id| {
+                    Some((self.scopes[id].node.clone(), self.scopes[id].form(cx).ok()?))
+                })
                 .collect(),
         }
     }
@@ -87,6 +91,9 @@ impl Workbench {
     }
 
     pub fn inspection(&self, id: usize, cx: &App) -> Result<Inspected, String> {
+        if let Some(error) = self.scope_batch_error(cx) {
+            return Err(error);
+        }
         let edit = self.drafts[id].edit(cx)?;
         self.store.inspect(&edit, &self.screen(cx))
     }
@@ -289,7 +296,7 @@ fn shown_value(value: &str) -> String {
 fn state_label(state: HeaderState) -> &'static str {
     match state {
         HeaderState::Active => "enviado",
-        HeaderState::Replaced => "substituído por um nível mais perto",
+        HeaderState::Replaced => "substituído",
         HeaderState::Disabled => "desativado nesta requisição",
     }
 }

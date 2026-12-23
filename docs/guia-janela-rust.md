@@ -105,7 +105,7 @@ Cada requisição tem a aba **Scripts**, com duas fases: **Antes de enviar** e *
 | Nome | O que faz |
 | --- | --- |
 | `env` | Variáveis em vigor, com o texto cru: `{{x}}` não é resolvido. `env.token` lê (inexistente vira `undefined`), `env.token = v` grava, `delete env.token` remove, `env["nome com espaço"]` e `"token" in env` também funcionam. Número e booleano viram texto; objeto e lista viram JSON. Gravar `undefined`, `null`, `NaN`, função ou texto com `myhttp-secret://` é erro, e o valor anterior fica. |
-| `req` | `method`, `url`, `headers` e `body`, como estão na tela, com `{{x}}` cru. `headers` é objeto sem diferença entre maiúsculas e minúsculas. `body` é objeto quando o corpo é JSON (inclusive com variável sem aspas, como `{"n": {{x}}}`) e texto nos outros casos. Em Multipart, Arquivo e GraphQL, `body` não existe, e usá-lo dá erro. |
+| `req` | `method`, `url`, `headers` e `body`, como estão na tela, com `{{x}}` cru. `headers` é objeto sem diferença entre maiúsculas e minúsculas e traz só os cabeçalhos da própria requisição: os herdados de coleção e pastas não aparecem nele, nesta versão. `body` é objeto quando o corpo é JSON (inclusive com variável sem aspas, como `{"n": {{x}}}`) e texto nos outros casos. Em Multipart, Arquivo e GraphQL, `body` não existe, e usá-lo dá erro. |
 | `res` | Só em **Depois da resposta**. `status`, `headers`, `body` (objeto se for JSON válido, senão texto), `text` (texto cru) e `tempo` (milissegundos). |
 | `teste(nome, condição)` | Registra passou ou falhou pelo valor lógico da condição. Não interrompe o script. |
 | `faker.<chave>()` | As mesmas chaves de `{{faker.<chave>}}`, com o tipo próprio: número e booleano saem como número e booleano. |
