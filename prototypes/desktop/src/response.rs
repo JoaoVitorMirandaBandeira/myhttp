@@ -111,10 +111,16 @@ impl Workbench {
         let environment = self.active_environment;
         let environment_name = self.environment_name(cx);
         let screen = self.screen_for(environment, cx);
-        let edit = draft.edit(cx).map_err(|detail| SendError {
-            title: "Requisição não enviada",
-            detail,
-        });
+        let edit = match self.scope_batch_error(cx) {
+            Some(detail) => Err(SendError {
+                title: "Requisição não enviada",
+                detail,
+            }),
+            None => draft.edit(cx).map_err(|detail| SendError {
+                title: "Requisição não enviada",
+                detail,
+            }),
+        };
         let network = self.network.state.clone();
         let cancel = CancelHandle::new();
         let request_cancel = cancel.clone();

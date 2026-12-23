@@ -467,11 +467,12 @@ pub enum VariableTarget {
 #[derive(Clone)]
 pub enum CompletionSource {
     Variables(VariableTarget),
+    /// Cabeçalho da requisição ou do escopo: as variáveis no nome vêm do dono da tabela.
     HeaderKey {
-        request: usize,
+        target: VariableTarget,
     },
     HeaderValue {
-        request: usize,
+        target: VariableTarget,
         key: Entity<InputState>,
     },
     Script {
@@ -983,11 +984,11 @@ impl Workbench {
             CompletionSource::Variables(scope) => {
                 self.completion_variables_from(*scope, target, cx)
             }
-            CompletionSource::HeaderKey { request } => {
-                self.completion_header_from(*request, target, None, on_demand, cx);
+            CompletionSource::HeaderKey { target: owner } => {
+                self.completion_header_from(*owner, target, None, on_demand, cx);
             }
-            CompletionSource::HeaderValue { request, key } => {
-                self.completion_header_from(*request, target, Some(key), on_demand, cx);
+            CompletionSource::HeaderValue { target: owner, key } => {
+                self.completion_header_from(*owner, target, Some(key), on_demand, cx);
             }
             CompletionSource::Script { request, after } => {
                 let (text, cursor) = (target.value(cx), target.cursor(cx));
@@ -1025,7 +1026,7 @@ impl Workbench {
     /// que o nome da chave tem.
     fn completion_header_from(
         &mut self,
-        request: usize,
+        owner: VariableTarget,
         target: CompletionTarget,
         key: Option<&Entity<InputState>>,
         on_demand: bool,
@@ -1033,8 +1034,7 @@ impl Workbench {
     ) {
         let (text, cursor) = (target.value(cx), target.cursor(cx));
         if let Some(fragment) = variable_fragment(&text, cursor) {
-            let suggestions =
-                self.variable_suggestions(VariableTarget::Request(request), &fragment.query, cx);
+            let suggestions = self.variable_suggestions(owner, &fragment.query, cx);
             self.set_completion(target, CompletionKind::Variable, suggestions, cx);
             return;
         }

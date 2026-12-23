@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 
 use myhttp_core::{AuthType, Collection, Folder, Request, Workspace};
 
-use super::{Active, Form, NodeRef, Store, fresh_id, structure, variable_name_error};
+use super::{
+    Active, Form, NodeRef, Row, Store, fresh_id, lines_to_rows, structure, variable_name_error,
+    write_rows,
+};
 
 /// O mesmo mapa que o núcleo guarda em cada escopo.
 pub type Variables = BTreeMap<String, String>;
@@ -100,10 +103,13 @@ pub struct ScopeForm {
     pub variables: Vec<(String, String)>,
     pub auth: AuthType,
     pub auth_fields: AuthFields,
+    /// Cabeçalhos herdados pelas requisições, como a tabela da requisição os mostra.
+    pub headers: Vec<Row>,
 }
 
 impl ScopeForm {
-    /// Só o que é gravado: sem linhas em branco nem campos que o tipo não usa.
+    /// Só o que é gravado: sem linhas em branco, sem espaços das pontas e sem campos que o tipo
+    /// não usa. Descrição, origem da linha e a marca de digitada não entram: o arquivo não as guarda.
     pub fn normalized(&self) -> Self {
         let mut form = self.clone();
         let mut name = String::new();
@@ -113,7 +119,27 @@ impl ScopeForm {
         form.variables
             .retain(|(name, value)| !name.is_empty() || !value.is_empty());
         form.variables.sort();
+        form.headers = self
+            .headers
+            .iter()
+            .filter(|row| !(row.key.trim().is_empty() && row.value.trim().is_empty()))
+            .map(|row| Row {
+                key: row.key.trim().to_owned(),
+                value: row.value.trim().to_owned(),
+                enabled: row.enabled,
+                ..Row::default()
+            })
+            .collect();
         form
+    }
+}
+
+/// Uma aba de coleção ou pasta está não salva se o que mostra não é o que o arquivo tem. Uma
+/// edição em lote inválida (`Err`) nunca é igual ao arquivo.
+pub fn scope_unsaved(saved: &ScopeForm, shown: &Result<ScopeForm, String>) -> bool {
+    match shown {
+        Ok(shown) => saved.normalized() != shown.normalized(),
+        Err(_) => true,
     }
 }
 
@@ -142,35 +168,54 @@ pub fn collect_variables<'a>(
     Ok(variables)
 }
 
-fn form_of(variables: &Variables, kind: AuthType, name: &str, value: &str) -> ScopeForm {
+/// O que a aba de um escopo mostra, de um escopo com estes valores no arquivo.
+struct Stored<'a> {
+    variables: &'a Variables,
+    kind: AuthType,
+    name: &'a str,
+    value: &'a str,
+    headers: &'a str,
+}
+
+fn form_of(stored: Stored<'_>) -> ScopeForm {
     ScopeForm {
-        variables: variables
+        variables: stored
+            .variables
             .iter()
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
-        auth: kind,
-        auth_fields: read_auth(kind, name, value),
+        auth: stored.kind,
+        auth_fields: read_auth(stored.kind, stored.name, stored.value),
+        headers: lines_to_rows(stored.headers, ':'),
     }
 }
 
 /// Sem caminho, a própria coleção. Pasta que só existe nas requisições não define nada.
 pub fn scope_form(collection: &Collection, path: Option<&str>) -> ScopeForm {
     let Some(path) = path else {
-        return form_of(
-            &collection.variables,
-            collection.auth_type,
-            &collection.auth_name,
-            &collection.auth_value,
-        );
+        return form_of(Stored {
+            variables: &collection.variables,
+            kind: collection.auth_type,
+            name: &collection.auth_name,
+            value: &collection.auth_value,
+            headers: &collection.headers,
+        });
     };
     match collection.folders.iter().find(|folder| folder.path == path) {
-        Some(folder) => form_of(
-            &folder.variables,
-            folder.auth_type,
-            &folder.auth_name,
-            &folder.auth_value,
-        ),
-        None => form_of(&Variables::new(), AuthType::Inherit, "", ""),
+        Some(folder) => form_of(Stored {
+            variables: &folder.variables,
+            kind: folder.auth_type,
+            name: &folder.auth_name,
+            value: &folder.auth_value,
+            headers: &folder.headers,
+        }),
+        None => form_of(Stored {
+            variables: &Variables::new(),
+            kind: AuthType::Inherit,
+            name: "",
+            value: "",
+            headers: "",
+        }),
     }
 }
 
@@ -188,12 +233,14 @@ pub fn apply_scope(
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str())),
     )?;
-    let (target, kind, name, value) = match path {
+    let headers = write_rows(&form.headers, "cabeçalhos", ':')?;
+    let (target, kind, name, value, stored_headers) = match path {
         None => (
             &mut collection.variables,
             &mut collection.auth_type,
             &mut collection.auth_name,
             &mut collection.auth_value,
+            &mut collection.headers,
         ),
         Some(path) => {
             let index = match collection
@@ -210,6 +257,7 @@ pub fn apply_scope(
                         auth_type: AuthType::Inherit,
                         auth_name: String::new(),
                         auth_value: String::new(),
+                        headers: String::new(),
                         extra: BTreeMap::new(),
                     });
                     collection.folders.len() - 1
@@ -221,12 +269,14 @@ pub fn apply_scope(
                 &mut folder.auth_type,
                 &mut folder.auth_name,
                 &mut folder.auth_value,
+                &mut folder.headers,
             )
         }
     };
     *target = variables;
     *kind = form.auth;
     write_auth(form.auth, &form.auth_fields, name, value);
+    *stored_headers = headers;
     Ok(())
 }
 

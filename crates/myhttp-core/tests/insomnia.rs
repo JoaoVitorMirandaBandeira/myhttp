@@ -553,6 +553,7 @@ fn rejects_other_formats_with_guidance() {
 
 fn request(name: &str, folder: &str) -> Request {
     Request {
+        disabled_inherited_headers: Vec::new(),
         id: name.into(),
         name: name.into(),
         method: "POST".into(),
@@ -587,6 +588,7 @@ fn export_lists_losses_and_keeps_effective_requests() {
     public.auth_type = AuthType::None;
     public.body = "guardado".into();
     let collection = Collection {
+        headers: String::new(),
         id: "c".into(),
         name: "Principal".into(),
         folders: Vec::new(),
@@ -663,6 +665,7 @@ fn disabled_rows_make_the_round_trip_with_their_variables() {
     original.body = "a=b=c\n# {{ausente}}=\nd=".into();
     let workspace = Workspace {
         collections: vec![Collection {
+            headers: String::new(),
             id: "c".into(),
             name: "Principal".into(),
             folders: Vec::new(),
@@ -692,6 +695,7 @@ fn export_pairs(headers: &str, params: &str) -> (Vec<ExportLoss>, Value, Value) 
     req.params = params.into();
     let workspace = Workspace {
         collections: vec![Collection {
+            headers: String::new(),
             id: "c".into(),
             name: "Principal".into(),
             folders: Vec::new(),
@@ -801,6 +805,7 @@ fn export_warns_that_upload_is_unsupported_without_reading_disk() {
     });
     let workspace = Workspace {
         collections: vec![Collection {
+            headers: String::new(),
             id: "c".into(),
             name: "Principal".into(),
             folders: Vec::new(),

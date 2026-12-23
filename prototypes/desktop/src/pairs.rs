@@ -35,8 +35,10 @@ pub struct PairEditor {
     invalid_bulk: bool,
     /// A edição em lote foi pedida uma vez com valores sensíveis ocultos.
     confirm_bulk: bool,
-    request: usize,
+    owner: VariableTarget,
     kind: PairKind,
+    /// Mostra a coluna Descrição. As tabelas de escopo não a têm: o arquivo não guarda descrição.
+    described: bool,
     _raw_subscription: Subscription,
 }
 
@@ -57,7 +59,7 @@ pub struct PairRow {
 
 impl PairEditor {
     pub fn new(
-        request: usize,
+        owner: VariableTarget,
         kind: PairKind,
         data: &[Row],
         window: &mut Window,
@@ -69,9 +71,9 @@ impl PairEditor {
             &raw,
             window,
             move |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) && this.pair_editor(request, kind).bulk {
-                    this.pair_editor_mut(request, kind).remember_bulk_bare(cx);
-                    this.pairs_changed(request, kind, window, cx);
+                if matches!(event, InputEvent::Change) && this.pair_editor(owner, kind).bulk {
+                    this.pair_editor_mut(owner, kind).remember_bulk_bare(cx);
+                    this.pairs_changed(owner, kind, window, cx);
                 }
             },
         );
@@ -82,8 +84,9 @@ impl PairEditor {
             bulk: false,
             invalid_bulk: false,
             confirm_bulk: false,
-            request,
+            owner,
             kind,
+            described: true,
             _raw_subscription: raw_subscription,
         };
         editor.rows = data
@@ -104,10 +107,19 @@ impl PairEditor {
         editor
     }
 
+    /// Sem a coluna Descrição, como nas tabelas de escopo.
+    pub fn without_description(mut self) -> Self {
+        self.described = false;
+        self
+    }
+
     /// Linhas como estão na tela, incluindo as desativadas; `None` se a edição em lote
     /// for inválida.
     pub fn snapshot(&self, cx: &App) -> Option<Vec<Row>> {
         let description = |index: usize| {
+            if !self.described {
+                return String::new();
+            }
             self.rows
                 .get(index)
                 .map(|row| row.description.read(cx).value().to_string())
@@ -213,7 +225,7 @@ impl PairEditor {
                     .masked(masked)
             })
         });
-        let (request, kind) = (self.request, self.kind);
+        let (owner, kind) = (self.owner, self.kind);
         let key_state = key.clone();
         let subscriptions = [(0u8, &key), (1, &value), (2, &description)].map(|(column, state)| {
             let key_state = key_state.clone();
@@ -222,10 +234,10 @@ impl PairEditor {
                 window,
                 move |this, input, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
-                        this.pair_editor_mut(request, kind)
+                        this.pair_editor_mut(owner, kind)
                             .mark_typed(input.entity_id(), cx);
-                        this.pairs_changed(request, kind, window, cx);
-                        if let Some(source) = pair_source(request, kind, column, &key_state) {
+                        this.pairs_changed(owner, kind, window, cx);
+                        if let Some(source) = pair_source(owner, kind, column, &key_state) {
                             this.completion_input_changed(&source, input, cx);
                         }
                     }
@@ -435,7 +447,7 @@ impl PairEditor {
     }
 
     pub fn render(&self, window: &Window, cx: &Context<Workbench>) -> Div {
-        let (request, kind) = (self.request, self.kind);
+        let (owner, kind) = (self.owner, self.kind);
         let (title, hint, add) = match kind {
             PairKind::Params => (
                 "Query params",
@@ -474,7 +486,7 @@ impl PairEditor {
                                 "Edição em lote"
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.pair_editor_mut(request, kind).toggle_mode(window, cx);
+                                this.pair_editor_mut(owner, kind).toggle_mode(window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -513,7 +525,9 @@ impl PairEditor {
                         .child(fixed_cell(40., false))
                         .child(header_cell("Chave", 1.))
                         .child(header_cell("Valor", 1.))
-                        .child(header_cell("Descrição", 1.2))
+                        .when(self.described, |header| {
+                            header.child(header_cell("Descrição", 1.2))
+                        })
                         .child(fixed_cell(40., true)),
                 )
                 .children(self.rows.iter().enumerate().map(|(i, row)| {
@@ -524,9 +538,9 @@ impl PairEditor {
                                     .accessibility_label("Ativar")
                                     .checked(row.enabled)
                                     .on_change(cx.listener(move |this, enabled, window, cx| {
-                                        this.pair_editor_mut(request, kind).rows[i].enabled =
+                                        this.pair_editor_mut(owner, kind).rows[i].enabled =
                                             *enabled;
-                                        this.pairs_changed(request, kind, window, cx);
+                                        this.pairs_changed(owner, kind, window, cx);
                                     })),
                             ),
                         )
@@ -534,7 +548,7 @@ impl PairEditor {
                             &row.key,
                             1.,
                             true,
-                            pair_source(request, kind, 0, &row.key),
+                            pair_source(owner, kind, 0, &row.key),
                             window,
                             cx,
                         ))
@@ -543,7 +557,7 @@ impl PairEditor {
                                 &row.value,
                                 1.,
                                 true,
-                                pair_source(request, kind, 1, &row.key),
+                                pair_source(owner, kind, 1, &row.key),
                                 window,
                                 cx,
                             )
@@ -556,14 +570,16 @@ impl PairEditor {
                                         .text_color(rgb(ACCENT_TEXT))
                                         .child(if row.revealed { "Ocultar" } else { "Mostrar" })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            let editor = this.pair_editor_mut(request, kind);
+                                            let editor = this.pair_editor_mut(owner, kind);
                                             editor.rows[i].revealed = !editor.rows[i].revealed;
                                             cx.notify();
                                         })),
                                 )
                             }),
                         )
-                        .child(input_cell(&row.description, 1.2, false, window, cx))
+                        .when(self.described, |line| {
+                            line.child(input_cell(&row.description, 1.2, false, window, cx))
+                        })
                         .child(
                             fixed_cell(40., true).child(
                                 action("remove")
@@ -571,8 +587,8 @@ impl PairEditor {
                                     .child("×")
                                     .accessibility_label("Remover")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.pair_editor_mut(request, kind).rows.remove(i);
-                                        this.pairs_changed(request, kind, window, cx);
+                                        this.pair_editor_mut(owner, kind).rows.remove(i);
+                                        this.pairs_changed(owner, kind, window, cx);
                                     })),
                             ),
                         )
@@ -585,10 +601,10 @@ impl PairEditor {
                 .text_color(rgb(ACCENT_TEXT))
                 .child(add)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    let editor = this.pair_editor_mut(request, kind);
+                    let editor = this.pair_editor_mut(owner, kind);
                     let row = editor.row("", "", "", true, window, cx);
                     editor.rows.push(row);
-                    this.pairs_changed(request, kind, window, cx);
+                    this.pairs_changed(owner, kind, window, cx);
                 })),
         )
     }
@@ -678,20 +694,18 @@ pub fn input_cell(
 /// outros pares têm só variáveis, e a descrição não tem sugestões. O valor do cabeçalho precisa da
 /// chave da mesma linha.
 fn pair_source(
-    request: usize,
+    owner: VariableTarget,
     kind: PairKind,
     column: u8,
     key: &Entity<InputState>,
 ) -> Option<CompletionSource> {
     match (kind, column) {
-        (PairKind::Headers, 0) => Some(CompletionSource::HeaderKey { request }),
+        (PairKind::Headers, 0) => Some(CompletionSource::HeaderKey { target: owner }),
         (PairKind::Headers, 1) => Some(CompletionSource::HeaderValue {
-            request,
+            target: owner,
             key: key.clone(),
         }),
-        (_, 0 | 1) => Some(CompletionSource::Variables(VariableTarget::Request(
-            request,
-        ))),
+        (_, 0 | 1) => Some(CompletionSource::Variables(owner)),
         _ => None,
     }
 }

@@ -257,6 +257,7 @@ fn read_postman_value(data: &Value) -> Result<PostmanImport, ImportError> {
 
     Ok(PostmanImport {
         item: ImportedItem::Collection(Collection {
+            headers: String::new(),
             auth_type: scope.auth.0,
             auth_name: scope.auth.1,
             auth_value: scope.auth.2,
@@ -366,6 +367,7 @@ impl Walk {
         let scope = read_group_scope(item, &mut issues);
         self.report(NoteScope::Folder, &label, issues);
         self.folders.push(Folder {
+            headers: String::new(),
             id: new_id(),
             path: path.clone(),
             variables: scope.variables,
@@ -473,6 +475,7 @@ impl Walk {
         self.report(NoteScope::Request, label, issues);
 
         self.requests.push(Request {
+            disabled_inherited_headers: Vec::new(),
             variables,
             id: new_id(),
             name: name.unwrap_or("Sem nome").to_string(),

@@ -8,6 +8,7 @@ use tempfile::tempdir;
 
 fn req(id: &str, name: &str, folder: &str) -> Request {
     Request {
+        disabled_inherited_headers: Vec::new(),
         variables: Default::default(),
         id: id.into(),
         name: name.into(),
@@ -36,6 +37,7 @@ fn duplicating_and_moving_a_request_keep_its_scripts() {
     request.script_after = "// depois".to_owned();
     let mut workspace = Workspace {
         collections: vec![Collection {
+            headers: String::new(),
             requests: vec![request],
             ..col()
         }],
@@ -57,6 +59,7 @@ fn duplicating_and_moving_a_request_keep_its_scripts() {
 
 fn col() -> Collection {
     Collection {
+        headers: String::new(),
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -64,6 +67,7 @@ fn col() -> Collection {
         name: "Coleção".into(),
         folders: vec![
             Folder {
+                headers: String::new(),
                 variables: Default::default(),
                 auth_type: AuthType::Inherit,
                 auth_name: String::new(),
@@ -73,6 +77,7 @@ fn col() -> Collection {
                 extra: BTreeMap::from([("x".into(), json!(1))]),
             },
             Folder {
+                headers: String::new(),
                 variables: Default::default(),
                 auth_type: AuthType::Inherit,
                 auth_name: String::new(),
@@ -138,6 +143,7 @@ fn collection_crud_preserves_order_and_ids() {
 fn folder_rename_move_updates_descendants_without_prefix_collision() {
     let mut ws = ws();
     ws.collections[0].folders.push(Folder {
+        headers: String::new(),
         variables: Default::default(),
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
@@ -178,12 +184,14 @@ fn folder_rename_move_updates_descendants_without_prefix_collision() {
 fn folder_move_to_other_collection_and_position_preserves_ids() {
     let mut ws = ws();
     ws.collections.push(Collection {
+        headers: String::new(),
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
         auth_value: String::new(),
         id: "c2".into(),
         name: "Destino".into(),
         folders: vec![Folder {
+            headers: String::new(),
             variables: Default::default(),
             auth_type: AuthType::Inherit,
             auth_name: String::new(),
@@ -269,6 +277,7 @@ fn request_crud_move_duplicate_preserves_ids() {
     assert_eq!(ws.collections[0].requests[0].id, "r1");
 
     ws.collections.push(Collection {
+        headers: String::new(),
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -326,6 +335,7 @@ fn invalid_operations_fail_without_partial_mutation() {
 
     // ambiguous id
     ws.collections.push(Collection {
+        headers: String::new(),
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -484,6 +494,7 @@ fn move_folder_reorders_within_same_parent() {
     let mut ws = ws();
     let before = ws.clone();
     ws.collections[0].folders.push(Folder {
+        headers: String::new(),
         variables: Default::default(),
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
@@ -506,6 +517,7 @@ fn move_folder_reorders_within_same_parent() {
 fn move_collection_uses_final_index_after_removal() {
     let mut ws = ws();
     ws.collections.push(Collection {
+        headers: String::new(),
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -517,6 +529,7 @@ fn move_collection_uses_final_index_after_removal() {
         extra: BTreeMap::new(),
     });
     ws.collections.push(Collection {
+        headers: String::new(),
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -536,6 +549,7 @@ fn move_collection_uses_final_index_after_removal() {
 fn implicit_folders_are_listed_and_block_conflicts() {
     let mut ws = Workspace {
         collections: vec![Collection {
+            headers: String::new(),
             auth_type: AuthType::Inherit,
             auth_name: String::new(),
             auth_value: String::new(),
@@ -556,6 +570,7 @@ fn implicit_folders_are_listed_and_block_conflicts() {
     assert_eq!(paths, vec!["A", "A / B"]);
 
     ws.collections[0].folders.push(Folder {
+        headers: String::new(),
         variables: Default::default(),
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
@@ -640,6 +655,7 @@ fn duplicate_folder_returns_root_copy_id() {
     let mut ws = ws();
     ws.collections[0].folders = vec![
         Folder {
+            headers: String::new(),
             variables: Default::default(),
             auth_type: AuthType::Inherit,
             auth_name: String::new(),
@@ -649,6 +665,7 @@ fn duplicate_folder_returns_root_copy_id() {
             extra: BTreeMap::new(),
         },
         Folder {
+            headers: String::new(),
             variables: Default::default(),
             auth_type: AuthType::Inherit,
             auth_name: String::new(),
@@ -692,6 +709,7 @@ fn save_draft_preserves_unknown_keys() {
 fn move_folder_across_collections_allows_same_path() {
     let mut ws = ws();
     ws.collections.push(Collection {
+        headers: String::new(),
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
         auth_value: String::new(),
@@ -718,12 +736,14 @@ fn move_folder_across_collections_allows_same_path() {
 fn move_folder_across_collections_allows_descendant_name() {
     let mut ws = ws();
     ws.collections.push(Collection {
+        headers: String::new(),
         auth_type: AuthType::Inherit,
         auth_name: String::new(),
         auth_value: String::new(),
         id: "c2".into(),
         name: "Destino".into(),
         folders: vec![Folder {
+            headers: String::new(),
             variables: Default::default(),
             auth_type: AuthType::Inherit,
             auth_name: String::new(),
@@ -804,6 +824,7 @@ fn apply_draft_preserves_current_folder_after_move_request() {
 fn ws_with_r1_also_in_c2() -> Workspace {
     let mut ws = ws();
     ws.collections.push(Collection {
+        headers: String::new(),
         id: "c2".into(),
         name: "C2".into(),
         requests: vec![req("r1", "R1 em c2", "X")],
@@ -1067,6 +1088,7 @@ fn ws_with_folders(folders: &[(&str, &str)], requests: Vec<Request>) -> Workspac
     ws.collections[0].folders = folders
         .iter()
         .map(|&(id, path)| Folder {
+            headers: String::new(),
             id: id.into(),
             path: path.into(),
             auth_type: Default::default(),

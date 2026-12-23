@@ -10,6 +10,7 @@ mod curl;
 mod disabled;
 mod empty_values;
 mod export;
+mod headers;
 mod history;
 mod import;
 mod organize;

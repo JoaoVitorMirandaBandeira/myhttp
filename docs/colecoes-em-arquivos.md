@@ -24,6 +24,7 @@ equipe-api/
 ```
 
 - A pasta da requisição vem do diretório; os nomes dos arquivos não definem ordem.
+- Os cabeçalhos herdados ficam em `colecao.json` (campo `headers` da coleção) e em `pasta.json` (campo `headers` da pasta), no mesmo formato de linhas `Nome: valor` da requisição. Sem cabeçalhos, o campo não é gravado. A requisição guarda em `disabled_inherited_headers` os nomes herdados que ela desativa; a lista também não é gravada quando vazia.
 - Quando requisições ou pastas de diretórios diferentes estão intercaladas no workspace, `colecao.json` guarda também `request_order` ou `folder_order`, com os IDs.
 - Os nomes derivam do nome do item, só com letras, números, `_` e `-`. Os que coincidem, mesmo sem considerar maiúsculas, recebem sufixo do ID.
 - Exportar sem alterações não muda nenhum byte. Editar o conteúdo de uma requisição muda só o arquivo dela. Criar, renomear, mover ou excluir muda também as listas, e pode mudar o sufixo de um homônimo.

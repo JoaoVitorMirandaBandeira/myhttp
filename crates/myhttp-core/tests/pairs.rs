@@ -5,6 +5,7 @@ use myhttp_core::{
 
 fn workspace(edit: impl FnOnce(&mut Request)) -> Workspace {
     let mut request = Request {
+        disabled_inherited_headers: Vec::new(),
         id: "r".into(),
         name: "teste".into(),
         method: "POST".into(),
@@ -27,6 +28,7 @@ fn workspace(edit: impl FnOnce(&mut Request)) -> Workspace {
     edit(&mut request);
     Workspace {
         collections: vec![Collection {
+            headers: String::new(),
             id: "c".into(),
             name: "c".into(),
             folders: Vec::new(),
