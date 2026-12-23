@@ -1,4 +1,4 @@
-use std::{cell::Cell, path::Path};
+use std::path::Path;
 
 use gpui_kit::{
     component::{
@@ -81,7 +81,6 @@ pub struct BodyDraft {
     gql_query: Entity<EditorState>,
     gql_variables: Entity<EditorState>,
     gql_format_error: Option<String>,
-    heights: [Pixels; 3],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -191,7 +190,6 @@ impl BodyDraft {
             binary: loaded.file_path.clone(),
             multipart: MultipartEditor::new(id, &loaded.multipart, window, cx),
             urlencoded: PairEditor::new(id, PairKind::UrlEncoded, &loaded.urlencoded, window, cx),
-            heights: [px(150.); 3],
             _subscriptions: subscriptions,
         }
     }
@@ -212,6 +210,11 @@ impl BodyDraft {
             BodyKind::Raw | BodyKind::GraphQl => 250.,
             BodyKind::Binary => 184.,
         }
+    }
+
+    /// O campo de texto ocupa a altura que sobra no painel (raw e GraphQL).
+    pub fn fills_height(&self) -> bool {
+        matches!(self.kind, BodyKind::Raw | BodyKind::GraphQl)
     }
 
     /// Há algo em um editor de corpo que o `Form` da aba não leva.
@@ -295,8 +298,10 @@ impl Workbench {
         let variables = self.effective_values(request, cx);
         let environment_name = self.environment_name(cx);
         let content_type = body.automatic_content_type();
+        let fill = body.fills_height();
         let controls = div()
             .flex()
+            .flex_none()
             .flex_wrap()
             .items_center()
             .gap_x(px(18.))
@@ -369,15 +374,11 @@ impl Workbench {
             BodyKind::FormData => body.multipart.render(&variables, window, cx),
             BodyKind::UrlEncoded => body.urlencoded.render(window, cx),
             BodyKind::Raw => div()
-                .child(code_box(
-                    request,
-                    0,
-                    "Corpo raw",
-                    &body.raw,
-                    body.heights[0],
-                    body.raw_format == 0,
-                    cx,
-                ))
+                .flex()
+                .flex_col()
+                .flex_grow(1.)
+                .flex_shrink_0()
+                .child(code_box("Corpo raw", &body.raw, body.raw_format == 0, cx))
                 .when_some(
                     (body.raw_format == 0)
                         .then(|| body.raw_format_error.clone())
@@ -391,9 +392,15 @@ impl Workbench {
                     |area, err| area.child(validation_error(err)),
                 ),
             BodyKind::GraphQl => div()
+                .flex()
+                .flex_col()
+                .flex_grow(1.)
+                .flex_shrink_0()
                 .child(
                     div()
                         .flex()
+                        .flex_grow(1.)
+                        .flex_shrink_0()
                         .gap_3()
                         .child(
                             div()
@@ -411,15 +418,7 @@ impl Workbench {
                                         .text_color(rgb(TEXT_MUTED))
                                         .child("Query"),
                                 )
-                                .child(code_box(
-                                    request,
-                                    1,
-                                    "Query",
-                                    &body.gql_query,
-                                    body.heights[1],
-                                    false,
-                                    cx,
-                                )),
+                                .child(code_box("Query", &body.gql_query, false, cx)),
                         )
                         .child(
                             div()
@@ -463,11 +462,8 @@ impl Workbench {
                                         ),
                                 )
                                 .child(code_box(
-                                    request,
-                                    2,
                                     "Variáveis GraphQL (JSON)",
                                     &body.gql_variables,
-                                    body.heights[2],
                                     true,
                                     cx,
                                 )),
@@ -482,7 +478,12 @@ impl Workbench {
                 ),
             BodyKind::Binary => render_file_body(request, &body.binary, &variables, cx),
         };
-        div().child(controls).child(content)
+        div()
+            .when(fill, |root| {
+                root.flex().flex_col().flex_grow(1.).flex_shrink_0()
+            })
+            .child(controls)
+            .child(content)
     }
 }
 
@@ -494,33 +495,21 @@ fn validation_error(error: String) -> Div {
         .child(error)
 }
 
-struct ResizeTextarea {
-    request: usize,
-    editor: usize,
-    height: Pixels,
-    origin: Cell<Pixels>,
-}
-struct ResizePreview;
+/// Altura mínima do campo; abaixo dela o painel rola.
+const CODE_BOX_MIN_HEIGHT: f32 = 100.;
 
-impl Render for ResizePreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
-}
-
+/// Campo de código que ocupa a altura que sobra na coluna. O wrapper fica fora do fluxo
+/// (absoluto), então o texto não vira altura mínima: o campo só tem o piso de 100 px.
 fn code_box(
-    id: usize,
-    editor: usize,
     label: &'static str,
     state: &Entity<EditorState>,
-    height: Pixels,
     format_paste: bool,
     cx: &Context<Workbench>,
 ) -> Div {
     let mut input = Editor::new(state)
         .appearance(false)
         .gutter_style(GutterStyle::default().with_gap(px(0.)))
-        .h(height)
+        .h(relative(1.))
         .w_full()
         .font_family(MONO)
         .text_color(rgb(TEXT))
@@ -546,46 +535,16 @@ fn code_box(
     }
     div()
         .relative()
+        .flex_grow(1.)
+        .min_h(px(CODE_BOX_MIN_HEIGHT))
         .rounded(px(8.))
         .bg(rgb(BG_FIELD))
         .border_1()
         .border_color(rgb(BORDER_STRONG))
-        .child(editor_with_completion(state, cx, input))
         .child(
-            div()
-                .id(("resize-textarea", editor))
+            editor_with_completion(state, cx, input)
                 .absolute()
-                .bottom_0()
-                .right_0()
-                .size(px(12.))
-                .cursor_ns_resize()
-                .text_size(px(10.))
-                .text_color(rgb(TEXT_SUBTLE))
-                .child("◢")
-                .on_drag(
-                    ResizeTextarea {
-                        request: id,
-                        editor,
-                        height,
-                        origin: Cell::new(px(0.)),
-                    },
-                    |drag, _, window, cx| {
-                        drag.origin.set(window.mouse_position().y);
-                        cx.new(|_| ResizePreview)
-                    },
-                )
-                .on_drag_move(cx.listener(
-                    move |this, event: &DragMoveEvent<ResizeTextarea>, _, cx| {
-                        let drag = event.drag(cx);
-                        if (drag.request, drag.editor) == (id, editor) {
-                            this.drafts[id].body.heights[editor] =
-                                (drag.height + event.event.position.y - drag.origin.get())
-                                    .max(px(150.))
-                                    .min(px(800.));
-                            cx.notify();
-                        }
-                    },
-                )),
+                .inset_0(),
         )
 }
 
